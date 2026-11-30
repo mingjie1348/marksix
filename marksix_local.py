@@ -5,8 +5,11 @@ import argparse
 import csv
 import io
 import json
+import math
+import os
 import re
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -18,12 +21,27 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DB_PATH_DEFAULT = str(SCRIPT_DIR / "marksix_local.db")
 CSV_PATH_DEFAULT = str(SCRIPT_DIR / "Mark_Six.csv")
 OFFICIAL_URL_DEFAULT = "https://bet.hkjc.com/contentserver/jcbw/cmc/last30draw.json"
+MARKSIX6_URL_DEFAULT = "https://api3.marksix6.net/lottery_api.php?type=hk"
+LOTTERY_HK_URL_DEFAULT = "https://lottery.hk/en/mark-six/results/"
+# The final draw of the year falls between December 28 and 31.
+YEAR_END_ROLLOVER_DAY = 28
 THIRD_PARTY_MAX_PAGES_DEFAULT = 60
 THIRD_PARTY_URLS_DEFAULT: List[str] = [
     "https://lottolyzer.com/history/hong-kong/mark-six/page/1/per-page/50/summary-view",
 ]
 MINED_CONFIG_KEY = "mined_strategy_config_v1"
+MINED_CONFIG_REBUILD_INTERVAL = 50
+REFRESH_REQUIRED_KEY = "refresh_required_v1"
+SCHEMA_VERSION = 2
 ALL_NUMBERS = list(range(1, 50))
+ADAPTIVE_STRATEGY_ID = "coherence_adaptive_v3"
+ADAPTIVE_ENSEMBLE_STRATEGY_ID = "ensemble_v3"
+ADAPTIVE_EXPERT_IDS = ("balanced_v1", "hot_v1", "cold_rebound_v1", "momentum_v1")
+ADAPTIVE_WEIGHT_FLOOR = 0.05
+ADAPTIVE_PERFORMANCE_WINDOW = 120
+ADAPTIVE_PERFORMANCE_DECAY = 0.98
+ADAPTIVE_PRIOR_STRENGTH = 200.0
+ADAPTIVE_COHERENCE_BETA = 0.25
 STRATEGY_LABELS = {
     "balanced_v1": "组合策略",
     "hot_v1": "热号策略",
@@ -31,8 +49,19 @@ STRATEGY_LABELS = {
     "momentum_v1": "近期动量",
     "ensemble_v2": "集成投票",
     "pattern_mined_v1": "规律挖掘",
+    ADAPTIVE_STRATEGY_ID: "一致性自适应集成",
+    ADAPTIVE_ENSEMBLE_STRATEGY_ID: "自适应元集成",
 }
-STRATEGY_IDS = ["balanced_v1", "hot_v1", "cold_rebound_v1", "momentum_v1", "ensemble_v2", "pattern_mined_v1"]
+STRATEGY_IDS = [
+    "balanced_v1",
+    "hot_v1",
+    "cold_rebound_v1",
+    "momentum_v1",
+    "ensemble_v2",
+    "pattern_mined_v1",
+    ADAPTIVE_STRATEGY_ID,
+    ADAPTIVE_ENSEMBLE_STRATEGY_ID,
+]
 
 
 @dataclass
@@ -47,14 +76,34 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def validate_draw_record(record: DrawRecord) -> None:
+    if parse_issue(record.issue_no) is None:
+        raise ValueError(f"Invalid issue number: {record.issue_no}")
+    try:
+        datetime.strptime(record.draw_date, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"Invalid draw date for {record.issue_no}: {record.draw_date}") from exc
+    if len(record.numbers) != 6 or len(set(record.numbers)) != 6:
+        raise ValueError(f"{record.issue_no} must contain 6 unique main numbers")
+    if any(not isinstance(n, int) or not (1 <= n <= 49) for n in record.numbers):
+        raise ValueError(f"{record.issue_no} contains a main number outside 1-49")
+    if not isinstance(record.special_number, int) or not (1 <= record.special_number <= 49):
+        raise ValueError(f"{record.issue_no} has an invalid special number")
+    if record.special_number in record.numbers:
+        raise ValueError(f"{record.issue_no} special number duplicates a main number")
+
+
 def connect_db(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
-def init_db(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+def _create_schema(conn: sqlite3.Connection) -> None:
+    statements = (
         """
         CREATE TABLE IF NOT EXISTS draws (
             issue_no TEXT PRIMARY KEY,
@@ -64,8 +113,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             source TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS prediction_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             issue_no TEXT NOT NULL,
@@ -83,8 +133,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             reviewed_at TEXT,
             UNIQUE(issue_no, strategy)
-        );
-
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS prediction_picks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             run_id INTEGER NOT NULL,
@@ -95,8 +146,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             reason TEXT NOT NULL,
             UNIQUE(run_id, number),
             FOREIGN KEY(run_id) REFERENCES prediction_runs(id) ON DELETE CASCADE
-        );
-
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS prediction_pools (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             run_id INTEGER NOT NULL,
@@ -105,17 +157,253 @@ def init_db(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             UNIQUE(run_id, pool_size),
             FOREIGN KEY(run_id) REFERENCES prediction_runs(id) ON DELETE CASCADE
-        );
-
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS model_state (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        );
-        """
+        )
+        """,
     )
-    _ensure_migrations(conn)
-    conn.commit()
+    for statement in statements:
+        conn.execute(statement)
+
+
+def _create_indexes(conn: sqlite3.Connection) -> None:
+    statements = (
+        "CREATE INDEX IF NOT EXISTS idx_draws_date_issue ON draws(draw_date DESC, issue_no DESC)",
+        """
+        CREATE INDEX IF NOT EXISTS idx_prediction_runs_issue_status
+            ON prediction_runs(issue_no, status)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_prediction_runs_status_created
+            ON prediction_runs(status, created_at DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_prediction_runs_strategy_status_issue
+            ON prediction_runs(strategy, status, issue_no DESC)
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_prediction_picks_run_type_rank
+            ON prediction_picks(run_id, pick_type, rank)
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_prediction_picks_one_special
+            ON prediction_picks(run_id) WHERE pick_type = 'SPECIAL'
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_prediction_pools_size_run
+            ON prediction_pools(pool_size, run_id)
+        """,
+    )
+    for statement in statements:
+        conn.execute(statement)
+
+
+def _install_storage_constraints(conn: sqlite3.Connection) -> None:
+    draw_invalid = """
+        NEW.issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
+        OR NEW.draw_date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+        OR date(NEW.draw_date) IS NULL
+        OR date(NEW.draw_date) <> NEW.draw_date
+        OR json_valid(NEW.numbers_json) = 0
+        OR CASE WHEN json_valid(NEW.numbers_json) = 0 THEN 0 ELSE
+            json_type(NEW.numbers_json) <> 'array'
+            OR json_array_length(NEW.numbers_json) <> 6
+            OR EXISTS (
+                SELECT 1 FROM json_each(NEW.numbers_json)
+                WHERE type <> 'integer' OR value < 1 OR value > 49
+            )
+            OR (SELECT COUNT(DISTINCT value) FROM json_each(NEW.numbers_json)) <> 6
+            OR EXISTS (
+                SELECT 1 FROM json_each(NEW.numbers_json)
+                WHERE value = NEW.special_number
+            )
+        END = 1
+        OR typeof(NEW.special_number) <> 'integer'
+        OR NEW.special_number < 1
+        OR NEW.special_number > 49
+    """
+    run_invalid = """
+        NEW.issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
+        OR trim(NEW.strategy) = ''
+        OR NEW.status NOT IN ('PENDING', 'REVIEWED')
+        OR (NEW.status = 'PENDING' AND (
+            NEW.hit_count IS NOT NULL OR NEW.hit_rate IS NOT NULL
+            OR NEW.hit_count_10 IS NOT NULL OR NEW.hit_rate_10 IS NOT NULL
+            OR NEW.hit_count_14 IS NOT NULL OR NEW.hit_rate_14 IS NOT NULL
+            OR NEW.hit_count_20 IS NOT NULL OR NEW.hit_rate_20 IS NOT NULL
+            OR NEW.special_hit IS NOT NULL OR NEW.reviewed_at IS NOT NULL
+        ))
+        OR (NEW.status = 'REVIEWED' AND (
+            NEW.hit_count IS NULL OR NEW.hit_rate IS NULL
+            OR NEW.hit_count_10 IS NULL OR NEW.hit_rate_10 IS NULL
+            OR NEW.hit_count_14 IS NULL OR NEW.hit_rate_14 IS NULL
+            OR NEW.hit_count_20 IS NULL OR NEW.hit_rate_20 IS NULL
+            OR NEW.special_hit IS NULL OR NEW.reviewed_at IS NULL
+            OR typeof(NEW.hit_count) <> 'integer'
+            OR NEW.hit_count < 0 OR NEW.hit_count > 6
+            OR typeof(NEW.hit_rate) NOT IN ('integer', 'real')
+            OR NEW.hit_rate < 0 OR NEW.hit_rate > 1
+            OR abs(NEW.hit_rate - NEW.hit_count / 6.0) > 0.00011
+            OR typeof(NEW.hit_count_10) <> 'integer'
+            OR NEW.hit_count_10 < 0 OR NEW.hit_count_10 > 6
+            OR typeof(NEW.hit_rate_10) NOT IN ('integer', 'real')
+            OR NEW.hit_rate_10 < 0 OR NEW.hit_rate_10 > 1
+            OR abs(NEW.hit_rate_10 - NEW.hit_count_10 / 6.0) > 0.00011
+            OR typeof(NEW.hit_count_14) <> 'integer'
+            OR NEW.hit_count_14 < 0 OR NEW.hit_count_14 > 6
+            OR typeof(NEW.hit_rate_14) NOT IN ('integer', 'real')
+            OR NEW.hit_rate_14 < 0 OR NEW.hit_rate_14 > 1
+            OR abs(NEW.hit_rate_14 - NEW.hit_count_14 / 6.0) > 0.00011
+            OR typeof(NEW.hit_count_20) <> 'integer'
+            OR NEW.hit_count_20 < 0 OR NEW.hit_count_20 > 6
+            OR typeof(NEW.hit_rate_20) NOT IN ('integer', 'real')
+            OR NEW.hit_rate_20 < 0 OR NEW.hit_rate_20 > 1
+            OR abs(NEW.hit_rate_20 - NEW.hit_count_20 / 6.0) > 0.00011
+            OR typeof(NEW.special_hit) <> 'integer'
+            OR NEW.special_hit NOT IN (0, 1)
+        ))
+    """
+    pick_invalid = """
+        NEW.pick_type NOT IN ('MAIN', 'SPECIAL')
+        OR typeof(NEW.number) <> 'integer'
+        OR NEW.number < 1 OR NEW.number > 49
+        OR typeof(NEW.rank) <> 'integer'
+        OR NEW.rank < 1 OR NEW.rank > 49
+        OR typeof(NEW.score) NOT IN ('integer', 'real')
+        OR trim(NEW.reason) = ''
+        OR (NEW.pick_type = 'MAIN' AND (
+            SELECT COUNT(*) FROM prediction_picks
+            WHERE run_id = NEW.run_id AND pick_type = 'MAIN' AND id <> NEW.id
+        ) >= 6)
+        OR (NEW.pick_type = 'SPECIAL' AND (
+            SELECT COUNT(*) FROM prediction_picks
+            WHERE run_id = NEW.run_id AND pick_type = 'SPECIAL' AND id <> NEW.id
+        ) >= 1)
+    """
+    pool_invalid = """
+        NEW.pool_size NOT IN (6, 10, 14, 20)
+        OR json_valid(NEW.numbers_json) = 0
+        OR CASE WHEN json_valid(NEW.numbers_json) = 0 THEN 0 ELSE
+            json_type(NEW.numbers_json) <> 'array'
+            OR json_array_length(NEW.numbers_json) <> NEW.pool_size
+            OR EXISTS (
+                SELECT 1 FROM json_each(NEW.numbers_json)
+                WHERE type <> 'integer' OR value < 1 OR value > 49
+            )
+            OR (SELECT COUNT(DISTINCT value) FROM json_each(NEW.numbers_json)) <> NEW.pool_size
+        END = 1
+    """
+    statements = [
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_draws_insert_validate
+        BEFORE INSERT ON draws FOR EACH ROW
+        WHEN {draw_invalid}
+        BEGIN SELECT RAISE(ABORT, 'invalid draw record'); END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_draws_update_validate
+        BEFORE UPDATE ON draws FOR EACH ROW
+        WHEN {draw_invalid}
+        BEGIN SELECT RAISE(ABORT, 'invalid draw record'); END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_prediction_runs_insert_validate
+        BEFORE INSERT ON prediction_runs FOR EACH ROW
+        WHEN {run_invalid}
+        BEGIN SELECT RAISE(ABORT, 'invalid prediction run'); END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_prediction_runs_update_validate
+        BEFORE UPDATE ON prediction_runs FOR EACH ROW
+        WHEN {run_invalid}
+        BEGIN SELECT RAISE(ABORT, 'invalid prediction run'); END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_prediction_picks_insert_validate
+        BEFORE INSERT ON prediction_picks FOR EACH ROW
+        WHEN {pick_invalid}
+        BEGIN SELECT RAISE(ABORT, 'invalid prediction pick'); END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_prediction_picks_update_validate
+        BEFORE UPDATE ON prediction_picks FOR EACH ROW
+        WHEN {pick_invalid}
+        BEGIN SELECT RAISE(ABORT, 'invalid prediction pick'); END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_prediction_pools_insert_validate
+        BEFORE INSERT ON prediction_pools FOR EACH ROW
+        WHEN {pool_invalid}
+        BEGIN SELECT RAISE(ABORT, 'invalid prediction pool'); END
+        """,
+        f"""
+        CREATE TRIGGER IF NOT EXISTS trg_prediction_pools_update_validate
+        BEFORE UPDATE ON prediction_pools FOR EACH ROW
+        WHEN {pool_invalid}
+        BEGIN SELECT RAISE(ABORT, 'invalid prediction pool'); END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_model_state_insert_validate
+        BEFORE INSERT ON model_state FOR EACH ROW
+        WHEN trim(NEW.key) = '' OR trim(NEW.updated_at) = ''
+        BEGIN SELECT RAISE(ABORT, 'invalid model state'); END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_model_state_update_validate
+        BEFORE UPDATE ON model_state FOR EACH ROW
+        WHEN trim(NEW.key) = '' OR trim(NEW.updated_at) = ''
+        BEGIN SELECT RAISE(ABORT, 'invalid model state'); END
+        """,
+    ]
+    for statement in statements:
+        conn.execute(statement)
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}."
+            )
+        _create_schema(conn)
+        _ensure_migrations(conn)
+        _create_indexes(conn)
+        _install_storage_constraints(conn)
+        if version < SCHEMA_VERSION:
+            integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
+            if integrity != ["ok"]:
+                raise RuntimeError(f"Database migration failed integrity check: {integrity}")
+            foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if foreign_keys:
+                raise RuntimeError(
+                    f"Database migration failed foreign key check: {len(foreign_keys)} issue(s)"
+                )
+            issues = validate_database_records(conn, allow_incomplete_legacy=True)
+            if issues:
+                sample = "; ".join(issues[:5])
+                raise RuntimeError(
+                    f"Database migration to v{SCHEMA_VERSION} failed validation: {sample}"
+                )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
 
 def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
@@ -141,6 +429,259 @@ def _ensure_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE prediction_runs ADD COLUMN hit_rate_20 REAL")
 
 
+def validate_database_records(
+    conn: sqlite3.Connection, limit: int = 20, allow_incomplete_legacy: bool = False
+) -> List[str]:
+    required_columns = {
+        "draws": ("issue_no", "draw_date", "numbers_json", "special_number"),
+        "prediction_runs": (
+            "id", "issue_no", "strategy", "status", "hit_count", "hit_rate",
+            "hit_count_10", "hit_rate_10", "hit_count_14", "hit_rate_14",
+            "hit_count_20", "hit_rate_20", "special_hit", "created_at", "reviewed_at",
+        ),
+        "prediction_picks": ("id", "run_id", "pick_type", "number", "rank", "score", "reason"),
+        "prediction_pools": ("id", "run_id", "pool_size", "numbers_json", "created_at"),
+        "model_state": ("key", "value", "updated_at"),
+    }
+    missing = [
+        f"{table}.{column}"
+        for table, columns in required_columns.items()
+        for column in columns
+        if not _column_exists(conn, table, column)
+    ]
+    if missing:
+        return [f"schema: missing {', '.join(missing)}; run maintain to migrate"]
+
+    legacy_run_query = """
+        SELECT printf('run %s (%s): invalid issue/strategy/status', id, strategy)
+        FROM prediction_runs
+        WHERE issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
+           OR trim(strategy) = ''
+           OR status NOT IN ('PENDING', 'REVIEWED')
+    """
+    checks = (
+        (
+            "draw",
+            """
+            SELECT printf('draw %s: invalid issue/date/numbers', issue_no)
+            FROM draws
+            WHERE issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
+               OR draw_date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+               OR date(draw_date) IS NULL
+               OR date(draw_date) <> draw_date
+               OR json_valid(numbers_json) = 0
+               OR CASE WHEN json_valid(numbers_json) = 0 THEN 0 ELSE
+                    json_type(numbers_json) <> 'array'
+                    OR json_array_length(numbers_json) <> 6
+                    OR EXISTS (
+                        SELECT 1 FROM json_each(numbers_json)
+                        WHERE type <> 'integer' OR value < 1 OR value > 49
+                    )
+                    OR (SELECT COUNT(DISTINCT value) FROM json_each(numbers_json)) <> 6
+                    OR EXISTS (
+                        SELECT 1 FROM json_each(numbers_json)
+                        WHERE value = special_number
+                    )
+                  END = 1
+               OR typeof(special_number) <> 'integer'
+               OR special_number < 1 OR special_number > 49
+            """,
+        ),
+        (
+            "run",
+            legacy_run_query if allow_incomplete_legacy else """
+            SELECT printf('run %s (%s): invalid status or metrics', id, strategy)
+            FROM prediction_runs
+            WHERE issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
+               OR trim(strategy) = ''
+               OR status NOT IN ('PENDING', 'REVIEWED')
+               OR (status = 'PENDING' AND (
+                    hit_count IS NOT NULL OR hit_rate IS NOT NULL
+                    OR hit_count_10 IS NOT NULL OR hit_rate_10 IS NOT NULL
+                    OR hit_count_14 IS NOT NULL OR hit_rate_14 IS NOT NULL
+                    OR hit_count_20 IS NOT NULL OR hit_rate_20 IS NOT NULL
+                    OR special_hit IS NOT NULL OR reviewed_at IS NOT NULL
+               ))
+               OR (status = 'REVIEWED' AND (
+                    hit_count IS NULL OR hit_rate IS NULL
+                    OR hit_count_10 IS NULL OR hit_rate_10 IS NULL
+                    OR hit_count_14 IS NULL OR hit_rate_14 IS NULL
+                    OR hit_count_20 IS NULL OR hit_rate_20 IS NULL
+                    OR special_hit IS NULL OR reviewed_at IS NULL
+                    OR typeof(hit_count) <> 'integer'
+                    OR hit_count < 0 OR hit_count > 6
+                    OR typeof(hit_rate) NOT IN ('integer', 'real')
+                    OR hit_rate < 0 OR hit_rate > 1
+                    OR abs(hit_rate - hit_count / 6.0) > 0.00011
+                    OR typeof(hit_count_10) <> 'integer'
+                    OR hit_count_10 < 0 OR hit_count_10 > 6
+                    OR typeof(hit_rate_10) NOT IN ('integer', 'real')
+                    OR hit_rate_10 < 0 OR hit_rate_10 > 1
+                    OR abs(hit_rate_10 - hit_count_10 / 6.0) > 0.00011
+                    OR typeof(hit_count_14) <> 'integer'
+                    OR hit_count_14 < 0 OR hit_count_14 > 6
+                    OR typeof(hit_rate_14) NOT IN ('integer', 'real')
+                    OR hit_rate_14 < 0 OR hit_rate_14 > 1
+                    OR abs(hit_rate_14 - hit_count_14 / 6.0) > 0.00011
+                    OR typeof(hit_count_20) <> 'integer'
+                    OR hit_count_20 < 0 OR hit_count_20 > 6
+                    OR typeof(hit_rate_20) NOT IN ('integer', 'real')
+                    OR hit_rate_20 < 0 OR hit_rate_20 > 1
+                    OR abs(hit_rate_20 - hit_count_20 / 6.0) > 0.00011
+                    OR typeof(special_hit) <> 'integer'
+                    OR special_hit NOT IN (0, 1)
+               ))
+               OR (status = 'REVIEWED' AND NOT EXISTS (
+                    SELECT 1 FROM draws d WHERE d.issue_no = prediction_runs.issue_no
+               ))
+            """,
+        ),
+        (
+            "pick",
+            """
+            SELECT printf('pick %s: invalid type/number/rank/score/reason', id)
+            FROM prediction_picks
+            WHERE pick_type NOT IN ('MAIN', 'SPECIAL')
+               OR typeof(number) <> 'integer'
+               OR number < 1 OR number > 49
+               OR typeof(rank) <> 'integer'
+               OR rank < 1 OR rank > 49
+               OR typeof(score) NOT IN ('integer', 'real')
+               OR trim(reason) = ''
+            """,
+        ),
+        (
+            "run_picks",
+            """
+            SELECT printf(
+                'run %s (%s): expected 6 MAIN and 1 SPECIAL, got %d and %d',
+                r.id, r.strategy,
+                SUM(CASE WHEN p.pick_type = 'MAIN' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN p.pick_type = 'SPECIAL' THEN 1 ELSE 0 END)
+            )
+            FROM prediction_runs r
+            LEFT JOIN prediction_picks p ON p.run_id = r.id
+            GROUP BY r.id
+            HAVING SUM(CASE WHEN p.pick_type = 'MAIN' THEN 1 ELSE 0 END) <> 6
+                OR SUM(CASE WHEN p.pick_type = 'SPECIAL' THEN 1 ELSE 0 END) <> 1
+            """,
+        ),
+        (
+            "pool",
+            """
+            SELECT printf('pool %s: invalid size/numbers', id)
+            FROM prediction_pools
+            WHERE pool_size NOT IN (6, 10, 14, 20)
+               OR json_valid(numbers_json) = 0
+               OR CASE WHEN json_valid(numbers_json) = 0 THEN 0 ELSE
+                    json_type(numbers_json) <> 'array'
+                    OR json_array_length(numbers_json) <> pool_size
+                    OR EXISTS (
+                        SELECT 1 FROM json_each(numbers_json)
+                        WHERE type <> 'integer' OR value < 1 OR value > 49
+                    )
+                    OR (SELECT COUNT(DISTINCT value) FROM json_each(numbers_json)) <> pool_size
+                  END = 1
+            """,
+        ),
+        (
+            "run_pools",
+            """
+            SELECT printf('run %s: expected candidate pools 6/10/14/20', r.id)
+            FROM prediction_runs r
+            WHERE (
+                SELECT COUNT(*) FROM prediction_pools p
+                WHERE p.run_id = r.id AND p.pool_size IN (6, 10, 14, 20)
+            ) <> 4
+            """,
+        ),
+        (
+            "pool6_mismatch",
+            """
+            SELECT printf('pool %s: 6-number pool does not match MAIN picks', p.id)
+            FROM prediction_pools p
+            WHERE p.pool_size = 6
+              AND CASE WHEN json_valid(p.numbers_json) THEN (
+                  SELECT COUNT(*)
+                  FROM json_each(p.numbers_json) j
+                  JOIN prediction_picks pk
+                    ON pk.run_id = p.run_id
+                   AND pk.pick_type = 'MAIN'
+                   AND pk.number = j.value
+              ) <> 6 ELSE 0 END
+            """,
+        ),
+    )
+    issues: List[str] = []
+    for label, query in checks:
+        if allow_incomplete_legacy and label in {"run_picks", "run_pools", "pool6_mismatch"}:
+            continue
+        rows = conn.execute(query + " LIMIT ?", (limit,)).fetchall()
+        issues.extend(str(row[0]) for row in rows)
+        if len(issues) >= limit:
+            return issues[:limit]
+    return issues
+
+
+def validate_schema_objects(conn: sqlite3.Connection) -> List[str]:
+    required = {
+        "index": (
+            "idx_draws_date_issue",
+            "idx_prediction_runs_issue_status",
+            "idx_prediction_runs_status_created",
+            "idx_prediction_runs_strategy_status_issue",
+            "idx_prediction_picks_run_type_rank",
+            "idx_prediction_picks_one_special",
+            "idx_prediction_pools_size_run",
+        ),
+        "trigger": (
+            "trg_draws_insert_validate",
+            "trg_draws_update_validate",
+            "trg_prediction_runs_insert_validate",
+            "trg_prediction_runs_update_validate",
+            "trg_prediction_picks_insert_validate",
+            "trg_prediction_picks_update_validate",
+            "trg_prediction_pools_insert_validate",
+            "trg_prediction_pools_update_validate",
+            "trg_model_state_insert_validate",
+            "trg_model_state_update_validate",
+        ),
+    }
+    issues: List[str] = []
+    for object_type, names in required.items():
+        for name in names:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
+                (object_type, name),
+            ).fetchone()
+            if not exists:
+                issues.append(f"schema object missing: {object_type} {name}")
+    return issues
+
+
+def get_database_status(conn: sqlite3.Connection) -> Dict[str, object]:
+    tables = ("draws", "prediction_runs", "prediction_picks", "prediction_pools", "model_state")
+    counts = {
+        table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        if _table_exists(conn, table)
+        else 0
+        for table in tables
+    }
+    integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
+    foreign_keys = [dict(row) for row in conn.execute("PRAGMA foreign_key_check").fetchall()]
+    return {
+        "schema_version": int(conn.execute("PRAGMA user_version").fetchone()[0]),
+        "counts": counts,
+        "integrity_check": integrity,
+        "foreign_key_check": foreign_keys,
+        "schema_object_issues": validate_schema_objects(conn),
+        "record_issues": validate_database_records(conn),
+        "page_count": int(conn.execute("PRAGMA page_count").fetchone()[0]),
+        "freelist_count": int(conn.execute("PRAGMA freelist_count").fetchone()[0]),
+        "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]),
+    }
+
+
 def get_model_state(conn: sqlite3.Connection, key: str) -> Optional[str]:
     row = conn.execute("SELECT value FROM model_state WHERE key = ?", (key,)).fetchone()
     return str(row["value"]) if row else None
@@ -156,6 +697,36 @@ def set_model_state(conn: sqlite3.Connection, key: str, value: str) -> None:
         """,
         (key, value, now),
     )
+
+
+def record_sync_state(
+    conn: sqlite3.Connection,
+    source: str,
+    source_url: str,
+    latest_issue: str,
+    checked_only: bool = False,
+) -> None:
+    prefix = "last_check" if checked_only else "last_sync"
+    set_model_state(conn, f"{prefix}_at", utc_now())
+    set_model_state(conn, f"{prefix}_source", source)
+    set_model_state(conn, f"{prefix}_url", source_url)
+    set_model_state(conn, f"{prefix}_issue", latest_issue)
+    conn.commit()
+
+
+def get_sync_state(conn: sqlite3.Connection) -> Dict[str, str]:
+    keys = [
+        "last_sync_at",
+        "last_sync_source",
+        "last_sync_url",
+        "last_sync_issue",
+        "last_check_at",
+        "last_check_source",
+        "last_check_url",
+        "last_check_issue",
+    ]
+    return {key: value for key in keys if (value := get_model_state(conn, key)) is not None}
+
 
 
 def _pick(row: Dict[str, str], keys: Sequence[str]) -> str:
@@ -211,7 +782,14 @@ def parse_draw_csv(csv_path: str) -> List[DrawRecord]:
 
             numbers = _parse_numbers(_pick(row, ["中奖号码", "中獎號碼", "numbers", "result"]))
             if len(numbers) != 6:
-                split_keys = ["中奖号码 1", "中獎號碼 1", "1"], ["2"], ["3"], ["4"], ["5"], ["6"]
+                split_keys = [
+                    ["中奖号码 1", "中獎號碼 1", "1"],
+                    ["中奖号码 2", "中獎號碼 2", "2"],
+                    ["中奖号码 3", "中獎號碼 3", "3"],
+                    ["中奖号码 4", "中獎號碼 4", "4"],
+                    ["中奖号码 5", "中獎號碼 5", "5"],
+                    ["中奖号码 6", "中獎號碼 6", "6"],
+                ]
                 split_nums: List[int] = []
                 ok = True
                 for key_group in split_keys:
@@ -238,7 +816,13 @@ def parse_draw_csv(csv_path: str) -> List[DrawRecord]:
 
             if not issue_no or not draw_date:
                 continue
-            if len(numbers) != 6 or not (1 <= special_n <= 49):
+            if (
+                len(numbers) != 6
+                or len(set(numbers)) != 6
+                or not (1 <= special_n <= 49)
+                or special_n in numbers
+                or parse_issue(issue_no) is None
+            ):
                 continue
 
             records.append(
@@ -268,7 +852,14 @@ def parse_draw_csv_text(csv_text: str) -> List[DrawRecord]:
 
         numbers = _parse_numbers(_pick(row, ["中奖号码", "中獎號碼", "numbers", "result"]))
         if len(numbers) != 6:
-            split_keys = ["中奖号码 1", "中獎號碼 1", "1"], ["2"], ["3"], ["4"], ["5"], ["6"]
+            split_keys = [
+                ["中奖号码 1", "中獎號碼 1", "1"],
+                ["中奖号码 2", "中獎號碼 2", "2"],
+                ["中奖号码 3", "中獎號碼 3", "3"],
+                ["中奖号码 4", "中獎號碼 4", "4"],
+                ["中奖号码 5", "中獎號碼 5", "5"],
+                ["中奖号码 6", "中獎號碼 6", "6"],
+            ]
             split_nums: List[int] = []
             ok = True
             for key_group in split_keys:
@@ -295,7 +886,13 @@ def parse_draw_csv_text(csv_text: str) -> List[DrawRecord]:
 
         if not issue_no or not draw_date:
             continue
-        if len(numbers) != 6 or not (1 <= special_n <= 49):
+        if (
+            len(numbers) != 6
+            or len(set(numbers)) != 6
+            or not (1 <= special_n <= 49)
+            or special_n in numbers
+            or parse_issue(issue_no) is None
+        ):
             continue
 
         records.append(
@@ -415,6 +1012,51 @@ def fetch_official_records(official_url: str) -> List[DrawRecord]:
     return records
 
 
+def parse_marksix6_json(payload: object) -> List[DrawRecord]:
+    if not isinstance(payload, dict):
+        raise RuntimeError("Marksix6 source must return a JSON object.")
+    raw_issue = payload.get("expect") or payload.get("issueNo") or payload.get("issue") or payload.get("drawNo")
+    issue_no = str(raw_issue or "").strip()
+    if re.fullmatch(r"\d{7}", issue_no):
+        issue_no = f"{issue_no[2:4]}/{issue_no[4:]}"
+    draw_date = _parse_date(
+        str(payload.get("openTime") or payload.get("drawDate") or payload.get("date") or "")
+    )
+
+    raw_numbers = payload.get("numbers")
+    if isinstance(raw_numbers, list):
+        values = [n for n in (_to_int(value) for value in raw_numbers) if n is not None]
+    else:
+        values = _parse_numbers(str(payload.get("openCode") or ""))
+    if not issue_no or not draw_date or len(values) < 7:
+        raise RuntimeError("Marksix6 source parsed incomplete record.")
+
+    record = DrawRecord(
+        issue_no=issue_no,
+        draw_date=draw_date,
+        numbers=values[:6],
+        special_number=values[6],
+    )
+    validate_draw_record(record)
+    return [record]
+
+
+def fetch_marksix6_records(marksix6_url: str) -> List[DrawRecord]:
+    req = Request(
+        marksix6_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; marksix-local/1.0)",
+            "Accept": "application/json,text/plain,*/*",
+        },
+    )
+    with urlopen(req, timeout=15) as resp:
+        raw = resp.read().decode("utf-8-sig")
+    records = parse_marksix6_json(json.loads(raw))
+    if not records:
+        raise RuntimeError("Marksix6 source parsed 0 records.")
+    return records
+
+
 def fetch_records_from_url(url: str, source_label: str, third_party_max_pages: int = THIRD_PARTY_MAX_PAGES_DEFAULT) -> List[DrawRecord]:
     if "lottolyzer.com/history/hong-kong/mark-six" in url:
         records = fetch_lottolyzer_records(url, max_pages=third_party_max_pages)
@@ -471,6 +1113,52 @@ def parse_lottolyzer_html(raw_html: str) -> List[DrawRecord]:
     for r in out:
         dedup[r.issue_no] = r
     return sorted(dedup.values(), key=lambda r: (r.draw_date, r.issue_no))
+
+
+def parse_lottery_hk_html(raw_html: str) -> List[DrawRecord]:
+    pattern = re.compile(
+        r"<td>\s*(?P<issue>\d{2}/\d{3})\s*</td>\s*"
+        r"<td>\s*<span class=[\"']date[\"']>(?P<date>\d{2}/\d{2}/\d{4})</span>\s*</td>\s*"
+        r"<td>\s*<ul class=[\"']balls[\"']>(?P<balls>.*?)</ul>\s*</td>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    records: List[DrawRecord] = []
+    for match in pattern.finditer(raw_html):
+        values = [int(value) for value in re.findall(r"<li[^>]*>\s*(\d{1,2})\s*</li>", match.group("balls"))]
+        if len(values) != 7:
+            continue
+        record = DrawRecord(
+            issue_no=match.group("issue"),
+            draw_date=_parse_date(match.group("date")) or "",
+            numbers=values[:6],
+            special_number=values[6],
+        )
+        try:
+            validate_draw_record(record)
+        except ValueError:
+            continue
+        records.append(record)
+
+    dedup: Dict[str, DrawRecord] = {}
+    for record in records:
+        dedup[record.issue_no] = record
+    return sorted(dedup.values(), key=lambda record: (record.draw_date, record.issue_no))
+
+
+def fetch_lottery_hk_records(lottery_hk_url: str) -> List[DrawRecord]:
+    req = Request(
+        lottery_hk_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; marksix-local/1.0)",
+            "Accept": "text/html,*/*",
+        },
+    )
+    with urlopen(req, timeout=20) as resp:
+        raw_html = resp.read().decode("utf-8-sig")
+    records = parse_lottery_hk_html(raw_html)
+    if not records:
+        raise RuntimeError("Lottery.hk source parsed 0 records.")
+    return records
 
 
 def _lottolyzer_total_pages(raw_html: str) -> int:
@@ -566,6 +1254,8 @@ def fetch_online_records_with_multi_fallback(
     official_url: str,
     third_party_urls: Sequence[str],
     third_party_max_pages: int = THIRD_PARTY_MAX_PAGES_DEFAULT,
+    marksix6_url: str = MARKSIX6_URL_DEFAULT,
+    lottery_hk_url: str = LOTTERY_HK_URL_DEFAULT,
 ) -> Tuple[List[DrawRecord], str, str]:
     errors: List[str] = []
     if official_url.strip():
@@ -574,6 +1264,12 @@ def fetch_online_records_with_multi_fallback(
             return records, "official_api", official_url
         except Exception as exc:
             errors.append(f"official failed: {exc}")
+
+    if lottery_hk_url.strip():
+        try:
+            return fetch_lottery_hk_records(lottery_hk_url), "lottery_hk_api", lottery_hk_url
+        except Exception as exc:
+            errors.append(f"lottery.hk failed: {exc}")
 
     for idx, url in enumerate(third_party_urls):
         try:
@@ -586,10 +1282,96 @@ def fetch_online_records_with_multi_fallback(
         except Exception as exc:
             errors.append(f"third_party[{idx + 1}] failed: {exc}")
 
+    if marksix6_url.strip():
+        try:
+            records = fetch_marksix6_records(marksix6_url)
+            return records, "marksix6_api", marksix6_url
+        except Exception as exc:
+            errors.append(f"marksix6 failed: {exc}")
+
     raise RuntimeError(" | ".join(errors) if errors else "No online source configured.")
 
 
+def _max_issue_key(records: List[DrawRecord]) -> int:
+    return max((issue_sort_key(record.issue_no) or -1) for record in records)
+
+
+def fetch_latest_records_with_fallback(
+    conn: sqlite3.Connection,
+    official_url: str,
+    third_party_urls: Sequence[str],
+    third_party_max_pages: int = THIRD_PARTY_MAX_PAGES_DEFAULT,
+    marksix6_url: str = MARKSIX6_URL_DEFAULT,
+    require_continuity: bool = True,
+    lottery_hk_url: str = LOTTERY_HK_URL_DEFAULT,
+) -> Tuple[List[DrawRecord], str, str]:
+    errors: List[str] = []
+    recent_sources: List[Tuple[List[DrawRecord], str, str]] = []
+    if marksix6_url.strip():
+        try:
+            records = fetch_marksix6_records(marksix6_url)
+            if records:
+                recent_sources.append((records, "marksix6_api", marksix6_url))
+        except Exception as exc:
+            errors.append(f"marksix6 failed: {exc}")
+    if official_url.strip():
+        try:
+            records = fetch_records_from_url(
+                official_url,
+                "official source",
+                third_party_max_pages=third_party_max_pages,
+            )
+            if records:
+                recent_sources.append((records, "official_api", official_url))
+        except Exception as exc:
+            errors.append(f"official failed: {exc}")
+
+    target_key = max((_max_issue_key(records) for records, _, _ in recent_sources), default=None)
+
+    def acceptable(records: List[DrawRecord]) -> bool:
+        if target_key is not None and _max_issue_key(records) < target_key:
+            return False
+        return not require_continuity or not missing_issues_since_latest(conn, records)
+
+    for records, source_label, source_url in recent_sources:
+        if acceptable(records):
+            return records, source_label, source_url
+
+    if not require_continuity and recent_sources:
+        return max(recent_sources, key=lambda item: _max_issue_key(item[0]))
+
+    if lottery_hk_url.strip():
+        try:
+            records = fetch_lottery_hk_records(lottery_hk_url)
+            if acceptable(records):
+                return records, "lottery_hk_api", lottery_hk_url
+            errors.append("lottery.hk is older or has continuity gaps")
+        except Exception as exc:
+            errors.append(f"lottery.hk failed: {exc}")
+
+    for idx, url in enumerate(third_party_urls):
+        try:
+            records = fetch_records_from_url(
+                url,
+                f"third-party source #{idx + 1}",
+                third_party_max_pages=third_party_max_pages,
+            )
+            if acceptable(records):
+                return records, f"third_party_api_{idx + 1}", url
+            errors.append(f"third_party[{idx + 1}] is older or has continuity gaps")
+        except Exception as exc:
+            errors.append(f"third_party[{idx + 1}] failed: {exc}")
+
+    for records, source_label, _ in recent_sources:
+        missing = missing_issues_since_latest(conn, records)
+        if missing:
+            errors.append(f"{source_label} missing sample={','.join(missing[:10])}")
+    raise RuntimeError(" | ".join(errors) if errors else "No online source configured.")
+
+
+
 def upsert_draw(conn: sqlite3.Connection, record: DrawRecord, source: str) -> str:
+    validate_draw_record(record)
     now = utc_now()
     existing = conn.execute("SELECT issue_no FROM draws WHERE issue_no = ?", (record.issue_no,)).fetchone()
     if existing:
@@ -618,6 +1400,19 @@ def sync_from_csv(conn: sqlite3.Connection, csv_path: str, source: str = "local_
 
 
 def sync_from_records(conn: sqlite3.Connection, records: List[DrawRecord], source: str) -> Tuple[int, int, int]:
+    if records:
+        latest_existing = conn.execute(
+            "SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
+        ).fetchone()
+        latest_incoming = max(records, key=lambda r: issue_sort_key(r.issue_no) or -1)
+        if latest_existing:
+            existing_key = issue_sort_key(str(latest_existing["issue_no"]))
+            incoming_key = issue_sort_key(latest_incoming.issue_no)
+            if existing_key is not None and incoming_key is not None and incoming_key < existing_key:
+                print(
+                    f"Warning: {source} latest issue {latest_incoming.issue_no} is behind "
+                    f"database latest {latest_existing['issue_no']}."
+                )
     inserted, updated = 0, 0
     for r in records:
         result = upsert_draw(conn, r, source)
@@ -641,7 +1436,10 @@ def parse_issue(issue_no: str) -> Optional[Tuple[str, int, int]]:
     year_s, seq_s = parts
     if not (year_s.isdigit() and seq_s.isdigit()):
         return None
-    return year_s, int(seq_s), len(seq_s)
+    seq = int(seq_s)
+    if not (1 <= seq <= 366):
+        return None
+    return year_s, seq, len(seq_s)
 
 
 def issue_sort_key(issue_no: str) -> Optional[int]:
@@ -656,12 +1454,47 @@ def build_issue(year_s: str, seq: int, width: int) -> str:
     return f"{year_s}/{str(seq).zfill(width)}"
 
 
-def next_issue(issue_no: str) -> str:
+def next_issue(issue_no: str, draw_date: Optional[str] = None) -> str:
     parsed = parse_issue(issue_no)
     if not parsed:
         return issue_no
     year, seq, width = parsed
-    return f"{year}/{str(seq + 1).zfill(width)}"
+    normalized_date = _parse_date(draw_date or "")
+    if normalized_date:
+        date_value = datetime.strptime(normalized_date, "%Y-%m-%d")
+        if date_value.month == 12 and date_value.day >= YEAR_END_ROLLOVER_DAY:
+            next_year = str(int(year) + 1).zfill(len(year))
+            return build_issue(next_year, 1, width)
+    return build_issue(year, seq + 1, width)
+
+
+def missing_issues_between(previous_issue: str, current_issue: str) -> List[str]:
+    previous = parse_issue(previous_issue)
+    current = parse_issue(current_issue)
+    if not previous or not current:
+        return []
+    previous_year, previous_seq, _ = previous
+    current_year, current_seq, current_width = current
+    if (int(current_year), current_seq) <= (int(previous_year), previous_seq):
+        return []
+
+    if int(current_year) == int(previous_year):
+        return [
+            build_issue(current_year, seq, current_width)
+            for seq in range(previous_seq + 1, current_seq)
+        ]
+    if int(current_year) == int(previous_year) + 1:
+        return [build_issue(current_year, seq, current_width) for seq in range(1, current_seq)]
+
+    missing = [
+        build_issue(str(year).zfill(len(previous_year)), 1, 3)
+        for year in range(int(previous_year) + 1, int(current_year))
+    ]
+    missing.extend(
+        build_issue(current_year, seq, current_width)
+        for seq in range(1, current_seq)
+    )
+    return missing
 
 
 def missing_issues_since_latest(conn: sqlite3.Connection, incoming: List[DrawRecord]) -> List[str]:
@@ -670,39 +1503,21 @@ def missing_issues_since_latest(conn: sqlite3.Connection, incoming: List[DrawRec
         return []
 
     latest_issue = str(latest_row["issue_no"])
-    latest_parsed = parse_issue(latest_issue)
     latest_key = issue_sort_key(latest_issue)
-    if not latest_parsed or latest_key is None:
+    if latest_key is None:
         return []
 
-    incoming_set = {r.issue_no for r in incoming}
-    incoming_keys = [issue_sort_key(r.issue_no) for r in incoming if issue_sort_key(r.issue_no) is not None]
-    if not incoming_keys:
-        return []
-
-    max_key = max(incoming_keys)
-    if max_key <= latest_key:
-        return []
-
-    year_s, seq, width = latest_parsed
+    future_records = [
+        record
+        for record in incoming
+        if (issue_sort_key(record.issue_no) or -1) > latest_key
+    ]
+    future_records.sort(key=lambda record: issue_sort_key(record.issue_no) or -1)
     missing: List[str] = []
-    probe_key = latest_key
-    probe_year = int(year_s)
-    probe_seq = seq
-
-    while probe_key < max_key:
-        probe_seq += 1
-        if probe_seq > 366:
-            probe_year += 1
-            probe_seq = 1
-            width = 3
-        issue = build_issue(str(probe_year).zfill(len(year_s)), probe_seq, width)
-        probe_key = probe_year * 1000 + probe_seq
-        if issue not in incoming_set:
-            exists = conn.execute("SELECT 1 FROM draws WHERE issue_no = ? LIMIT 1", (issue,)).fetchone()
-            if not exists:
-                missing.append(issue)
-
+    previous_issue = latest_issue
+    for record in future_records:
+        missing.extend(missing_issues_between(previous_issue, record.issue_no))
+        previous_issue = record.issue_no
     return missing
 
 
@@ -952,20 +1767,37 @@ def mine_pattern_config_from_rows(rows: Sequence[sqlite3.Row]) -> Dict[str, floa
     return best_cfg
 
 
+def mined_config_for_history(rows: Sequence[sqlite3.Row]) -> Dict[str, float]:
+    refit_count = (len(rows) // MINED_CONFIG_REBUILD_INTERVAL) * MINED_CONFIG_REBUILD_INTERVAL
+    if refit_count < 120:
+        return _default_mined_config()
+    return mine_pattern_config_from_rows(rows[:refit_count])
+
+
 def ensure_mined_pattern_config(conn: sqlite3.Connection, force: bool = False) -> Dict[str, float]:
+    latest = conn.execute(
+        "SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
+    ).fetchone()
+    latest_issue = str(latest["issue_no"]) if latest else ""
     if not force:
         cached = get_model_state(conn, MINED_CONFIG_KEY)
         if cached:
             try:
                 obj = json.loads(cached)
-                if isinstance(obj, dict):
-                    return obj
-            except Exception:
+                if isinstance(obj, dict) and obj.get("through_issue") == latest_issue:
+                    cfg = obj.get("config")
+                    if isinstance(cfg, dict):
+                        return cfg
+            except (TypeError, ValueError):
                 pass
 
     rows = _draws_ordered_asc(conn)
-    cfg = mine_pattern_config_from_rows(rows)
-    set_model_state(conn, MINED_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
+    cfg = mined_config_for_history(rows)
+    set_model_state(
+        conn,
+        MINED_CONFIG_KEY,
+        json.dumps({"through_issue": latest_issue, "config": cfg}, ensure_ascii=False),
+    )
     conn.commit()
     return cfg
 
@@ -977,6 +1809,196 @@ def _rank_vote_score(score_maps: Sequence[Dict[int, float]]) -> Dict[int, float]
         for rank, (n, _) in enumerate(ranked):
             votes[n] += float(49 - rank)
     return _normalize(votes)
+
+
+def _softmax_weights(values: Dict[str, float]) -> Dict[str, float]:
+    if not values:
+        return {}
+    peak = max(values.values())
+    exps = {key: math.exp(value - peak) for key, value in values.items()}
+    total = sum(exps.values())
+    return {key: value / total for key, value in exps.items()}
+
+
+def _percentile_rank_map(score_map: Dict[int, float]) -> Dict[int, float]:
+    items = sorted(score_map.items(), key=lambda x: (-x[1], x[0]))
+    if not items:
+        return {}
+    ranks: Dict[int, float] = {}
+    index = 0
+    while index < len(items):
+        end = index + 1
+        while end < len(items) and abs(items[end][1] - items[index][1]) < 1e-12:
+            end += 1
+        average_rank = (index + end - 1) / 2.0
+        value = 1.0 - average_rank / (len(items) - 1) if len(items) > 1 else 1.0
+        for item in items[index:end]:
+            ranks[item[0]] = value
+        index = end
+    return ranks
+
+
+def _rank_correlation(left: Dict[int, float], right: Dict[int, float]) -> float:
+    numbers = [n for n in ALL_NUMBERS if n in left and n in right]
+    if len(numbers) < 2:
+        return 0.0
+    left_mean = sum(left[n] for n in numbers) / len(numbers)
+    right_mean = sum(right[n] for n in numbers) / len(numbers)
+    left_var = sum((left[n] - left_mean) ** 2 for n in numbers)
+    right_var = sum((right[n] - right_mean) ** 2 for n in numbers)
+    if left_var <= 1e-12 or right_var <= 1e-12:
+        return 0.0
+    covariance = sum((left[n] - left_mean) * (right[n] - right_mean) for n in numbers)
+    return covariance / math.sqrt(left_var * right_var)
+
+
+def _adaptive_performance_weights(
+    conn: sqlite3.Connection,
+    target_issue: str,
+    metric: str,
+) -> Dict[str, float]:
+    placeholders = ",".join("?" for _ in ADAPTIVE_EXPERT_IDS)
+    target = conn.execute(
+        "SELECT draw_date FROM draws WHERE issue_no = ?",
+        (target_issue,),
+    ).fetchone()
+    params: List[object] = list(ADAPTIVE_EXPERT_IDS)
+    date_filter = ""
+    if target:
+        date_filter = "AND d.draw_date < ?"
+        params.append(str(target["draw_date"]))
+    params.append(ADAPTIVE_PERFORMANCE_WINDOW)
+    rows = conn.execute(
+        f"""
+        WITH ranked AS (
+          SELECT r.strategy, r.hit_rate, COALESCE(r.special_hit, 0) AS special_hit,
+                 d.draw_date,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY r.strategy
+                   ORDER BY d.draw_date DESC, r.issue_no DESC
+                 ) AS recency
+          FROM prediction_runs r
+          JOIN draws d ON d.issue_no = r.issue_no
+          WHERE r.status = 'REVIEWED'
+            AND r.strategy IN ({placeholders})
+            {date_filter}
+        )
+        SELECT strategy, hit_rate, special_hit
+        FROM ranked
+        WHERE recency <= ?
+        ORDER BY strategy, recency
+        """,
+        params,
+    ).fetchall()
+
+    history = {strategy: [] for strategy in ADAPTIVE_EXPERT_IDS}
+    for row in rows:
+        value = float(row["hit_rate"]) if metric == "main" else float(row["special_hit"])
+        history[str(row["strategy"])].append(value)
+
+    baseline = 6.0 / 49.0 if metric == "main" else 1.0 / 49.0
+    logits: Dict[str, float] = {}
+    for strategy in ADAPTIVE_EXPERT_IDS:
+        values = history[strategy]
+        if not values:
+            logits[strategy] = 0.0
+            continue
+        decay_weights = [ADAPTIVE_PERFORMANCE_DECAY ** index for index in range(len(values))]
+        weight_sum = sum(decay_weights)
+        mean = sum(weight * value for weight, value in zip(decay_weights, values)) / weight_sum
+        effective_n = weight_sum * weight_sum / sum(weight * weight for weight in decay_weights)
+        shrunk_excess = (mean - baseline) * effective_n / (effective_n + ADAPTIVE_PRIOR_STRENGTH)
+        logits[strategy] = max(-1.0, min(1.0, 100.0 * shrunk_excess))
+    return _softmax_weights(logits)
+
+
+def _adaptive_coherence_weights(rank_maps: Dict[str, Dict[int, float]]) -> Dict[str, float]:
+    if len(ADAPTIVE_EXPERT_IDS) < 2:
+        return {strategy: 1.0 / len(ADAPTIVE_EXPERT_IDS) for strategy in ADAPTIVE_EXPERT_IDS}
+    coherence: Dict[str, float] = {}
+    for strategy in ADAPTIVE_EXPERT_IDS:
+        correlations = [
+            _rank_correlation(rank_maps[strategy], rank_maps[other])
+            for other in ADAPTIVE_EXPERT_IDS
+            if other != strategy
+        ]
+        coherence[strategy] = (sum(correlations) / len(correlations) + 1.0) / 2.0
+    return _softmax_weights({key: 4.0 * (value - 0.5) for key, value in coherence.items()})
+
+
+def _combine_adaptive_weights(
+    performance: Dict[str, float],
+    coherence: Dict[str, float],
+) -> Dict[str, float]:
+    mixed = {
+        strategy: (1.0 - ADAPTIVE_COHERENCE_BETA) * performance[strategy]
+        + ADAPTIVE_COHERENCE_BETA * coherence[strategy]
+        for strategy in ADAPTIVE_EXPERT_IDS
+    }
+    total = sum(mixed.values())
+    normalized = {strategy: value / total for strategy, value in mixed.items()}
+    excess = {
+        strategy: max(0.0, value - ADAPTIVE_WEIGHT_FLOOR)
+        for strategy, value in normalized.items()
+    }
+    excess_total = sum(excess.values())
+    remaining = 1.0 - ADAPTIVE_WEIGHT_FLOOR * len(ADAPTIVE_EXPERT_IDS)
+    if excess_total <= 0.0:
+        return {strategy: 1.0 / len(ADAPTIVE_EXPERT_IDS) for strategy in ADAPTIVE_EXPERT_IDS}
+    return {
+        strategy: ADAPTIVE_WEIGHT_FLOOR + remaining * excess[strategy] / excess_total
+        for strategy in ADAPTIVE_EXPERT_IDS
+    }
+
+
+def generate_adaptive_strategy(
+    conn: sqlite3.Connection,
+    target_issue: str,
+    expert_score_maps: Dict[str, Dict[int, float]],
+) -> Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]:
+    rank_maps = {
+        strategy: _percentile_rank_map(expert_score_maps[strategy])
+        for strategy in ADAPTIVE_EXPERT_IDS
+    }
+    main_weights = _combine_adaptive_weights(
+        _adaptive_performance_weights(conn, target_issue, "main"),
+        _adaptive_coherence_weights(rank_maps),
+    )
+    special_weights = _combine_adaptive_weights(
+        _adaptive_performance_weights(conn, target_issue, "special"),
+        _adaptive_coherence_weights(rank_maps),
+    )
+
+    scores: Dict[int, float] = {}
+    for number in ALL_NUMBERS:
+        mean = sum(main_weights[strategy] * rank_maps[strategy][number] for strategy in ADAPTIVE_EXPERT_IDS)
+        variance = sum(
+            main_weights[strategy] * (rank_maps[strategy][number] - mean) ** 2
+            for strategy in ADAPTIVE_EXPERT_IDS
+        )
+        consensus = sum(
+            main_weights[strategy]
+            for strategy in ADAPTIVE_EXPERT_IDS
+            if rank_maps[strategy][number] >= 0.60
+        )
+        scores[number] = mean - 0.15 * variance + 0.05 * consensus
+
+    picked = _pick_top_six(scores, "一致性自适应集成")
+    main_set = {number for number, _, _, _ in picked}
+    special_scores = {
+        number: sum(
+            special_weights[strategy] * rank_maps[strategy][number]
+            for strategy in ADAPTIVE_EXPERT_IDS
+        )
+        for number in ALL_NUMBERS
+    }
+    candidates = [
+        (number, score)
+        for number, score in sorted(special_scores.items(), key=lambda x: (-x[1], x[0]))
+        if number not in main_set
+    ]
+    special_number, special_score = candidates[0]
+    return picked, special_number, special_score, scores
 
 
 def _build_candidate_pools(scores: Dict[int, float], main6: List[int]) -> Dict[int, List[int]]:
@@ -1027,6 +2049,7 @@ def get_pool_numbers_for_run(conn: sqlite3.Connection, run_id: int, pool_size: i
 def _ensemble_strategy(
     draws: List[List[int]],
     mined_cfg: Optional[Dict[str, float]],
+    adaptive_score_map: Optional[Dict[int, float]] = None,
 ) -> Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]:
     m_hot = _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.8, "w_omit": 0.0, "w_mom": 0.2}, "热号策略")
     m_cold = _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.0, "w_omit": 0.7, "w_mom": 0.3}, "冷号回补")
@@ -1039,6 +2062,8 @@ def _ensemble_strategy(
     m_mined = _apply_weight_config(draws, mined_cfg or _default_mined_config(), "规律挖掘")
 
     score_maps = [m_hot[3], m_cold[3], m_mom[3], m_bal[3], m_mined[3]]
+    if adaptive_score_map is not None:
+        score_maps.append(adaptive_score_map)
 
     voted = _rank_vote_score(score_maps)
     picked = _pick_top_six(voted, "集成投票")
@@ -1054,6 +2079,7 @@ def generate_strategy(
     draws: List[List[int]],
     strategy: str,
     mined_config: Optional[Dict[str, float]] = None,
+    adaptive_score_map: Optional[Dict[int, float]] = None,
 ) -> Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]:
     if strategy == "hot_v1":
         return _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.8, "w_omit": 0.0, "w_mom": 0.2}, "热号策略")
@@ -1063,6 +2089,10 @@ def generate_strategy(
         return _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.1, "w_omit": 0.0, "w_mom": 0.9}, "近期动量")
     if strategy == "ensemble_v2":
         return _ensemble_strategy(draws, mined_config)
+    if strategy == ADAPTIVE_ENSEMBLE_STRATEGY_ID:
+        if adaptive_score_map is None:
+            raise ValueError("Adaptive ensemble strategy requires the adaptive expert score map")
+        return _ensemble_strategy(draws, mined_config, adaptive_score_map=adaptive_score_map)
     if strategy == "pattern_mined_v1":
         cfg = mined_config or _default_mined_config()
         return _apply_weight_config(draws, cfg, "规律挖掘")
@@ -1073,22 +2103,53 @@ def generate_strategy(
     )
 
 
+def load_draw_rows_before_issue(conn: sqlite3.Connection, issue_no: str) -> List[sqlite3.Row]:
+    target_key = issue_sort_key(issue_no)
+    if target_key is None:
+        raise ValueError(f"Invalid issue number: {issue_no}")
+    return [
+        row
+        for row in _draws_ordered_asc(conn)
+        if (issue_sort_key(str(row["issue_no"])) or -1) < target_key
+    ]
+
+
 def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = None) -> str:
-    row = conn.execute("SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1").fetchone()
+    row = conn.execute(
+        "SELECT issue_no, draw_date FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
+    ).fetchone()
     if not row:
         raise RuntimeError("No draws found. Run sync/bootstrap first.")
-    target_issue = issue_no or next_issue(row["issue_no"])
-    draws = load_recent_draws(conn, 200)
+    latest_issue = str(row["issue_no"])
+    target_issue = issue_no or next_issue(latest_issue, str(row["draw_date"]))
+    as_of_rows = load_draw_rows_before_issue(conn, target_issue)
+    draws = [json.loads(r["numbers_json"]) for r in as_of_rows[-200:]]
     if len(draws) < 20:
         raise RuntimeError("Need at least 20 draws to generate predictions.")
-    mined_cfg = ensure_mined_pattern_config(conn, force=False)
+    latest_key = issue_sort_key(latest_issue)
+    target_key = issue_sort_key(target_issue)
+    if latest_key is not None and target_key is not None and target_key <= latest_key:
+        mined_cfg = mined_config_for_history(as_of_rows)
+    else:
+        mined_cfg = ensure_mined_pattern_config(conn, force=False)
 
+    expert_score_maps: Dict[str, Dict[int, float]] = {}
     for strategy in STRATEGY_IDS:
         now = utc_now()
         existing = conn.execute(
-            "SELECT id FROM prediction_runs WHERE issue_no = ? AND strategy = ?",
+            "SELECT id, status FROM prediction_runs WHERE issue_no = ? AND strategy = ?",
             (target_issue, strategy),
         ).fetchone()
+        if existing and str(existing["status"]) == "REVIEWED":
+            if strategy in ADAPTIVE_EXPERT_IDS:
+                expert_score_maps[strategy] = generate_strategy(draws, strategy, mined_config=mined_cfg)[3]
+            elif strategy == ADAPTIVE_STRATEGY_ID:
+                expert_score_maps[strategy] = generate_adaptive_strategy(
+                    conn,
+                    target_issue,
+                    expert_score_maps,
+                )[3]
+            continue
         if existing:
             run_id = existing["id"]
             conn.execute(
@@ -1114,7 +2175,21 @@ def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = Non
             )
             run_id = cur.lastrowid
 
-        picks, special_number, special_score, score_map = generate_strategy(draws, strategy, mined_config=mined_cfg)
+        if strategy == ADAPTIVE_STRATEGY_ID:
+            picks, special_number, special_score, score_map = generate_adaptive_strategy(
+                conn,
+                target_issue,
+                expert_score_maps,
+            )
+        else:
+            picks, special_number, special_score, score_map = generate_strategy(
+                draws,
+                strategy,
+                mined_config=mined_cfg,
+                adaptive_score_map=expert_score_maps.get(ADAPTIVE_STRATEGY_ID),
+            )
+        if strategy in ADAPTIVE_EXPERT_IDS or strategy == ADAPTIVE_STRATEGY_ID:
+            expert_score_maps[strategy] = score_map
         main_numbers = [n for n, _, _, _ in picks]
         conn.executemany(
             """
@@ -1151,6 +2226,12 @@ def run_historical_backtest(
     if rebuild:
         conn.execute(
             """
+            DELETE FROM prediction_picks
+            WHERE run_id IN (SELECT id FROM prediction_runs WHERE issue_no IN (SELECT issue_no FROM draws))
+            """
+        )
+        conn.execute(
+            """
             DELETE FROM prediction_pools
             WHERE run_id IN (SELECT id FROM prediction_runs WHERE issue_no IN (SELECT issue_no FROM draws))
             """
@@ -1161,7 +2242,6 @@ def run_historical_backtest(
             WHERE issue_no IN (SELECT issue_no FROM draws)
             """
         )
-        conn.commit()
 
     issues_processed = 0
     runs_processed = 0
@@ -1177,34 +2257,62 @@ def run_historical_backtest(
     for i in range(min_history, len(draws)):
         target = draws[i]
         issue_no = str(target["issue_no"])
-        existing = conn.execute(
+        existing_rows = conn.execute(
             """
-            SELECT COUNT(*) AS c
+            SELECT strategy
             FROM prediction_runs
             WHERE issue_no = ? AND status = 'REVIEWED'
             """,
             (issue_no,),
-        ).fetchone()
-        if existing and int(existing["c"]) >= len(STRATEGY_IDS):
+        ).fetchall()
+        existing_strategies = {str(row["strategy"]) for row in existing_rows}
+        if len(existing_strategies) >= len(STRATEGY_IDS):
             continue
+        strategies_to_process = [
+            strategy for strategy in STRATEGY_IDS if strategy not in existing_strategies
+        ]
 
         history_desc = [json.loads(draws[j]["numbers_json"]) for j in range(i - 1, -1, -1)]
         winning_main = set(json.loads(target["numbers_json"]))
         winning_special = int(target["special_number"])
+        expert_score_maps: Dict[str, Dict[int, float]] = {}
+        needs_adaptive = (
+            ADAPTIVE_STRATEGY_ID in strategies_to_process
+            or ADAPTIVE_ENSEMBLE_STRATEGY_ID in strategies_to_process
+        )
+        if needs_adaptive:
+            for expert in ADAPTIVE_EXPERT_IDS:
+                expert_score_maps[expert] = generate_strategy(history_desc, expert)[3]
+            if ADAPTIVE_STRATEGY_ID not in strategies_to_process:
+                expert_score_maps[ADAPTIVE_STRATEGY_ID] = generate_adaptive_strategy(
+                    conn,
+                    issue_no,
+                    expert_score_maps,
+                )[3]
 
-        for strategy in STRATEGY_IDS:
+        for strategy in strategies_to_process:
             mined_cfg = None
             if strategy == "pattern_mined_v1":
-                # Refit mined config every 50 issues to avoid using future information.
-                bucket = i // 50
+                # Keep live and backtest on the same 50-issue refit bucket.
+                bucket = i // MINED_CONFIG_REBUILD_INTERVAL
                 if bucket not in mined_cfg_cache:
-                    mined_cfg_cache[bucket] = mine_pattern_config_from_rows(draws[:i])
+                    mined_cfg_cache[bucket] = mined_config_for_history(draws[:i])
                 mined_cfg = mined_cfg_cache[bucket]
-            main_picks, special_number, special_score, score_map = generate_strategy(
-                history_desc,
-                strategy,
-                mined_config=mined_cfg,
-            )
+            if strategy == ADAPTIVE_STRATEGY_ID:
+                main_picks, special_number, special_score, score_map = generate_adaptive_strategy(
+                    conn,
+                    issue_no,
+                    expert_score_maps,
+                )
+            else:
+                main_picks, special_number, special_score, score_map = generate_strategy(
+                    history_desc,
+                    strategy,
+                    mined_config=mined_cfg,
+                    adaptive_score_map=expert_score_maps.get(ADAPTIVE_STRATEGY_ID),
+                )
+            if strategy in ADAPTIVE_EXPERT_IDS or strategy == ADAPTIVE_STRATEGY_ID:
+                expert_score_maps[strategy] = score_map
             picked_main = [n for n, _, _, _ in main_picks]
             pools = _build_candidate_pools(score_map, picked_main)
             hit_count = len([n for n in picked_main if n in winning_main])
@@ -1290,6 +2398,8 @@ def run_historical_backtest(
             runs_processed += 1
 
         issues_processed += 1
+        if not rebuild and issues_processed % 50 == 0:
+            conn.commit()
         if (
             issues_processed == 1
             or issues_processed == total_targets
@@ -1468,26 +2578,31 @@ def get_picks_for_run(conn: sqlite3.Connection, run_id: int) -> Tuple[List[int],
 
 
 def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
-    draws = load_recent_draws(conn, 200)
-    if len(draws) < 20:
-        return 0
-    mined_cfg = ensure_mined_pattern_config(conn, force=False)
-
     runs = conn.execute(
         """
-        SELECT id, strategy
+        SELECT id, issue_no, strategy
         FROM prediction_runs
         WHERE status='PENDING'
         """
     ).fetchall()
     patched = 0
+    history_cache: Dict[str, List[List[int]]] = {}
+    mined_cache: Dict[str, Dict[str, float]] = {}
     for run in runs:
         run_id = int(run["id"])
+        issue_no = str(run["issue_no"])
         existing_special = conn.execute(
             "SELECT 1 FROM prediction_picks WHERE run_id = ? AND pick_type = 'SPECIAL' LIMIT 1",
             (run_id,),
         ).fetchone()
         if existing_special:
+            continue
+
+        if issue_no not in history_cache:
+            rows = load_draw_rows_before_issue(conn, issue_no)
+            history_cache[issue_no] = [json.loads(r["numbers_json"]) for r in rows[-200:]]
+        draws = history_cache[issue_no]
+        if len(draws) < 20:
             continue
 
         mains = conn.execute(
@@ -1496,7 +2611,12 @@ def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
         ).fetchall()
         main_set = {int(r["number"]) for r in mains}
         strategy_name = str(run["strategy"])
-        cfg = mined_cfg if strategy_name == "pattern_mined_v1" else None
+        if strategy_name == "pattern_mined_v1":
+            if issue_no not in mined_cache:
+                mined_cache[issue_no] = mine_pattern_config_from_rows(load_draw_rows_before_issue(conn, issue_no))
+            cfg = mined_cache[issue_no]
+        else:
+            cfg = None
         _, special_number, special_score, _ = generate_strategy(draws, strategy_name, mined_config=cfg)
 
         if special_number in main_set:
@@ -1505,14 +2625,15 @@ def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
                     special_number = n
                     break
 
-        conn.execute(
+        cursor = conn.execute(
             """
             INSERT OR IGNORE INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
             VALUES (?, 'SPECIAL', ?, 1, ?, '特别号补齐')
             """,
             (run_id, special_number, float(special_score)),
         )
-        patched += 1
+        if cursor.rowcount > 0:
+            patched += 1
 
     if patched > 0:
         conn.commit()
@@ -1520,7 +2641,6 @@ def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
 
 
 def print_recommendation_sheet(conn: sqlite3.Connection, limit: int = 8) -> None:
-    backfill_missing_special_picks(conn)
     rows = get_pending_runs(conn, limit=limit)
     print("\n6/10/14/20 推荐单:")
     if not rows:
@@ -1554,9 +2674,18 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
     else:
         print("暂无开奖数据。")
 
+    sync_state = get_sync_state(conn)
+    if sync_state.get("last_sync_at"):
+        print(
+            f"最近同步: {sync_state['last_sync_at']} | 源: {sync_state.get('last_sync_source', '--')} "
+            f"| 最新期: {sync_state.get('last_sync_issue', '--')}"
+        )
+    if sync_state.get("last_check_at"):
+        print(f"最近检查: {sync_state['last_check_at']} | 源: {sync_state.get('last_check_source', '--')}")
+
     print_recommendation_sheet(conn, limit=8)
 
-    print("\n策略平均命中率:")
+    print("\n策略平均主号命中率（命中数/6）:")
     stats = get_review_stats(conn)
     if not stats:
         print("  (暂无复盘)")
@@ -1568,6 +2697,180 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
             f"14={float(s['avg_rate_14'] or 0) * 100:.2f}% 20={float(s['avg_rate_20'] or 0) * 100:.2f}% "
             f"特别号命中率={s['special_rate'] * 100:.2f}% 至少中1个={s['hit1_rate'] * 100:.2f}% 至少中2个={s['hit2_rate'] * 100:.2f}%"
         )
+
+
+def refresh_after_sync(
+    conn: sqlite3.Connection,
+    remine: bool = False,
+    with_backtest: bool = False,
+) -> Tuple[Dict[str, float], int, int, int, str, int]:
+    mined_cfg = ensure_mined_pattern_config(conn, force=remine)
+    reviewed = review_latest(conn)
+    bt_issues, bt_runs = 0, 0
+    if with_backtest:
+        bt_issues, bt_runs = run_historical_backtest(conn, rebuild=False)
+    issue = generate_predictions(conn)
+    patched = backfill_missing_special_picks(conn)
+    return mined_cfg, reviewed, bt_issues, bt_runs, issue, patched
+
+
+def _backup_database_file(source_path: str, destination_path: str) -> None:
+    source = connect_db(source_path)
+    try:
+        destination = sqlite3.connect(destination_path, timeout=30)
+        try:
+            source.backup(destination)
+            destination.commit()
+        finally:
+            destination.close()
+    finally:
+        source.close()
+
+
+def _assert_database_healthy(path: str, validate_records: bool = False) -> None:
+    conn = connect_db(path)
+    try:
+        integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
+        foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if integrity != ["ok"]:
+            raise RuntimeError(f"Database integrity check failed for {path}: {integrity}")
+        if foreign_keys:
+            raise RuntimeError(f"Database foreign key check failed for {path}: {len(foreign_keys)} issue(s)")
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}."
+            )
+        if validate_records and version == SCHEMA_VERSION:
+            schema_issues = validate_schema_objects(conn)
+            if schema_issues:
+                raise RuntimeError(
+                    f"Database schema object validation failed for {path}: {'; '.join(schema_issues[:5])}"
+                )
+            issues = validate_database_records(conn)
+            if issues:
+                raise RuntimeError(f"Database record validation failed for {path}: {'; '.join(issues[:5])}")
+    finally:
+        conn.close()
+
+
+def _migrate_database_file(path: str) -> None:
+    conn = connect_db(path)
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version < SCHEMA_VERSION:
+            init_db(conn)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+
+def _remove_database_sidecars(path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+
+
+def cmd_backup(args: argparse.Namespace) -> None:
+    source_path = Path(args.db)
+    output_path = Path(args.output).expanduser()
+    if not source_path.exists():
+        raise FileNotFoundError(f"Database not found: {source_path}")
+    if output_path.exists() and not args.force:
+        raise FileExistsError(f"Backup already exists: {output_path} (use --force to overwrite)")
+    if source_path.resolve() == output_path.resolve():
+        raise ValueError("Backup output must differ from the source database")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{output_path.name}.", suffix=".tmp", dir=str(output_path.parent)
+    )
+    os.close(fd)
+    try:
+        _backup_database_file(str(source_path), temp_name)
+        _assert_database_healthy(temp_name, validate_records=True)
+        if output_path.exists() and not args.force:
+            raise FileExistsError(f"Backup already exists: {output_path}")
+        _remove_database_sidecars(output_path)
+        os.replace(temp_name, output_path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
+    print(f"Backup created: {output_path} ({output_path.stat().st_size} bytes)")
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    source_path = Path(args.input).expanduser()
+    target_path = Path(args.db)
+    if not source_path.exists():
+        raise FileNotFoundError(f"Backup not found: {source_path}")
+    if source_path.resolve() == target_path.resolve():
+        raise ValueError("Restore input must differ from the target database")
+    if target_path.exists() and not args.force:
+        raise FileExistsError(f"Target database already exists: {target_path} (use --force to overwrite)")
+    _assert_database_healthy(str(source_path), validate_records=True)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.", suffix=".restore.tmp", dir=str(target_path.parent)
+    )
+    os.close(fd)
+    try:
+        _backup_database_file(str(source_path), temp_name)
+        _migrate_database_file(temp_name)
+        _assert_database_healthy(temp_name, validate_records=True)
+        if target_path.exists():
+            restored = connect_db(temp_name)
+            target = connect_db(str(target_path))
+            try:
+                restored.backup(target)
+                target.commit()
+            finally:
+                target.close()
+                restored.close()
+            _assert_database_healthy(str(target_path), validate_records=True)
+        else:
+            _remove_database_sidecars(target_path)
+            os.replace(temp_name, target_path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
+    print(f"Database restored: {target_path}")
+
+
+def cmd_check(args: argparse.Namespace) -> None:
+    if not Path(args.db).exists():
+        raise FileNotFoundError(f"Database not found: {args.db}")
+    conn = connect_db(args.db)
+    try:
+        status = get_database_status(conn)
+    finally:
+        conn.close()
+    print(json.dumps(status, ensure_ascii=False, indent=2))
+    if status["integrity_check"] != ["ok"]:
+        raise RuntimeError("Database integrity check failed")
+    if status["foreign_key_check"]:
+        raise RuntimeError("Database foreign key check failed")
+    if status["schema_version"] != SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Database schema version {status['schema_version']} is not current ({SCHEMA_VERSION})"
+        )
+    if status["schema_object_issues"]:
+        raise RuntimeError("Database schema object validation failed")
+    if status["record_issues"]:
+        raise RuntimeError("Database record validation failed")
+
+
+def cmd_maintain(args: argparse.Namespace) -> None:
+    conn = connect_db(args.db)
+    try:
+        init_db(conn)
+        conn.execute("ANALYZE")
+        conn.execute("PRAGMA optimize")
+        conn.commit()
+        if args.vacuum:
+            conn.execute("VACUUM")
+        status = get_database_status(conn)
+    finally:
+        conn.close()
+    print(json.dumps(status, ensure_ascii=False, indent=2))
+    if status["integrity_check"] != ["ok"] or status["foreign_key_check"] or status["schema_object_issues"] or status["record_issues"]:
+        raise RuntimeError("Database maintenance completed with validation errors")
 
 
 def cmd_bootstrap(args: argparse.Namespace) -> None:
@@ -1588,12 +2891,17 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
                 third_party_max_pages=args.third_party_max_pages,
             )
             total, inserted, updated = sync_from_records(conn, records, source="third_party_api_1")
+        elif args.source == "marksix6":
+            records = fetch_marksix6_records(args.marksix6_url)
+            total, inserted, updated = sync_from_records(conn, records, source="marksix6_api")
         elif args.source == "auto":
             try:
                 records, source_label, used_url = fetch_online_records_with_multi_fallback(
                     args.official_url,
                     third_party_urls,
                     third_party_max_pages=args.third_party_max_pages,
+                    marksix6_url=args.marksix6_url,
+                    lottery_hk_url=args.lottery_hk_url,
                 )
                 total, inserted, updated = sync_from_records(conn, records, source=source_label)
                 print(f"Bootstrap source: {used_url}")
@@ -1614,6 +2922,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
         configured_urls = parse_url_list(args.third_party_url or [])
         third_party_urls = configured_urls if configured_urls else THIRD_PARTY_URLS_DEFAULT
         used_source_url = ""
+        source_label = args.source
         if args.source == "official":
             records = fetch_records_from_url(
                 args.official_url,
@@ -1627,6 +2936,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
                         f"Continuity check failed. Missing {len(missing)} issues, sample={','.join(missing[:10])}"
                     )
             total, inserted, updated = sync_from_records(conn, records, source="official_api")
+            source_label = "official_api"
             used_source_url = args.official_url
         elif args.source == "third_party":
             if not third_party_urls:
@@ -1643,14 +2953,44 @@ def cmd_sync(args: argparse.Namespace) -> None:
                         f"Continuity check failed. Missing {len(missing)} issues, sample={','.join(missing[:10])}"
                     )
             total, inserted, updated = sync_from_records(conn, records, source="third_party_api_1")
+            source_label = "third_party_api_1"
             used_source_url = third_party_urls[0]
-        elif args.source == "auto":
-            if has_any_draw(conn):
-                records, source_label, used_url = fetch_online_records_with_multi_fallback(
-                    args.official_url,
-                    third_party_urls,
-                    third_party_max_pages=args.third_party_max_pages,
-                )
+        elif args.source == "marksix6":
+            records = fetch_marksix6_records(args.marksix6_url)
+            if args.require_continuity:
+                missing = missing_issues_since_latest(conn, records)
+                if missing:
+                    raise RuntimeError(
+                        f"Continuity check failed. Missing {len(missing)} issues, sample={','.join(missing[:10])}"
+                    )
+            total, inserted, updated = sync_from_records(conn, records, source="marksix6_api")
+            source_label = "marksix6_api"
+            used_source_url = args.marksix6_url
+        elif args.source in ("auto", "latest"):
+            was_empty = not has_any_draw(conn)
+            if was_empty:
+                total, inserted, updated = sync_from_csv(conn, args.csv)
+                source_label = "csv"
+                used_source_url = args.csv
+            if args.source == "latest" or not was_empty:
+                if args.source == "latest":
+                    records, source_label, used_source_url = fetch_latest_records_with_fallback(
+                        conn,
+                        args.official_url,
+                        third_party_urls,
+                        third_party_max_pages=args.third_party_max_pages,
+                        marksix6_url=args.marksix6_url,
+                        require_continuity=args.require_continuity,
+                        lottery_hk_url=args.lottery_hk_url,
+                    )
+                else:
+                    records, source_label, used_source_url = fetch_online_records_with_multi_fallback(
+                        args.official_url,
+                        third_party_urls,
+                        third_party_max_pages=args.third_party_max_pages,
+                        marksix6_url=args.marksix6_url,
+                        lottery_hk_url=args.lottery_hk_url,
+                    )
                 if args.require_continuity:
                     missing = missing_issues_since_latest(conn, records)
                     if missing:
@@ -1658,18 +2998,23 @@ def cmd_sync(args: argparse.Namespace) -> None:
                             f"Continuity check failed. Missing {len(missing)} issues, sample={','.join(missing[:10])}"
                         )
                 total, inserted, updated = sync_from_records(conn, records, source=source_label)
-                used_source_url = used_url
-            else:
-                total, inserted, updated = sync_from_csv(conn, args.csv)
         else:
             total, inserted, updated = sync_from_csv(conn, args.csv)
-        mined_cfg = ensure_mined_pattern_config(conn, force=args.remine)
-        reviewed = review_latest(conn)
-        bt_issues, bt_runs = 0, 0
-        if args.with_backtest:
-            bt_issues, bt_runs = run_historical_backtest(conn, rebuild=False)
-        issue = generate_predictions(conn)
-        patched = backfill_missing_special_picks(conn)
+            source_label = "csv"
+            used_source_url = args.csv
+
+        mined_cfg, reviewed, bt_issues, bt_runs, issue, patched = refresh_after_sync(
+            conn,
+            remine=args.remine,
+            with_backtest=args.with_backtest,
+        )
+        latest = get_latest_draw(conn)
+        record_sync_state(
+            conn,
+            source_label,
+            used_source_url,
+            str(latest["issue_no"]) if latest else "",
+        )
         print(f"Sync done. total={total}, inserted={inserted}, updated={updated}, reviewed={reviewed}, next_prediction={issue}")
         print(f"Mined config: {json.dumps(mined_cfg, ensure_ascii=False)}")
         if bt_issues > 0:
@@ -1678,6 +3023,121 @@ def cmd_sync(args: argparse.Namespace) -> None:
             print(f"Sync source: {used_source_url}")
         if patched > 0:
             print(f"Patched missing special picks: {patched}")
+    finally:
+        conn.close()
+
+
+def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool:
+    if not has_any_draw(conn):
+        set_model_state(conn, REFRESH_REQUIRED_KEY, "1")
+        conn.commit()
+        sync_from_csv(conn, args.csv)
+
+    configured_urls = parse_url_list(args.third_party_url or [])
+    third_party_urls = configured_urls if configured_urls else THIRD_PARTY_URLS_DEFAULT
+    records, source_label, source_url = fetch_latest_records_with_fallback(
+        conn,
+        args.official_url,
+        third_party_urls,
+        third_party_max_pages=args.third_party_max_pages,
+        marksix6_url=args.marksix6_url,
+        require_continuity=args.require_continuity,
+        lottery_hk_url=args.lottery_hk_url,
+    )
+    latest = get_latest_draw(conn)
+    incoming_latest = max(records, key=lambda record: issue_sort_key(record.issue_no) or -1)
+    if latest:
+        latest_key = issue_sort_key(str(latest["issue_no"]))
+        incoming_key = issue_sort_key(incoming_latest.issue_no)
+        if latest_key is not None and incoming_key is not None and incoming_key <= latest_key:
+            if get_model_state(conn, REFRESH_REQUIRED_KEY) == "1":
+                mined_cfg, reviewed, bt_issues, bt_runs, issue, patched = refresh_after_sync(
+                    conn,
+                    remine=args.remine,
+                    with_backtest=args.with_backtest,
+                )
+                set_model_state(conn, REFRESH_REQUIRED_KEY, "0")
+                record_sync_state(
+                    conn,
+                    source_label,
+                    source_url,
+                    str(latest["issue_no"]),
+                )
+                print(
+                    f"[watch] recovered pending refresh reviewed={reviewed} "
+                    f"next_prediction={issue} source={source_label}",
+                    flush=True,
+                )
+                print(f"[watch] mined config: {json.dumps(mined_cfg, ensure_ascii=False)}", flush=True)
+                if bt_issues > 0:
+                    print(f"[watch] backtest updated: issues={bt_issues}, strategy_runs={bt_runs}", flush=True)
+                if patched > 0:
+                    print(f"[watch] patched missing special picks: {patched}", flush=True)
+                return True
+            record_sync_state(
+                conn,
+                source_label,
+                source_url,
+                str(latest["issue_no"]),
+                checked_only=True,
+            )
+            return False
+
+    set_model_state(conn, REFRESH_REQUIRED_KEY, "1")
+    conn.commit()
+    total, inserted, updated = sync_from_records(conn, records, source=source_label)
+    mined_cfg, reviewed, bt_issues, bt_runs, issue, patched = refresh_after_sync(
+        conn,
+        remine=args.remine,
+        with_backtest=args.with_backtest,
+    )
+    latest = get_latest_draw(conn)
+    set_model_state(conn, REFRESH_REQUIRED_KEY, "0")
+    record_sync_state(
+        conn,
+        source_label,
+        source_url,
+        str(latest["issue_no"]) if latest else "",
+    )
+    print(
+        f"[watch] synced total={total} inserted={inserted} updated={updated} "
+        f"reviewed={reviewed} next_prediction={issue} source={source_label}",
+        flush=True,
+    )
+    print(f"[watch] mined config: {json.dumps(mined_cfg, ensure_ascii=False)}", flush=True)
+    if bt_issues > 0:
+        print(f"[watch] backtest updated: issues={bt_issues} strategy_runs={bt_runs}", flush=True)
+    if patched > 0:
+        print(f"[watch] patched missing special picks: {patched}", flush=True)
+    return True
+
+
+def cmd_watch(args: argparse.Namespace) -> None:
+    if args.interval <= 0:
+        raise ValueError("--interval must be greater than 0")
+    conn = connect_db(args.db)
+    try:
+        init_db(conn)
+        print(f"[watch] started interval={args.interval:g}s source=latest", flush=True)
+        polls = 0
+        while True:
+            try:
+                changed = sync_latest_once(conn, args)
+                if not changed:
+                    latest = get_latest_draw(conn)
+                    latest_issue = str(latest["issue_no"]) if latest else "--"
+                    print(f"[watch] no new draw latest={latest_issue}", flush=True)
+            except Exception as exc:
+                conn.rollback()
+                print(f"[watch] error: {exc}", flush=True)
+                if args.once:
+                    raise
+            polls += 1
+            if args.once or (args.max_polls > 0 and polls >= args.max_polls):
+                break
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("[watch] stopped", flush=True)
     finally:
         conn.close()
 
@@ -1708,8 +3168,9 @@ def cmd_review(args: argparse.Namespace) -> None:
 def cmd_show(args: argparse.Namespace) -> None:
     conn = connect_db(args.db)
     try:
-        init_db(conn)
-        backfill_missing_special_picks(conn)
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version != SCHEMA_VERSION:
+            init_db(conn)
         print_dashboard(conn)
     finally:
         conn.close()
@@ -1728,6 +3189,9 @@ def cmd_backtest(args: argparse.Namespace) -> None:
         )
         print(f"Backtest done. issues={issues}, strategy_runs={runs}, rebuild={args.rebuild}")
         print(f"Mined config: {json.dumps(mined_cfg, ensure_ascii=False)}")
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -1750,12 +3214,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--update-csv", default=CSV_PATH_DEFAULT, help=f"CSV path used with --update/--updata (default: {CSV_PATH_DEFAULT})")
     p.add_argument(
         "--source",
-        choices=["official", "third_party", "csv", "auto"],
+        choices=["official", "third_party", "marksix6", "latest", "csv", "auto"],
         default="auto",
-        help="Data source mode: auto=CSV only for first init, then online (official->third_party)",
+        help="Data source mode: latest=Marksix6/official first with continuity-aware history fallback",
     )
     p.add_argument("--remine", action="store_true", help="Re-mine pattern config before sync/backtest")
+    p.add_argument("--with-backtest", action="store_true", help="Run incremental backtest after sync")
     p.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
+    p.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
+    p.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
     p.add_argument(
         "--third-party-url",
         action="append",
@@ -1776,11 +3243,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--csv", default=CSV_PATH_DEFAULT, help=f"CSV path (default: {CSV_PATH_DEFAULT})")
     p_boot.add_argument(
         "--source",
-        choices=["official", "third_party", "csv", "auto"],
+        choices=["official", "third_party", "marksix6", "csv", "auto"],
         default="csv",
         help="Data source mode",
     )
     p_boot.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
+    p_boot.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
+    p_boot.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
     p_boot.add_argument(
         "--third-party-url",
         action="append",
@@ -1799,11 +3268,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--csv", default=CSV_PATH_DEFAULT, help=f"CSV path (default: {CSV_PATH_DEFAULT})")
     p_sync.add_argument(
         "--source",
-        choices=["official", "third_party", "csv", "auto"],
+        choices=["official", "third_party", "marksix6", "latest", "csv", "auto"],
         default="auto",
         help="Data source mode",
     )
     p_sync.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
+    p_sync.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
+    p_sync.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
     p_sync.add_argument(
         "--third-party-url",
         action="append",
@@ -1820,6 +3291,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--no-require-continuity", dest="require_continuity", action="store_false", help="Allow gaps")
     p_sync.add_argument("--with-backtest", action="store_true", help="Run incremental backtest after sync")
     p_sync.set_defaults(func=cmd_sync)
+
+    p_watch = sub.add_parser("watch", help="Poll latest online data and keep predictions fresh")
+    p_watch.add_argument("--interval", type=float, default=300, help="Seconds between checks (default: 300)")
+    p_watch.add_argument("--once", action="store_true", help="Run one check and exit")
+    p_watch.add_argument("--max-polls", type=int, default=0, help="Stop after N checks (0 = unlimited)")
+    p_watch.add_argument("--csv", default=CSV_PATH_DEFAULT, help=f"CSV path for first init (default: {CSV_PATH_DEFAULT})")
+    p_watch.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
+    p_watch.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
+    p_watch.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
+    p_watch.add_argument(
+        "--third-party-url",
+        action="append",
+        default=[],
+        help="Third-party API URL (JSON/CSV). Can be repeated or comma-separated.",
+    )
+    p_watch.add_argument(
+        "--third-party-max-pages",
+        type=int,
+        default=THIRD_PARTY_MAX_PAGES_DEFAULT,
+        help="Max pages for HTML-style third-party sources.",
+    )
+    p_watch.add_argument("--require-continuity", action="store_true", default=True, help="Fail updates with issue gaps")
+    p_watch.add_argument("--no-require-continuity", dest="require_continuity", action="store_false", help="Allow gaps")
+    p_watch.add_argument("--with-backtest", action="store_true", help="Run incremental backtest when new draws arrive")
+    p_watch.add_argument("--remine", action="store_true", help="Re-mine pattern config when new draws arrive")
+    p_watch.set_defaults(func=cmd_watch)
 
     p_predict = sub.add_parser("predict", help="Generate predictions for next or specified issue")
     p_predict.add_argument("--issue", help="Target issue, e.g. 26/023")
@@ -1846,6 +3343,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mine = sub.add_parser("mine", help="Mine best pattern parameters from history")
     p_mine.set_defaults(func=cmd_mine)
+
+    p_backup = sub.add_parser("backup", help="Create a consistent SQLite backup")
+    p_backup.add_argument("--output", required=True, help="Backup file path")
+    p_backup.add_argument("--force", action="store_true", help="Overwrite an existing backup")
+    p_backup.set_defaults(func=cmd_backup)
+
+    p_restore = sub.add_parser("restore", help="Restore a SQLite backup (stop web/watch first)")
+    p_restore.add_argument("--input", required=True, help="Backup file path")
+    p_restore.add_argument("--force", action="store_true", help="Overwrite an existing target database")
+    p_restore.set_defaults(func=cmd_restore)
+
+    p_check = sub.add_parser("check", help="Check integrity, foreign keys, and record invariants")
+    p_check.set_defaults(func=cmd_check)
+
+    p_maintain = sub.add_parser("maintain", help="Refresh SQLite statistics and validate the database")
+    p_maintain.add_argument("--vacuum", action="store_true", help="Also rebuild the database file with VACUUM")
+    p_maintain.set_defaults(func=cmd_maintain)
 
     return p
 

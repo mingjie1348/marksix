@@ -1,0 +1,60 @@
+name: marksix
+
+services:
+  init:
+    image: ${MARKSIX_IMAGE:?MARKSIX_IMAGE is required}
+    command: ["python", "marksix_local.py", "--db", "/app/data/marksix_local.db", "maintain"]
+    environment:
+      MARKSIX_DB: /app/data/marksix_local.db
+    volumes:
+      - marksix-data:/app/data
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  web:
+    image: ${MARKSIX_IMAGE:?MARKSIX_IMAGE is required}
+    command: ["python", "web_app.py", "--host", "0.0.0.0", "--port", "8081", "--db", "/app/data/marksix_local.db"]
+    environment:
+      MARKSIX_DB: /app/data/marksix_local.db
+    ports:
+      - "${MARKSIX_WEB_BIND:-127.0.0.1}:8081:8081"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  watch:
+    image: ${MARKSIX_IMAGE:?MARKSIX_IMAGE is required}
+    command: ["python", "marksix_local.py", "--db", "/app/data/marksix_local.db", "watch", "--interval", "300", "--with-backtest"]
+    environment:
+      MARKSIX_DB: /app/data/marksix_local.db
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  marksix-data:
+    name: marksix-data
