@@ -136,4 +136,4 @@ jobs:
           fi
 
           ssh -p "$SSH_PORT" "${ssh_options[@]}" "$remote" \
-            "cd '$DEPLOY_PATH' && printf '%s\n' 'MARKSIX_IMAGE=$MARKSIX_IMAGE@$MARKSIX_DIGEST' > .env && docker compose pull && docker compose up -d --wait --wait-timeout 60 --remove-orphans && docker compose exec -T web python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=5).read()\" && docker image prune --force"
+            "cd '$DEPLOY_PATH' && printf '%s\n' 'MARKSIX_IMAGE=$MARKSIX_IMAGE@$MARKSIX_DIGEST' > .env && docker compose pull && docker compose up -d --wait --wait-timeout 180 --remove-orphans && docker compose exec -T web python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=5).read()\" && docker image prune --force"

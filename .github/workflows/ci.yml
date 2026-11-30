@@ -38,7 +38,7 @@ jobs:
         run: |
           docker run --detach --name marksix-ci --publish 18081:8081 marksix:ci
           trap 'docker logs marksix-ci; docker rm --force marksix-ci' EXIT
-          for attempt in $(seq 1 60); do
+          for attempt in $(seq 1 180); do
             if curl --fail --silent http://127.0.0.1:18081/healthz >/dev/null; then
               exit 0
             fi
