@@ -6,4 +6,5 @@ __pycache__/
 *.db-shm
 *.db-wal
 tests/
+public/
 .DS_Store

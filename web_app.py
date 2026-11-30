@@ -26,8 +26,45 @@ from marksix_local import (
 )
 
 
+STATIC_ISSUE_LIMIT = 400
+
+
 def _fmt_num(n: int) -> str:
     return str(n).zfill(2)
+
+
+def _issue_slug(issue_no: str) -> str:
+    return "".join(ch if ch.isalnum() else "-" for ch in issue_no)
+
+
+def _issue_picker(
+    issues: list[str],
+    selected_issue: str,
+    *,
+    target: str,
+    static_mode: bool,
+) -> str:
+    options_html = "".join(
+        f"<option value='{html.escape(i)}' {'selected' if i == selected_issue else ''}>{html.escape(i)}</option>"
+        for i in issues
+    )
+    if static_mode:
+        prefix = "review-" if target == "review" else "issue-"
+        form_attrs = (
+            "onsubmit=\"event.preventDefault();"
+            "const select=this.querySelector('select');"
+            f"location.href='{prefix}'+select.value.replace(/[^0-9A-Za-z]/g,'-')+'.html';\""
+        )
+    else:
+        action = "/review" if target == "review" else "/"
+        form_attrs = f"action='{action}'"
+    return (
+        f"<div class='card'><form method='get' {form_attrs} class='picker'>"
+        "<label>选择开奖期数：</label>"
+        f"<select name='issue'>{options_html}</select>"
+        "<button type='submit'>查看</button>"
+        "</form></div>"
+    )
 
 
 def _pool_line(
@@ -59,7 +96,11 @@ def _pool_line(
     return f"<div class='pool-row'><span class='pool-label'>{html.escape(label)}：</span>{''.join(chips)}{tail}</div>"
 
 
-def _layout(title: str, body: str) -> str:
+def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
+    if static_mode:
+        home_href, review_href, history_href = "index.html", "review.html", "history.html"
+    else:
+        home_href, review_href, history_href = "/", "/review", "/history"
     return f"""<!doctype html>
 <html lang=\"zh-HK\">
 <head>
@@ -74,8 +115,10 @@ def _layout(title: str, body: str) -> str:
     * {{ box-sizing:border-box; }}
     body {{ margin:0; font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; background:var(--bg); color:var(--text); }}
     .wrap {{ max-width:1100px; margin:20px auto; padding:0 14px; }}
-    .top {{ display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }}
-    .tabs a {{ margin-left:12px; color:var(--accent); text-decoration:none; font-weight:600; }}
+    .top {{ display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:12px; }}
+    .top h2 {{ margin:0; font-size:clamp(20px, 3vw, 26px); }}
+    .tabs {{ display:flex; flex-wrap:wrap; gap:6px 14px; }}
+    .tabs a {{ color:var(--accent); text-decoration:none; font-weight:600; }}
     .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:12px; }}
     .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px; }}
     .grid5 {{ display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; }}
@@ -85,31 +128,43 @@ def _layout(title: str, body: str) -> str:
     .hit {{ background:var(--hit); color:#111; box-shadow:0 0 0 2px #7a4a00 inset; }}
     .hit-special {{ background:var(--hit-special); color:#fff; box-shadow:0 0 0 2px #7f1d1d inset; }}
     .muted {{ color:var(--muted); font-size:13px; }}
-    .pool-row {{ margin-top:6px; font-size:14px; color:#3f3f3f; line-height:1.6; }}
+    .table-wrap {{ width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; }}
+    .pool-row {{ margin-top:6px; font-size:14px; color:#3f3f3f; line-height:1.6; overflow-wrap:anywhere; }}
     .pool-label {{ color:#444; font-weight:600; }}
     .pool-num {{ display:inline-block; min-width:26px; padding:0 4px; border-radius:4px; background:#ede7d9; text-align:center; margin-right:4px; font-weight:600; }}
     .pool-hit {{ background:#f7c66b; color:#2a1600; }}
-    .pool-meta {{ color:#575757; }}
+    .pool-meta {{ color:#575757; overflow-wrap:anywhere; }}
     table {{ width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line); }}
     th, td {{ padding:9px; border-bottom:1px solid var(--line); text-align:left; font-size:14px; }}
     .picker {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }}
     .picker select, .picker button {{ font-size:20px; padding:4px 10px; border:1px solid #999; border-radius:6px; background:#efefef; }}
     .picker label {{ font-size:44px; font-weight:700; line-height:1; }}
     @media (max-width: 768px) {{
-      .picker label {{ font-size:28px; }}
-      .picker select, .picker button {{ font-size:18px; }}
+      .wrap {{ margin:14px auto; padding:0 10px; }}
+      .top {{ flex-direction:column; align-items:flex-start; }}
+      .tabs {{ width:100%; }}
+      .card {{ padding:12px; border-radius:8px; }}
+      .grid {{ grid-template-columns:1fr; }}
       .grid5 {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
+      .picker {{ align-items:stretch; }}
+      .picker label {{ font-size:20px; }}
+      .picker select, .picker button {{ width:100%; font-size:16px; padding:8px 10px; }}
+      th, td {{ padding:7px 6px; font-size:13px; white-space:nowrap; }}
+      .ball {{ width:30px; height:30px; font-size:14px; margin-right:5px; }}
+      .pool-row {{ font-size:13px; }}
     }}
     @media (max-width: 520px) {{
       .grid5 {{ grid-template-columns:1fr; }}
+      .tabs {{ gap:4px 10px; }}
+      .muted {{ font-size:12px; }}
     }}
   </style>
 </head>
 <body>
   <div class=\"wrap\">
     <div class=\"top\">
-      <h2 style=\"margin:0\">香港六合彩本地看板</h2>
-      <div class=\"tabs\"><a href=\"/\">预测</a><a href=\"/review\">复盘</a><a href=\"/history\">历史</a></div>
+      <h2>香港六合彩本地看板</h2>
+      <div class=\"tabs\"><a href=\"{home_href}\">预测</a><a href=\"{review_href}\">复盘</a><a href=\"{history_href}\">历史</a></div>
     </div>
     {body}
   </div>
@@ -117,7 +172,7 @@ def _layout(title: str, body: str) -> str:
 </html>"""
 
 
-def render_home(db_path: str, issue_no: str = "") -> str:
+def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) -> str:
     with closing(connect_db(db_path)) as conn:
         latest = get_latest_draw(conn)
         sync_state = get_sync_state(conn)
@@ -185,16 +240,11 @@ def render_home(db_path: str, issue_no: str = "") -> str:
                     + "</div>"
                 )
 
-        options_html = "".join(
-            f"<option value='{html.escape(i)}' {'selected' if i == selected_issue else ''}>{html.escape(i)}</option>"
-            for i in issues
-        )
-        picker_html = (
-            "<div class='card'><form method='get' action='/' class='picker'>"
-            "<label>选择开奖期数：</label>"
-            f"<select name='issue'>{options_html}</select>"
-            "<button type='submit'>查看</button>"
-            "</form></div>"
+        picker_html = _issue_picker(
+            issues,
+            selected_issue,
+            target="home",
+            static_mode=static_mode,
         )
 
         draw_html = "<div class='card'>暂无该期开奖数据</div>"
@@ -341,10 +391,16 @@ def render_home(db_path: str, issue_no: str = "") -> str:
         + "</div>"
         + next_section
     )
-    return _layout("预测看板", body)
+    return _layout("预测看板", body, static_mode=static_mode)
 
 
-def render_history(db_path: str, page: int = 1, sort_mode: str = "rate") -> str:
+def render_history(
+    db_path: str,
+    page: int = 1,
+    sort_mode: str = "rate",
+    *,
+    static_mode: bool = False,
+) -> str:
     with closing(connect_db(db_path)) as conn:
         page_size = 50
         total = int(conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0])
@@ -397,6 +453,8 @@ def render_history(db_path: str, page: int = 1, sort_mode: str = "rate") -> str:
             draw_rows.append("<tr><td colspan='4'>暂无历史数据</td></tr>")
 
         def history_href(target_page: int, target_sort: str) -> str:
+            if static_mode:
+                return f"history-{target_sort}-{target_page}.html"
             return f"/history?page={target_page}&sort={target_sort}"
 
         page_numbers = range(max(1, safe_page - 2), min(total_pages, safe_page + 2) + 1)
@@ -424,22 +482,24 @@ def render_history(db_path: str, page: int = 1, sort_mode: str = "rate") -> str:
             f"<div class='muted' style='margin:8px 0'>"
             f"<a href='{history_href(safe_page, 'rate')}'>按占比排序</a>｜"
             f"<a href='{history_href(safe_page, 'number')}'>按号码排序</a></div>"
-            "<div style='max-height:320px;overflow:auto'><table>"
+            "<div class='table-wrap' style='max-height:320px;overflow:auto'><table>"
             "<thead><tr><th>号码</th><th>次数</th><th>占比</th></tr></thead>"
             f"<tbody>{stat_rows}</tbody></table></div></div>"
             "<div class='card'><b>历史开奖列表</b>"
             f"<div class='muted' style='margin:8px 0'>显示 {start}-{end} / {total}｜50 条 / 页</div>"
-            "<table><thead><tr><th>期号</th><th>日期</th><th>正码</th><th>特别号</th></tr></thead>"
-            f"<tbody>{''.join(draw_rows)}</tbody></table>"
+            "<div class='table-wrap'><table>"
+            "<thead><tr><th>期号</th><th>日期</th><th>正码</th><th>特别号</th></tr></thead>"
+            f"<tbody>{''.join(draw_rows)}</tbody></table></div>"
             f"<div style='margin-top:10px'>{previous} {page_links} {next_link}</div></div>"
         )
-    return _layout("历史开奖", body)
+    return _layout("历史开奖", body, static_mode=static_mode)
 
 
-def render_review(db_path: str) -> str:
+def render_review(db_path: str, *, static_mode: bool = False) -> str:
     with closing(connect_db(db_path)) as conn:
         stats = get_review_stats(conn)
         recents = get_recent_reviews(conn, limit=30)
+        issues = get_draw_issues_desc(conn, limit=STATIC_ISSUE_LIMIT)
 
         stat_rows = "".join(
             (
@@ -477,25 +537,37 @@ def render_review(db_path: str) -> str:
         if not recent_rows:
             recent_rows = "<tr><td colspan='5'>暂无复盘记录</td></tr>"
 
+    picker_html = _issue_picker(
+        issues,
+        issues[0] if issues else "",
+        target="review",
+        static_mode=static_mode,
+    )
     body = (
-        "<div class='card'><b>策略总览</b><table style='margin-top:8px'><thead><tr>"
+        picker_html
+        + "<div class='card'><b>策略总览</b><div class='table-wrap'><table style='margin-top:8px'><thead><tr>"
         "<th>策略</th><th>次数</th><th>平均命中</th><th>主号命中率6</th><th>主号命中率10</th><th>主号命中率14</th><th>主号命中率20</th><th>特别号</th><th>≥1命中</th><th>≥2命中</th>"
         "</tr></thead><tbody>"
         + stat_rows
-        + "</tbody></table></div>"
-        "<div class='card'><b>最近复盘</b><table style='margin-top:8px'><thead><tr>"
+        + "</tbody></table></div></div>"
+        "<div class='card'><b>最近复盘</b><div class='table-wrap'><table style='margin-top:8px'><thead><tr>"
         "<th>期号</th><th>策略</th><th>命中数</th><th>命中率</th><th>特别号</th>"
         "</tr></thead><tbody>"
         + recent_rows
-        + "</tbody></table></div>"
+        + "</tbody></table></div></div>"
     )
-    return _layout("复盘看板", body)
+    return _layout("复盘看板", body, static_mode=static_mode)
 
 
-def render_issue_review(db_path: str, issue_no: str) -> str:
+def render_issue_review(
+    db_path: str,
+    issue_no: str,
+    *,
+    static_mode: bool = False,
+) -> str:
     with closing(connect_db(db_path)) as conn:
 
-        issues = get_draw_issues_desc(conn, limit=400)
+        issues = get_draw_issues_desc(conn, limit=STATIC_ISSUE_LIMIT)
         selected_issue = issue_no if issue_no in issues else (issues[0] if issues else "")
         reviewed_runs = get_reviewed_runs_for_issue(conn, selected_issue) if selected_issue else []
         draw = None
@@ -505,16 +577,11 @@ def render_issue_review(db_path: str, issue_no: str) -> str:
                 (selected_issue,),
             ).fetchone()
 
-        options_html = "".join(
-            f"<option value='{html.escape(i)}' {'selected' if i == selected_issue else ''}>{html.escape(i)}</option>"
-            for i in issues
-        )
-        form_html = (
-            "<div class='card'><form method='get' action='/review'>"
-            "<label><b>选择开奖期数：</b></label> "
-            f"<select name='issue'>{options_html}</select> "
-            "<button type='submit'>查看</button>"
-            "</form></div>"
+        form_html = _issue_picker(
+            issues,
+            selected_issue,
+            target="review",
+            static_mode=static_mode,
         )
 
         draw_html = "<div class='card'>暂无该期开奖数据</div>"
@@ -546,7 +613,52 @@ def render_issue_review(db_path: str, issue_no: str) -> str:
             cards.append("<div class='card'>该期暂无回测结果，请先执行同步或 backtest。</div>")
 
     body = form_html + draw_html + "<div class='grid'>" + "".join(cards) + "</div>"
-    return _layout("按期复盘", body)
+    return _layout("按期复盘", body, static_mode=static_mode)
+
+
+def export_static_site(
+    db_path: str,
+    output_dir: str,
+    *,
+    issue_limit: int = STATIC_ISSUE_LIMIT,
+) -> int:
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    with closing(connect_db(db_path)) as conn:
+        issues = get_draw_issues_desc(conn, limit=issue_limit)
+        total_draws = int(conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0])
+
+    written = 0
+
+    def write(name: str, content: str) -> None:
+        nonlocal written
+        (output / name).write_text(content, encoding="utf-8")
+        written += 1
+
+    latest_issue = issues[0] if issues else ""
+    latest_home = render_home(db_path, latest_issue, static_mode=True)
+    write("index.html", latest_home)
+    for issue in issues:
+        write(f"issue-{_issue_slug(issue)}.html", render_home(db_path, issue, static_mode=True))
+
+    write("review.html", render_review(db_path, static_mode=True))
+    for issue in issues:
+        write(
+            f"review-{_issue_slug(issue)}.html",
+            render_issue_review(db_path, issue, static_mode=True),
+        )
+
+    total_pages = max(1, (total_draws + 49) // 50)
+    write("history.html", render_history(db_path, page=1, sort_mode="rate", static_mode=True))
+    for page in range(1, total_pages + 1):
+        for sort_mode in ("rate", "number"):
+            write(
+                f"history-{sort_mode}-{page}.html",
+                render_history(db_path, page=page, sort_mode=sort_mode, static_mode=True),
+            )
+
+    (output / ".nojekyll").write_text("", encoding="utf-8")
+    return written + 1
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -611,7 +723,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=8081, help="Bind port")
     parser.add_argument("--db", default=DB_PATH_DEFAULT, help="SQLite db path")
+    parser.add_argument("--export", metavar="DIR", help="Export static site to DIR and exit")
     args = parser.parse_args()
+
+    if args.export:
+        count = export_static_site(args.db, args.export)
+        print(f"Static site exported: {count} files -> {args.export}")
+        return
 
     Handler.db_path = args.db
     server = ThreadingHTTPServer((args.host, args.port), Handler)

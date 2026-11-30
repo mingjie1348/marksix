@@ -602,6 +602,44 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("共 55 期", html)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 55)
 
+    def test_static_export_uses_relative_links_and_responsive_layout(self) -> None:
+        self.add_draws(1, 55)
+        marksix.run_historical_backtest(
+            self.conn,
+            min_history=30,
+            rebuild=True,
+            progress_every=0,
+        )
+        marksix.generate_predictions(self.conn)
+        output = Path(self.temp_dir.name) / "site"
+
+        count = web_app.export_static_site(self.db_path, str(output))
+
+        self.assertGreater(count, 0)
+        for name in (
+            "index.html",
+            "review.html",
+            "history.html",
+            "history-number-2.html",
+            "issue-26-055.html",
+            "review-26-055.html",
+            ".nojekyll",
+        ):
+            self.assertTrue((output / name).is_file(), name)
+
+        index = (output / "index.html").read_text(encoding="utf-8")
+        review = (output / "review.html").read_text(encoding="utf-8")
+        history = (output / "history.html").read_text(encoding="utf-8")
+        self.assertIn('href="index.html"', index)
+        self.assertIn("location.href='issue-'", index)
+        self.assertNotIn('href="/"', index)
+        self.assertIn(".table-wrap", review)
+        self.assertIn("location.href='review-'", review)
+        self.assertIn("history-number-1.html", history)
+        self.assertIn("history-rate-2.html", history)
+        self.assertNotIn("/history?page=", history)
+        self.assertIn("@media (max-width: 768px)", index)
+
     def test_backtest_creates_all_candidate_pool_sizes(self) -> None:
         self.add_draws(1, 22)
         issues, runs = marksix.run_historical_backtest(

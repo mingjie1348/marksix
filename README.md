@@ -122,6 +122,21 @@ python3 web_app.py --host 127.0.0.1 --port 8081
 页面为只读模式，不会在访问时生成或修改预测。数据变化后请显式执行 `bootstrap`、`sync`、`predict`，或运行 `watch` 自动保持更新。首页会显示最近同步与最近检查时间。
 
 首页每个策略卡片会同时显示 `6/10/14/20` 四档小型命中率对比条，无需切换参数。
+页面已适配窄屏：移动端导航纵向排列，表格可横向滚动，号码池和长文本自动换行。
+
+## GitHub Pages 静态看板
+
+仓库推送、每日定时或手动触发时，`.github/workflows/pages.yml` 会使用 `Mark_Six.csv` 构建临时数据库，尝试同步最新开奖，回测最近 400 期、导出静态看板并发布到 GitHub Pages；同步失败时使用仓库内 CSV 数据继续发布。站点地址：
+
+`https://mingjie1348.github.io/marksix/`
+
+本地也可以生成同样的静态站点：
+
+```bash
+python3 web_app.py --db ./marksix_local.db --export ./public
+```
+
+导出文件包含预测、复盘和历史页面，全部使用相对链接，并带有 `.nojekyll`，可直接部署到任意静态托管。GitHub Pages 首次发布时，工作流会尝试自动启用 Pages；如仓库策略禁止自动启用，请在仓库 `Settings > Pages` 中将来源设为 `GitHub Actions`。
 
 ## Docker 与 GitHub Actions 部署
 
@@ -151,7 +166,8 @@ curl --fail http://127.0.0.1:8081/healthz
 GitHub Actions 工作流：
 
 - `.github/workflows/ci.yml`：推送或 PR 时执行 Python 编译、全量测试、临时数据库 bootstrap/check、镜像构建和容器健康检查
-- `.github/workflows/deploy.yml`：手动触发时构建多架构镜像到 GHCR，并通过 SSH 更新服务器上的 Compose 服务；首次推送不会自动部署
+- `.github/workflows/pages.yml`：推送或手动触发时自动构建静态看板并发布到 GitHub Pages
+- `.github/workflows/deploy.yml`：`main` 推送或手动触发时构建多架构镜像到 GHCR，并通过 SSH 更新服务器上的 Compose 服务；未配置 SSH Secrets 时会跳过远程部署而不是失败
 - 生产部署使用 GitHub `production` Environment，建议开启 Required reviewers，避免未经审批自动上线
 
 部署服务器需要 Docker Engine 与 Compose v2，并能访问 GHCR。请在仓库 Actions Secrets 中配置：
