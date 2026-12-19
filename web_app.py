@@ -4,16 +4,27 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 import sqlite3
+import sys
+import threading
+import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from marksix_local import (
+    CSV_PATH_DEFAULT,
     DB_PATH_DEFAULT,
+    LOTTERY_HK_URL_DEFAULT,
+    MARKSIX6_URL_DEFAULT,
+    OFFICIAL_URL_DEFAULT,
     STRATEGY_LABELS,
+    THIRD_PARTY_MAX_PAGES_DEFAULT,
+    build_parser,
     connect_db,
+    display_issue,
     get_draw_issues_desc,
     get_latest_draw,
     get_pending_runs,
@@ -23,10 +34,80 @@ from marksix_local import (
     get_reviewed_runs_for_issue,
     get_review_stats,
     get_sync_state,
+    sync_latest_once,
 )
 
 
 STATIC_ISSUE_LIMIT = 400
+
+# Visit-triggered sync: keep at most one sync in flight and avoid re-hitting
+# the network on every page refresh. A failed attempt is also throttled so a
+# temporarily unreachable source cannot stall every request.
+DEFAULT_SYNC_COOLDOWN = 300.0
+
+
+class AutoSyncManager:
+    """Throttled, thread-safe sync-on-visit state shared by request handlers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_attempt: float = 0.0
+        self._last_success: float = 0.0
+        self._last_error: str = ""
+
+    def maybe_sync(self, db_path: str, args: argparse.Namespace, cooldown: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_attempt < cooldown:
+                return
+            self._last_attempt = now
+        try:
+            conn = connect_db(db_path)
+            try:
+                sync_latest_once(conn, args)
+            finally:
+                conn.close()
+        except Exception as exc:  # network/source failures must not break the page
+            with self._lock:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            print(f"[web] auto-sync failed: {exc}", file=sys.stderr, flush=True)
+        else:
+            with self._lock:
+                self._last_success = time.monotonic()
+                self._last_error = ""
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "last_attempt": self._last_attempt,
+                "last_success": self._last_success,
+                "last_error": self._last_error,
+            }
+
+
+AUTO_SYNC = AutoSyncManager()
+
+
+def build_sync_args(db_path: str) -> argparse.Namespace:
+    """Build CLI-compatible args for visit-triggered sync using built-in defaults.
+
+    Reuses build_parser() so defaults stay in sync with the CLI. ``--csv`` is a
+    subcommand-only option, so it is set explicitly here.
+    """
+    args = build_parser().parse_args([])
+    args.db = db_path
+    args.csv = CSV_PATH_DEFAULT
+    args.third_party_url = []
+    args.official_url = OFFICIAL_URL_DEFAULT
+    args.marksix6_url = MARKSIX6_URL_DEFAULT
+    args.lottery_hk_url = LOTTERY_HK_URL_DEFAULT
+    if not hasattr(args, "github_dataset_url"):
+        args.github_dataset_url = ""
+    args.third_party_max_pages = THIRD_PARTY_MAX_PAGES_DEFAULT
+    args.require_continuity = True
+    args.remine = False
+    args.with_backtest = False
+    return args
 
 
 def _fmt_num(n: int) -> str:
@@ -45,7 +126,7 @@ def _issue_picker(
     static_mode: bool,
 ) -> str:
     options_html = "".join(
-        f"<option value='{html.escape(i)}' {'selected' if i == selected_issue else ''}>{html.escape(i)}</option>"
+        f"<option value='{html.escape(i)}' {'selected' if i == selected_issue else ''}>{html.escape(display_issue(i))}</option>"
         for i in issues
     )
     if static_mode:
@@ -56,7 +137,10 @@ def _issue_picker(
             f"location.href='{prefix}'+select.value.replace(/[^0-9A-Za-z]/g,'-')+'.html';\""
         )
     else:
-        action = "/review" if target == "review" else "/"
+        # The home page always renders the newest draw; historical issues are
+        # opened through the dedicated /issue route so stale links cannot pin
+        # the dashboard to an old issue.
+        action = "/review" if target == "review" else "/issue"
         form_attrs = f"action='{action}'"
     return (
         f"<div class='card'><form method='get' {form_attrs} class='picker'>"
@@ -78,22 +162,277 @@ def _pool_line(
     matched_text: str | None = None,
 ) -> str:
     chips = []
-    for n in nums:
+    for i, n in enumerate(nums):
         cls = "pool-num pool-hit" if winning_main and int(n) in winning_main else "pool-num"
-        chips.append(f"<span class='{cls}'>{_fmt_num(int(n))}</span>")
-    tail = ""
+        chips.append(f"<span class='{cls}' style='--d:{i * 0.03:.2f}s'>{_fmt_num(int(n))}</span>")
+    meta = []
     if special is not None:
-        tail += f" <span class='pool-meta'>｜ 特别号 {_fmt_num(int(special))}</span>"
+        meta.append(f"特别号 {_fmt_num(int(special))}")
     if hit_count is not None:
-        tail += f" <span class='pool-meta'>｜ 命中数：{hit_count}/6"
+        hit_text = f"命中 {hit_count}/6"
         if matched_text:
-            tail += f" {html.escape(matched_text)}"
-        tail += "</span>"
+            hit_text += f" {matched_text}"
+        meta.append(hit_text)
     if hit_rate is not None:
-        tail += f" <span class='pool-meta'>｜ 主号命中率（命中数/6）：{hit_rate*100:.2f}%</span>"
+        meta.append(f"命中率 {hit_rate * 100:.2f}%")
     if special_text:
-        tail += f" <span class='pool-meta'>｜ 特别号码：{html.escape(special_text)}</span>"
-    return f"<div class='pool-row'><span class='pool-label'>{html.escape(label)}：</span>{''.join(chips)}{tail}</div>"
+        meta.append(f"特别号 {html.escape(special_text)}")
+    meta_html = " <span class='pool-meta'>｜ " + " ｜ ".join(meta) + "</span>" if meta else ""
+    bar = _rate_bar(hit_rate) if hit_rate is not None else ""
+    return (
+        "<div class='pool-row'>"
+        f"<div class='pool-row-top'><span class='pool-label'>{html.escape(label)}</span>"
+        f"<span class='pool-nums'>{''.join(chips)}</span>{meta_html}</div>{bar}</div>"
+    )
+
+
+_BASE_CSS = """
+    :root {
+      --bg:#eef2f9; --bg2:#f7f9fd; --surface:#ffffff; --surface2:#f5f8fd;
+      --line:#e3e9f3; --line-strong:#cbd5e1; --text:#16223c; --text2:#48587a;
+      --muted:#7b89a5; --accent:#3b5bdb; --accent2:#4263eb; --accent-soft:#e9efff;
+      --teal:#0ca678; --amber:#f08c00; --red:#e03131;
+      --hit:#f59f00; --hit-special:#e03131;
+      --shadow-sm:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.04);
+      --shadow:0 4px 8px -2px rgba(16,24,40,.08),0 12px 28px -10px rgba(16,24,40,.14);
+      --radius:16px; --radius-sm:10px;
+    }
+    * { box-sizing:border-box; }
+    .skip-link { position:absolute; left:-9999px; top:0; z-index:100; background:var(--accent); color:#fff; padding:8px 14px; border-radius:0 0 8px 0; text-decoration:none; }
+    .skip-link:focus { left:0; }
+    html { -webkit-text-size-adjust:100%; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+      background:linear-gradient(160deg,var(--bg) 0%,var(--bg2) 100%); background-attachment:fixed;
+      color:var(--text); line-height:1.55; -webkit-font-smoothing:antialiased; }
+    a { color:var(--accent); text-decoration:none; }
+    .wrap { max-width:1180px; margin:0 auto; padding:24px 18px 48px; }
+
+    .app-header { display:flex; justify-content:space-between; align-items:center; gap:18px; flex-wrap:wrap;
+      margin-bottom:22px; padding:18px 22px; background:var(--surface); border:1px solid var(--line);
+      border-radius:var(--radius); box-shadow:var(--shadow); }
+    .brand { display:flex; align-items:center; gap:14px; }
+    .brand-mark { flex:none; width:52px; height:52px; border-radius:14px; display:flex; align-items:center;
+      justify-content:center; font-size:17px; font-weight:800; letter-spacing:-.5px; color:#fff;
+      background:linear-gradient(145deg,var(--accent2),var(--accent)); box-shadow:0 6px 14px rgba(59,91,219,.32); }
+    .brand-mark span { opacity:.65; margin:0 1px; }
+    .brand-text h1 { margin:0; font-size:clamp(18px,2.4vw,24px); letter-spacing:-.3px; }
+    .brand-sub { margin:2px 0 0; color:var(--muted); font-size:12px; }
+    .nav { display:flex; flex-wrap:wrap; gap:6px; background:var(--surface2); padding:5px;
+      border:1px solid var(--line); border-radius:999px; }
+    .nav a { padding:8px 18px; border-radius:999px; font-size:14px; font-weight:600; color:var(--text2);
+      transition:background .18s,color .18s; }
+    .nav a:hover { background:var(--accent-soft); color:var(--accent); }
+
+    .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:14px; margin-bottom:20px; }
+    .kpi-card { background:var(--surface); border:1px solid var(--line); border-radius:var(--radius);
+      padding:16px 18px; box-shadow:var(--shadow-sm); position:relative; overflow:hidden; }
+    .kpi-card::before { content:''; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--accent); }
+    .kpi-card.kpi-teal::before { background:var(--teal); }
+    .kpi-card.kpi-amber::before { background:var(--amber); }
+    .kpi-card.kpi-red::before { background:var(--red); }
+    .kpi-label { font-size:12px; color:var(--muted); font-weight:600; letter-spacing:.3px; }
+    .kpi-value { font-size:clamp(20px,2.6vw,28px); font-weight:800; margin-top:4px; letter-spacing:-.5px; line-height:1.2; }
+    .kpi-card.kpi-teal .kpi-value { color:var(--teal); }
+    .kpi-card.kpi-amber .kpi-value { color:var(--amber); }
+    .kpi-card.kpi-red .kpi-value { color:var(--red); }
+    .kpi-hint { font-size:12px; color:var(--muted); margin-top:3px; }
+
+    .section-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin:22px 0 12px; }
+    .section-head h3 { margin:0; font-size:17px; letter-spacing:-.2px; }
+    .section-hint { font-size:12px; color:var(--muted); }
+    .card { background:var(--surface); border:1px solid var(--line); border-radius:var(--radius);
+      padding:16px 18px; margin-bottom:14px; box-shadow:var(--shadow-sm); }
+    .card-title { font-weight:700; font-size:15px; margin-bottom:4px; }
+    .card-head { display:flex; justify-content:space-between; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:14px; }
+    .grid5 { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; }
+    .stack { display:flex; flex-direction:column; gap:12px; }
+    .muted { color:var(--muted); font-size:12.5px; }
+    .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:11px; font-weight:700;
+      background:var(--accent-soft); color:var(--accent); }
+    .badge-teal { background:#e3f9f1; color:var(--teal); }
+    .badge-amber { background:#fff4e0; color:#b26600; }
+
+    .ball-row { display:flex; flex-wrap:wrap; gap:7px; margin-top:10px; }
+    .ball { display:inline-flex; width:36px; height:36px; border-radius:50%;
+      background:linear-gradient(145deg,#5b7cf0,var(--accent)); color:#fff; align-items:center;
+      justify-content:center; font-weight:800; font-size:14px;
+      box-shadow:inset 0 1px 1px rgba(255,255,255,.35),0 3px 6px rgba(59,91,219,.28); }
+    .special { background:linear-gradient(145deg,#f06565,var(--red)); box-shadow:inset 0 1px 1px rgba(255,255,255,.35),0 3px 6px rgba(224,49,49,.28); }
+    .hit { background:linear-gradient(145deg,#ffc947,var(--amber)); color:#3d2600; box-shadow:inset 0 0 0 2px #b26b00,0 3px 6px rgba(240,140,0,.3); }
+    .hit-special { background:linear-gradient(145deg,#ff6b6b,var(--red)); color:#fff; box-shadow:inset 0 0 0 2px #a31515,0 3px 6px rgba(224,49,49,.3); }
+    .ball-sm { width:28px; height:28px; font-size:12px; }
+
+    .pool-list { display:flex; flex-direction:column; gap:10px; margin-top:10px; }
+    .pool-row { font-size:13.5px; color:var(--text2); }
+    .pool-row-top { display:flex; align-items:flex-start; gap:8px; flex-wrap:wrap; }
+    .pool-label { color:var(--text); font-weight:700; flex:none; min-width:46px; }
+    .pool-nums { display:flex; flex-wrap:wrap; gap:5px; }
+    .pool-num { display:inline-flex; min-width:28px; height:28px; padding:0 6px; border-radius:8px;
+      background:var(--surface2); border:1px solid var(--line); align-items:center; justify-content:center;
+      text-align:center; font-weight:700; font-size:12px; color:var(--text); }
+    .pool-hit { background:#fff1cf; border-color:#f3c969; color:#8a5200; }
+    .pool-meta { color:var(--muted); font-size:12px; }
+    .rate-bar { height:6px; border-radius:999px; background:var(--surface2); margin-top:6px; overflow:hidden; border:1px solid var(--line); }
+    .rate-bar-fill { height:100%; border-radius:999px; background:linear-gradient(90deg,var(--teal),var(--accent)); transition:width .3s; }
+    .rate-bar-fill.rate-low { background:linear-gradient(90deg,#adb5bd,#868e96); }
+    .rate-bar-fill.rate-mid { background:linear-gradient(90deg,#ffd43b,var(--amber)); }
+
+    .table-wrap { width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; border-radius:var(--radius-sm); }
+    table { width:100%; border-collapse:separate; border-spacing:0; background:var(--surface);
+      border:1px solid var(--line); border-radius:var(--radius-sm); overflow:hidden; }
+    th, td { padding:10px 12px; text-align:left; font-size:13px; border-bottom:1px solid var(--line); }
+    th { background:var(--surface2); color:var(--text2); font-weight:700; white-space:nowrap; font-size:12px; }
+    tbody tr:last-child td { border-bottom:none; }
+    tbody tr:nth-child(even) { background:var(--surface2); }
+
+    .picker { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .picker label { font-size:14px; font-weight:600; color:var(--text2); }
+    .picker select, .picker button { font-size:14px; padding:9px 14px; border:1px solid var(--line-strong);
+      border-radius:9px; background:var(--surface); color:var(--text); }
+    .picker button { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; cursor:pointer; }
+    .picker button:hover { background:var(--accent2); }
+    .page-btn { display:inline-flex; min-width:34px; height:34px; padding:0 10px; border-radius:8px;
+      background:var(--surface); border:1px solid var(--line); align-items:center; justify-content:center;
+      font-size:13px; font-weight:600; color:var(--text2); margin-right:5px; }
+    a.page-btn:hover { background:var(--accent-soft); color:var(--accent); border-color:var(--accent); }
+    .page-btn.page-current { background:var(--accent); color:#fff; border-color:var(--accent); }
+    .empty-state { color:var(--muted); font-size:13px; padding:6px 0; }
+    .app-footer { text-align:center; color:var(--muted); font-size:11px; margin-top:28px; }
+
+    /* Motion: progressive enhancement, activated by JS via .motion-ready */
+    @keyframes ms-rise-in { from { opacity:0; transform:translateY(14px); } to { opacity:1; transform:none; } }
+    @keyframes ms-pop-in { 0% { opacity:0; transform:scale(.4); } 70% { opacity:1; transform:scale(1.12); } 100% { transform:scale(1); } }
+    @keyframes ms-bar-grow { from { transform:scaleX(0); } to { transform:scaleX(1); } }
+    @keyframes ms-shine { 0% { background-position:0% 50%; } 100% { background-position:200% 50%; } }
+    .motion-ready .app-header,
+    .motion-ready .kpi-card,
+    .motion-ready .card,
+    .motion-ready .section-head { animation:ms-rise-in .5s cubic-bezier(.22,.61,.36,1) both; }
+    .motion-ready .kpi-grid .kpi-card:nth-child(1) { animation-delay:.04s; }
+    .motion-ready .kpi-grid .kpi-card:nth-child(2) { animation-delay:.09s; }
+    .motion-ready .kpi-grid .kpi-card:nth-child(3) { animation-delay:.14s; }
+    .motion-ready .kpi-grid .kpi-card:nth-child(4) { animation-delay:.19s; }
+    .motion-ready .grid .card:nth-child(1) { animation-delay:.05s; }
+    .motion-ready .grid .card:nth-child(2) { animation-delay:.1s; }
+    .motion-ready .grid .card:nth-child(3) { animation-delay:.15s; }
+    .motion-ready .grid .card:nth-child(4) { animation-delay:.2s; }
+    .motion-ready .grid .card:nth-child(5) { animation-delay:.25s; }
+    .motion-ready .grid .card:nth-child(6) { animation-delay:.3s; }
+    .motion-ready .grid .card:nth-child(n+7) { animation-delay:.34s; }
+    .motion-ready .ball-row .ball,
+    .motion-ready .pool-num { animation:ms-pop-in .38s cubic-bezier(.34,1.56,.64,1) both; animation-delay:var(--d,0s); }
+    .motion-ready .rate-bar-fill { transform-origin:left; animation:ms-bar-grow .9s cubic-bezier(.22,.61,.36,1) both; animation-delay:var(--d,0s); }
+    .ball { transition:transform .18s ease, box-shadow .18s ease; }
+    .ball:hover { transform:translateY(-3px) scale(1.1); box-shadow:inset 0 1px 1px rgba(255,255,255,.45),0 6px 12px rgba(59,91,219,.4); }
+    .kpi-card { transition:transform .2s ease, box-shadow .2s ease; }
+    .kpi-card:hover { transform:translateY(-3px); box-shadow:var(--shadow); }
+    .card { transition:box-shadow .2s ease; }
+    .card:hover { box-shadow:var(--shadow); }
+    .nav a { transition:background .18s,color .18s; }
+    .badge { transition:transform .18s ease; }
+    tbody tr { transition:background .15s ease; }
+    tbody tr:hover { background:var(--accent-soft); }
+    a.page-btn, .page-btn { transition:transform .15s ease, background .15s ease, color .15s ease; }
+    a.page-btn:hover { transform:translateY(-2px); }
+    .count-up { font-variant-numeric:tabular-nums; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation:none !important; transition:none !important; }
+    }
+
+    @media (max-width: 768px) {
+      .wrap { padding:14px 12px 32px; }
+      .app-header { padding:14px; }
+      .nav { width:100%; border-radius:var(--radius-sm); justify-content:space-between; }
+      .nav a { flex:1; text-align:center; padding:8px 6px; }
+      .card { padding:14px; border-radius:var(--radius-sm); }
+      .grid { grid-template-columns:1fr; }
+      .grid5 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+      .picker { align-items:stretch; }
+      .picker select, .picker button { width:100%; }
+      th, td { padding:8px 6px; font-size:12px; white-space:nowrap; }
+      .ball { width:30px; height:30px; font-size:13px; }
+    }
+    @media (max-width: 520px) {
+      .grid5 { grid-template-columns:1fr; }
+      .kpi-grid { grid-template-columns:1fr 1fr; }
+      .brand-sub { display:none; }
+    }
+"""
+
+_MOTION_JS = """
+<script>
+(function () {
+  try {
+    var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduce) return;
+    document.documentElement.classList.add('motion-ready');
+    var nodes = document.querySelectorAll('[data-count]');
+    for (var i = 0; i < nodes.length; i++) {
+      (function (el) {
+        var target = parseInt(el.getAttribute('data-count'), 10);
+        if (isNaN(target)) return;
+        var dur = 850, start = null;
+        function step(ts) {
+          if (start === null) start = ts;
+          var p = Math.min(1, (ts - start) / dur);
+          var eased = 1 - Math.pow(1 - p, 3);
+          el.textContent = String(Math.round(target * eased));
+          if (p < 1) requestAnimationFrame(step);
+          else el.textContent = String(target);
+        }
+        requestAnimationFrame(step);
+      })(nodes[i]);
+    }
+  } catch (e) {}
+})();
+</script>
+"""
+
+
+def _kpi(label: str, value: str, hint: str = "", tone: str = "") -> str:
+    tone_cls = f" kpi-{tone}" if tone else ""
+    hint_html = f"<div class='kpi-hint'>{html.escape(str(hint))}</div>" if hint else ""
+    text = str(value)
+    # Only animate plain integers; keep issue numbers, dates and "--" static.
+    count_attrs = ""
+    shown = html.escape(text)
+    if re.fullmatch(r"\d+", text):
+        count_attrs = f" data-count='{text}'"
+    return (
+        f"<div class='kpi-card{tone_cls}'>"
+        f"<div class='kpi-label'>{html.escape(str(label))}</div>"
+        f"<div class='kpi-value count-up'{count_attrs}>{shown}</div>"
+        f"{hint_html}</div>"
+    )
+
+
+def _section(title: str, hint: str = "") -> str:
+    hint_html = f"<span class='section-hint'>{html.escape(str(hint))}</span>" if hint else ""
+    return f"<div class='section-head'><h3>{html.escape(str(title))}</h3>{hint_html}</div>"
+
+
+def _rate_bar(rate: float, delay: float = 0.0) -> str:
+    pct = max(0.0, min(1.0, float(rate)))
+    tone = "rate-low" if pct < 0.12 else ("rate-mid" if pct < 0.25 else "")
+    d = f"--d:{delay:.2f}s;" if delay else ""
+    return (
+        "<div class='rate-bar' title='主号命中率（命中数/6）'>"
+        f"<div class='rate-bar-fill {tone}' style='{d}width:{pct * 100:.1f}%'></div></div>"
+    )
+
+
+def _ball_row(nums: list[int], special: int | None = None, hits: set[int] | None = None) -> str:
+    balls = []
+    for i, n in enumerate(nums):
+        cls = "ball hit" if hits and int(n) in hits else "ball"
+        balls.append(f"<span class='{cls}' style='--d:{i * 0.04:.2f}s'>{_fmt_num(int(n))}</span>")
+    if special is not None:
+        balls.append(
+            f"<span class='ball special' style='--d:{len(nums) * 0.04:.2f}s'>{_fmt_num(int(special))}</span>"
+        )
+    return "<div class='ball-row'>" + "".join(balls) + "</div>"
 
 
 def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
@@ -106,69 +445,37 @@ def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
 <head>
   <meta charset=\"utf-8\" />
   <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+  <meta name=\"description\" content=\"香港六合彩本地数据分析看板：开奖、预测、复盘与历史统计\" />
+  <meta name=\"theme-color\" content=\"#3b5bdb\" />
+  <meta name=\"color-scheme\" content=\"light\" />
+  <meta property=\"og:type\" content=\"website\" />
+  <meta property=\"og:title\" content=\"{html.escape(title)} · 香港六合彩本地看板\" />
+  <meta property=\"og:description\" content=\"香港六合彩本地数据分析看板：开奖、预测、复盘与历史统计\" />
+  <link rel=\"icon\" href=\"data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22><rect width=%2264%22 height=%2264%22 rx=%2214%22 fill=%22%233b5bdb%22/><text x=%2232%22 y=%2243%22 font-size=%2234%22 text-anchor=%22middle%22 fill=%22%23fff%22 font-family=%22sans-serif%22>6</text></svg>\" />
   <title>{html.escape(title)}</title>
-  <style>
-    :root {{
-      --bg:#f5f1e8; --card:#fffaf1; --line:#ded4c2; --text:#171717; --muted:#666; --accent:#0f6a54;
-      --hit:#f59e0b; --hit-special:#dc2626;
-    }}
-    * {{ box-sizing:border-box; }}
-    body {{ margin:0; font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; background:var(--bg); color:var(--text); }}
-    .wrap {{ max-width:1100px; margin:20px auto; padding:0 14px; }}
-    .top {{ display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:12px; }}
-    .top h2 {{ margin:0; font-size:clamp(20px, 3vw, 26px); }}
-    .tabs {{ display:flex; flex-wrap:wrap; gap:6px 14px; }}
-    .tabs a {{ color:var(--accent); text-decoration:none; font-weight:600; }}
-    .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:12px; }}
-    .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px; }}
-    .grid5 {{ display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; }}
-    .stack {{ display:flex; flex-direction:column; gap:10px; }}
-    .ball {{ display:inline-flex; width:32px; height:32px; border-radius:50%; background:var(--accent); color:#fff; align-items:center; justify-content:center; margin-right:7px; margin-bottom:7px; font-weight:700; }}
-    .special {{ background:#b91c1c; }}
-    .hit {{ background:var(--hit); color:#111; box-shadow:0 0 0 2px #7a4a00 inset; }}
-    .hit-special {{ background:var(--hit-special); color:#fff; box-shadow:0 0 0 2px #7f1d1d inset; }}
-    .muted {{ color:var(--muted); font-size:13px; }}
-    .table-wrap {{ width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; }}
-    .pool-row {{ margin-top:6px; font-size:14px; color:#3f3f3f; line-height:1.6; overflow-wrap:anywhere; }}
-    .pool-label {{ color:#444; font-weight:600; }}
-    .pool-num {{ display:inline-block; min-width:26px; padding:0 4px; border-radius:4px; background:#ede7d9; text-align:center; margin-right:4px; font-weight:600; }}
-    .pool-hit {{ background:#f7c66b; color:#2a1600; }}
-    .pool-meta {{ color:#575757; overflow-wrap:anywhere; }}
-    table {{ width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line); }}
-    th, td {{ padding:9px; border-bottom:1px solid var(--line); text-align:left; font-size:14px; }}
-    .picker {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }}
-    .picker select, .picker button {{ font-size:20px; padding:4px 10px; border:1px solid #999; border-radius:6px; background:#efefef; }}
-    .picker label {{ font-size:44px; font-weight:700; line-height:1; }}
-    @media (max-width: 768px) {{
-      .wrap {{ margin:14px auto; padding:0 10px; }}
-      .top {{ flex-direction:column; align-items:flex-start; }}
-      .tabs {{ width:100%; }}
-      .card {{ padding:12px; border-radius:8px; }}
-      .grid {{ grid-template-columns:1fr; }}
-      .grid5 {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
-      .picker {{ align-items:stretch; }}
-      .picker label {{ font-size:20px; }}
-      .picker select, .picker button {{ width:100%; font-size:16px; padding:8px 10px; }}
-      th, td {{ padding:7px 6px; font-size:13px; white-space:nowrap; }}
-      .ball {{ width:30px; height:30px; font-size:14px; margin-right:5px; }}
-      .pool-row {{ font-size:13px; }}
-    }}
-    @media (max-width: 520px) {{
-      .grid5 {{ grid-template-columns:1fr; }}
-      .tabs {{ gap:4px 10px; }}
-      .muted {{ font-size:12px; }}
-    }}
-  </style>
+  <style>{_BASE_CSS}</style>
 </head>
 <body>
+  <a class=\"skip-link\" href=\"#main-content\">跳转到主要内容</a>
   <div class=\"wrap\">
-    <div class=\"top\">
-      <h2>香港六合彩本地看板</h2>
-      <div class=\"tabs\"><a href=\"{home_href}\">预测</a><a href=\"{review_href}\">复盘</a><a href=\"{history_href}\">历史</a></div>
-    </div>
-    {body}
+    <header class=\"app-header\">
+      <div class=\"brand\">
+        <div class=\"brand-mark\">6<span>/</span>49</div>
+        <div class=\"brand-text\">
+          <h1>香港六合彩本地看板</h1>
+          <p class=\"brand-sub\">Mark Six · 本地数据分析与预测</p>
+        </div>
+      </div>
+      <nav class=\"nav\" aria-label=\"主导航\">
+        <a href=\"{home_href}\">预测看板</a>
+        <a href=\"{review_href}\">复盘总览</a>
+        <a href=\"{history_href}\">历史开奖</a>
+      </nav>
+    </header>
+    <main id=\"main-content\">{body}</main>
+    <footer class=\"app-footer\">本地数据看板 · 仅供数据分析参考，不构成任何投注建议</footer>
   </div>
-</body>
+{_MOTION_JS}</body>
 </html>"""
 
 
@@ -210,14 +517,25 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
 
         latest_html = "<p class='muted'>暂无开奖数据</p>"
         if latest:
-            nums = json.loads(latest["numbers_json"])
+            nums = [int(n) for n in json.loads(latest["numbers_json"])]
             latest_html = (
-                f"<div class='card'><div><b>最新开奖:</b> {html.escape(latest['issue_no'])} {html.escape(latest['draw_date'])}</div>"
-                f"<div style='margin-top:8px'>"
-                + "".join(f"<span class='ball'>{_fmt_num(int(n))}</span>" for n in nums)
-                + f"<span class='ball special'>{_fmt_num(int(latest['special_number']))}</span>"
-                + "</div><div class='muted'>最后一个红球为特别号</div></div>"
+                f"<div class='card'><div class='card-head'><span class='card-title'>最新开奖 · "
+                f"{html.escape(display_issue(latest['issue_no']))}</span><span class='muted'>{html.escape(latest['draw_date'])}</span></div>"
+                + _ball_row(nums, int(latest["special_number"]))
+                + "<div class='muted'>最后一个红球为特别号</div></div>"
             )
+
+        sync_at = str(sync_state.get("last_sync_at") or "") if sync_state else ""
+        sync_source = str(sync_state.get("last_sync_source") or "--") if sync_state else "--"
+        kpi_html = (
+            "<div class='kpi-grid'>"
+            + _kpi("最新开奖期号", display_issue(str(latest["issue_no"])) if latest else "--",
+                   str(latest["draw_date"]) if latest else "暂无数据", tone="teal")
+            + _kpi("下期预测", display_issue(next_issue) or "--", f"{len(next_runs)} 个策略待开奖", tone="amber")
+            + _kpi("本期策略数", str(len(selected_runs)), "策略回测/预测", tone="")
+            + _kpi("最近同步", sync_at[:10] if sync_at else "--", f"数据源 {sync_source}", tone="")
+            + "</div>"
+        )
 
         freshness_html = ""
         if sync_state:
@@ -226,7 +544,8 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
                 freshness_parts.append(
                     f"最近同步: {html.escape(sync_state['last_sync_at'])} "
                     f"({html.escape(sync_state.get('last_sync_source', '--'))}, "
-                    f"{html.escape(sync_state.get('last_sync_issue', '--'))})"
+                    f"{html.escape(display_issue(sync_state.get('last_sync_issue', '--')))}"
+                    ")"
                 )
             if sync_state.get("last_check_at"):
                 freshness_parts.append(
@@ -235,7 +554,7 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
                 )
             if freshness_parts:
                 freshness_html = (
-                    "<div class='muted' style='margin:-4px 0 12px'>数据更新："
+                    "<div class='muted' style='margin:-8px 0 14px'>数据更新："
                     + " ｜ ".join(freshness_parts)
                     + "</div>"
                 )
@@ -259,11 +578,12 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
             winning_main = set(nums)
             winning_special = int(selected_draw["special_number"])
             selected_date_text = str(selected_draw["draw_date"])
-            balls = "".join(f"<span class='ball'>{_fmt_num(n)}</span>" for n in nums)
             draw_html = (
-                f"<div class='card'><b>开奖期号:</b> {html.escape(selected_draw['issue_no'])} "
-                f"<span class='muted'>{html.escape(selected_draw['draw_date'])}</span>"
-                f"<div style='margin-top:8px'>{balls}<span class='ball special'>{_fmt_num(winning_special)}</span></div></div>"
+                f"<div class='card'><div class='card-head'><span class='card-title'>开奖期号 · "
+                f"{html.escape(display_issue(selected_draw['issue_no']))}</span>"
+                f"<span class='muted'>{html.escape(selected_draw['draw_date'])}</span></div>"
+                + _ball_row(nums, winning_special)
+                + "</div>"
             )
 
         cards = []
@@ -341,10 +661,16 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
                     + _pool_line("14号池", pool14, special=special, special_text="待开奖")
                     + _pool_line("20号池", pool20, special=special, special_text="待开奖")
                 )
+            reviewed_badge = (
+                "<span class='badge badge-teal'>已开奖</span>"
+                if str(r["status"]) == "REVIEWED"
+                else "<span class='badge badge-amber'>待开奖</span>"
+            )
             cards.append(
-                f"<div class='card'><div><b>{html.escape(strategy_name)}</b></div>"
-                f"<div class='muted'>期号: {html.escape(r['issue_no'])}</div>"
-                f"{pool_rows}</div>"
+                f"<div class='card'><div class='card-head'><span class='card-title'>{html.escape(strategy_name)}</span>"
+                f"{reviewed_badge}</div>"
+                f"<div class='muted'>期号 {html.escape(display_issue(r['issue_no']))}</div>"
+                f"<div class='pool-list'>{pool_rows}</div></div>"
             )
 
         if not cards:
@@ -366,27 +692,29 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
             )
             next_cards.append(
                 "<div class='card'>"
-                f"<div><b>{html.escape(strategy_name)}</b></div>"
-                f"<div class='muted'>期号: {html.escape(r['issue_no'])}（下期预测）</div>"
-                f"{pool_rows}"
+                f"<div class='card-head'><span class='card-title'>{html.escape(strategy_name)}</span>"
+                "<span class='badge'>待开奖</span></div>"
+                f"<div class='muted'>期号 {html.escape(display_issue(r['issue_no']))}（下期预测）</div>"
+                f"<div class='pool-list'>{pool_rows}</div>"
                 "</div>"
             )
 
     next_section = ""
     if next_cards:
         next_section = (
-            f"<div class='card'><b>下期预测：{html.escape(next_issue)}</b></div>"
-            + "<div class='stack'>"
+            _section("下期预测", f"期号 {display_issue(next_issue)}")
+            + "<div class='grid'>"
             + "".join(next_cards)
             + "</div>"
         )
     body = (
-        picker_html
+        kpi_html
+        + picker_html
         + latest_html
         + freshness_html
         + draw_html
-        + f"<div class='card'><b>{html.escape(selected_date_text) if selected_date_text else '本期'} 回测结果</b></div>"
-        + "<div class='stack'>"
+        + _section("本期回测结果", selected_date_text or "")
+        + "<div class='grid'>"
         + "".join(cards)
         + "</div>"
         + next_section
@@ -436,16 +764,20 @@ def render_history(
             stats.sort(key=lambda item: (-item[2], -item[1], item[0]))
 
         stat_rows = "".join(
-            f"<tr><td>{_fmt_num(number)}</td><td>{count}</td><td>{percentage:.2f}%</td></tr>"
+            "<tr>"
+            f"<td><span class='badge'>{_fmt_num(number)}</span></td>"
+            f"<td>{count}</td>"
+            f"<td><div class='rate-bar' style='min-width:80px;margin-top:0'><div class='rate-bar-fill' style='width:{min(100.0, percentage * 4):.1f}%'></div></div> {percentage:.2f}%</td>"
+            "</tr>"
             for number, count, percentage in stats
         )
         draw_rows = []
         for row in rows:
             numbers = [int(n) for n in json.loads(row["numbers_json"])]
-            balls = "".join(f"<span class='ball'>{_fmt_num(number)}</span>" for number in numbers)
-            special = f"<span class='ball special'>{_fmt_num(int(row['special_number']))}</span>"
+            balls = "".join(f"<span class='ball ball-sm'>{_fmt_num(number)}</span>" for number in numbers)
+            special = f"<span class='ball ball-sm special'>{_fmt_num(int(row['special_number']))}</span>"
             draw_rows.append(
-                f"<tr><td>{html.escape(str(row['issue_no']))}</td>"
+                f"<tr><td>{html.escape(display_issue(str(row['issue_no'])))}</td>"
                 f"<td>{html.escape(str(row['draw_date']))}</td>"
                 f"<td>{balls}</td><td>{special}</td></tr>"
             )
@@ -459,38 +791,51 @@ def render_history(
 
         page_numbers = range(max(1, safe_page - 2), min(total_pages, safe_page + 2) + 1)
         page_links = "".join(
-            f"<a class='pool-num' href='{history_href(number, sort_mode)}'>{number}</a>"
+            (f"<a class='page-btn page-current' href='{history_href(number, sort_mode)}'>{number}</a>"
+             if number == safe_page
+             else f"<a class='page-btn' href='{history_href(number, sort_mode)}'>{number}</a>")
             for number in page_numbers
         )
         previous = (
-            f"<a class='pool-num' href='{history_href(safe_page - 1, sort_mode)}'>上一页</a>"
+            f"<a class='page-btn' href='{history_href(safe_page - 1, sort_mode)}'>上一页</a>"
             if safe_page > 1
-            else "<span class='pool-num'>上一页</span>"
+            else "<span class='page-btn'>上一页</span>"
         )
         next_link = (
-            f"<a class='pool-num' href='{history_href(safe_page + 1, sort_mode)}'>下一页</a>"
+            f"<a class='page-btn' href='{history_href(safe_page + 1, sort_mode)}'>下一页</a>"
             if safe_page < total_pages
-            else "<span class='pool-num'>下一页</span>"
+            else "<span class='page-btn'>下一页</span>"
         )
         start = 0 if total == 0 else offset + 1
         end = min(total, offset + len(rows))
+        hottest = max(stats, key=lambda item: item[1]) if stats else (0, 0, 0.0)
+        history_kpi = (
+            "<div class='kpi-grid'>"
+            + _kpi("历史期数", str(total), "已导入开奖记录", tone="teal")
+            + _kpi("最早期号", display_issue(str(oldest["issue_no"])) if oldest else "--",
+                   str(oldest["draw_date"]) if oldest else "暂无数据")
+            + _kpi("最近期号", display_issue(str(newest["issue_no"])) if newest else "--",
+                   str(newest["draw_date"]) if newest else "暂无数据", tone="amber")
+            + _kpi("最热特别号", _fmt_num(int(hottest[0])), f"出现 {hottest[1]} 次 ({hottest[2]:.2f}%)", tone="red")
+            + "</div>"
+        )
         body = (
-            "<div class='card'><b>历史开奖数据</b>"
-            f"<div class='muted'>共 {total} 期｜最早 {html.escape(str(oldest['issue_no']) if oldest else '-')}"
-            f"｜最近 {html.escape(str(newest['issue_no']) if newest else '-')}</div></div>"
-            "<div class='card'><b>特别号码出现统计</b>"
-            f"<div class='muted' style='margin:8px 0'>"
-            f"<a href='{history_href(safe_page, 'rate')}'>按占比排序</a>｜"
-            f"<a href='{history_href(safe_page, 'number')}'>按号码排序</a></div>"
+            history_kpi
+            + f"<div class='card'><div class='card-title'>历史开奖数据</div>"
+            f"<div class='muted'>共 {total} 期｜最早 {html.escape(display_issue(str(oldest['issue_no'])) if oldest else '-')}"
+            f"｜最近 {html.escape(display_issue(str(newest['issue_no'])) if newest else '-')}</div></div>"
+            "<div class='card'><div class='card-head'><span class='card-title'>特别号码出现统计</span>"
+            f"<span class='muted'><a href='{history_href(safe_page, 'rate')}'>按占比排序</a>｜"
+            f"<a href='{history_href(safe_page, 'number')}'>按号码排序</a></span></div>"
             "<div class='table-wrap' style='max-height:320px;overflow:auto'><table>"
             "<thead><tr><th>号码</th><th>次数</th><th>占比</th></tr></thead>"
             f"<tbody>{stat_rows}</tbody></table></div></div>"
-            "<div class='card'><b>历史开奖列表</b>"
-            f"<div class='muted' style='margin:8px 0'>显示 {start}-{end} / {total}｜50 条 / 页</div>"
+            "<div class='card'><div class='card-head'><span class='card-title'>历史开奖列表</span>"
+            f"<span class='muted'>显示 {start}-{end} / {total}｜50 条 / 页</span></div>"
             "<div class='table-wrap'><table>"
             "<thead><tr><th>期号</th><th>日期</th><th>正码</th><th>特别号</th></tr></thead>"
             f"<tbody>{''.join(draw_rows)}</tbody></table></div>"
-            f"<div style='margin-top:10px'>{previous} {page_links} {next_link}</div></div>"
+            f"<div style='margin-top:12px'>{previous} {page_links} {next_link}</div></div>"
         )
     return _layout("历史开奖", body, static_mode=static_mode)
 
@@ -504,10 +849,10 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
         stat_rows = "".join(
             (
                 "<tr>"
-                f"<td>{html.escape(STRATEGY_LABELS.get(s['strategy'], s['strategy']))}</td>"
+                f"<td><b>{html.escape(STRATEGY_LABELS.get(s['strategy'], s['strategy']))}</b></td>"
                 f"<td>{int(s['c'])}</td>"
                 f"<td>{float(s['avg_hit'] or 0):.2f}</td>"
-                f"<td>{float(s['avg_rate'] or 0) * 100:.2f}%</td>"
+                f"<td>{_rate_bar(float(s['avg_rate'] or 0))} {float(s['avg_rate'] or 0) * 100:.2f}%</td>"
                 f"<td>{float(s['avg_rate_10'] or 0) * 100:.2f}%</td>"
                 f"<td>{float(s['avg_rate_14'] or 0) * 100:.2f}%</td>"
                 f"<td>{float(s['avg_rate_20'] or 0) * 100:.2f}%</td>"
@@ -522,7 +867,7 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
         recent_rows = "".join(
             (
                 "<tr>"
-                f"<td>{html.escape(r['issue_no'])}</td>"
+                f"<td>{html.escape(display_issue(r['issue_no']))}</td>"
                 f"<td>{html.escape(STRATEGY_LABELS.get(r['strategy'], r['strategy']))}</td>"
                 f"<td>{int(r['hit_count'] or 0)}</td>"
                 f"<td>{float(r['hit_rate'] or 0) * 100:.2f}%</td>"
@@ -543,14 +888,26 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
         target="review",
         static_mode=static_mode,
     )
+    total_reviews = sum(int(s["c"]) for s in stats)
+    best = max(stats, key=lambda s: float(s["avg_rate"] or 0)) if stats else None
+    review_kpi = (
+        "<div class='kpi-grid'>"
+        + _kpi("策略数量", str(len(stats)), "参与复盘的策略", tone="teal")
+        + _kpi("复盘总次数", str(total_reviews), "累计复盘记录", tone="")
+        + _kpi("最优策略", STRATEGY_LABELS.get(best["strategy"], best["strategy"]) if best else "--",
+               f"命中率 {float(best['avg_rate'] or 0) * 100:.2f}%" if best else "暂无数据", tone="amber")
+        + _kpi("可复盘期数", str(len(issues)), "已开奖期号", tone="")
+        + "</div>"
+    )
     body = (
-        picker_html
-        + "<div class='card'><b>策略总览</b><div class='table-wrap'><table style='margin-top:8px'><thead><tr>"
+        review_kpi
+        + picker_html
+        + "<div class='card'><div class='card-title'>策略总览</div><div class='table-wrap'><table><thead><tr>"
         "<th>策略</th><th>次数</th><th>平均命中</th><th>主号命中率6</th><th>主号命中率10</th><th>主号命中率14</th><th>主号命中率20</th><th>特别号</th><th>≥1命中</th><th>≥2命中</th>"
         "</tr></thead><tbody>"
         + stat_rows
         + "</tbody></table></div></div>"
-        "<div class='card'><b>最近复盘</b><div class='table-wrap'><table style='margin-top:8px'><thead><tr>"
+        "<div class='card'><div class='card-title'>最近复盘</div><div class='table-wrap'><table><thead><tr>"
         "<th>期号</th><th>策略</th><th>命中数</th><th>命中率</th><th>特别号</th>"
         "</tr></thead><tbody>"
         + recent_rows
@@ -586,33 +943,40 @@ def render_issue_review(
 
         draw_html = "<div class='card'>暂无该期开奖数据</div>"
         if draw:
-            nums = json.loads(draw["numbers_json"])
-            balls = "".join(f"<span class='ball'>{_fmt_num(int(n))}</span>" for n in nums)
+            nums = [int(n) for n in json.loads(draw["numbers_json"])]
             draw_html = (
-                f"<div class='card'><b>开奖期号:</b> {html.escape(draw['issue_no'])} "
-                f"<span class='muted'>{html.escape(draw['draw_date'])}</span>"
-                f"<div style='margin-top:8px'>{balls}<span class='ball special'>{_fmt_num(int(draw['special_number']))}</span></div></div>"
+                f"<div class='card'><div class='card-head'><span class='card-title'>开奖期号 · "
+                f"{html.escape(display_issue(draw['issue_no']))}</span><span class='muted'>{html.escape(draw['draw_date'])}</span></div>"
+                + _ball_row(nums, int(draw["special_number"]))
+                + "</div>"
             )
 
         cards: list[str] = []
         for run in reviewed_runs:
             mains, special = get_picks_for_run(conn, int(run["id"]))
-            balls = "".join(f"<span class='ball'>{_fmt_num(int(n))}</span>" for n in mains)
-            sball = f"<span class='ball special'>{_fmt_num(int(special))}</span>" if special is not None else ""
             strategy_name = STRATEGY_LABELS.get(run["strategy"], run["strategy"])
+            hit_rate = float(run["hit_rate"] or 0)
+            special_hit = int(run["special_hit"] or 0) == 1
             cards.append(
                 "<div class='card'>"
-                f"<div><b>{html.escape(strategy_name)}</b></div>"
-                f"<div style='margin-top:8px'>{balls}{sball}</div>"
-                f"<div class='muted'>命中数: {int(run['hit_count'] or 0)} / 6 | 主号命中率: {float(run['hit_rate'] or 0)*100:.2f}% | "
-                f"特别号: {'命中' if int(run['special_hit'] or 0)==1 else '未中'}</div>"
-                "</div>"
+                f"<div class='card-head'><span class='card-title'>{html.escape(strategy_name)}</span>"
+                f"<span class='badge badge-teal'>命中 {int(run['hit_count'] or 0)}/6</span></div>"
+                + _ball_row([int(n) for n in mains], special)
+                + f"<div class='muted' style='margin-top:10px'>主号命中率 {hit_rate * 100:.2f}% ｜ "
+                f"特别号 {'命中' if special_hit else '未中'}</div>"
+                + _rate_bar(hit_rate)
+                + "</div>"
             )
 
         if not cards:
             cards.append("<div class='card'>该期暂无回测结果，请先执行同步或 backtest。</div>")
 
-    body = form_html + draw_html + "<div class='grid'>" + "".join(cards) + "</div>"
+    body = (
+        form_html
+        + draw_html
+        + _section("按期复盘", f"共 {len(reviewed_runs)} 个策略")
+        + "<div class='grid'>" + "".join(cards) + "</div>"
+    )
     return _layout("按期复盘", body, static_mode=static_mode)
 
 
@@ -663,15 +1027,30 @@ def export_static_site(
 
 class Handler(BaseHTTPRequestHandler):
     db_path = DB_PATH_DEFAULT
+    auto_sync_enabled = True
+    sync_cooldown = DEFAULT_SYNC_COOLDOWN
+
+    def _maybe_auto_sync(self) -> None:
+        if not self.auto_sync_enabled or not Path(self.db_path).is_file():
+            return
+        AUTO_SYNC.maybe_sync(self.db_path, build_sync_args(self.db_path), self.sync_cooldown)
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         if parsed.path == "/":
+            self._maybe_auto_sync()
+            # Always show the newest draw. Any stale ?issue= parameter is
+            # ignored so the dashboard never gets pinned to an old issue.
+            self._send_html(render_home(self.db_path))
+            return
+        if parsed.path == "/issue":
+            self._maybe_auto_sync()
             issue = (query.get("issue") or [""])[0]
             self._send_html(render_home(self.db_path, issue_no=issue))
             return
         if parsed.path == "/review":
+            self._maybe_auto_sync()
             issue = (query.get("issue") or [""])[0]
             if issue:
                 self._send_html(render_issue_review(self.db_path, issue))
@@ -679,6 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_html(render_review(self.db_path))
             return
         if parsed.path == "/history":
+            self._maybe_auto_sync()
             try:
                 page = int((query.get("page") or ["1"])[0])
             except ValueError:
@@ -705,6 +1085,9 @@ class Handler(BaseHTTPRequestHandler):
         encoded = content.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -713,6 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
         encoded = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, must-revalidate")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -724,6 +1108,17 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8081, help="Bind port")
     parser.add_argument("--db", default=DB_PATH_DEFAULT, help="SQLite db path")
     parser.add_argument("--export", metavar="DIR", help="Export static site to DIR and exit")
+    parser.add_argument(
+        "--no-auto-sync",
+        action="store_true",
+        help="Do not sync latest data when a page is visited",
+    )
+    parser.add_argument(
+        "--sync-cooldown",
+        type=float,
+        default=DEFAULT_SYNC_COOLDOWN,
+        help=f"Minimum seconds between visit-triggered syncs (default: {DEFAULT_SYNC_COOLDOWN:g})",
+    )
     args = parser.parse_args()
 
     if args.export:
@@ -732,8 +1127,11 @@ def main() -> None:
         return
 
     Handler.db_path = args.db
+    Handler.auto_sync_enabled = not args.no_auto_sync
+    Handler.sync_cooldown = max(0.0, args.sync_cooldown)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"Web running: http://{args.host}:{args.port}")
+    sync_note = "on" if Handler.auto_sync_enabled else "off"
+    print(f"Web running: http://{args.host}:{args.port} (auto-sync: {sync_note})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

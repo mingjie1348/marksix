@@ -11,6 +11,9 @@ RUN groupadd --system marksix \
     && mkdir -p /app/data \
     && chown -R marksix:marksix /app
 
+COPY --chown=marksix:marksix requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
 COPY --chown=marksix:marksix marksix_local.py web_app.py Mark_Six.csv docker-entrypoint.sh ./
 
 USER marksix

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import sqlite3
@@ -261,6 +262,86 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(records[0].issue_no, "26/036")
         self.assertEqual(records[0].numbers, [20, 28, 32, 35, 40, 45])
         self.assertEqual(records[0].special_number, 43)
+
+    def test_parse_github_dataset_csv(self) -> None:
+        csv_text = (
+            "issue,date,n1,n2,n3,n4,n5,n6,special,z1,z2\n"
+            "2026132,2026-12-12,46,45,12,26,5,23,13,鼠,牛\n"
+            "2026133,2026-12-17,44,9,42,37,46,35,43,猪,狗\n"
+            "2026133,2026-12-17,44,9,42,37,46,35,43,猪,狗\n"
+        )
+        records = marksix.parse_github_dataset_csv(csv_text)
+        self.assertEqual(len(records), 2)
+        self.assertEqual([r.issue_no for r in records], ["26/132", "26/133"])
+        self.assertEqual(records[-1].draw_date, "2026-12-17")
+        self.assertEqual(records[-1].numbers, [44, 9, 42, 37, 46, 35])
+        self.assertEqual(records[-1].special_number, 43)
+
+    def test_parse_github_dataset_csv_rejects_invalid_rows(self) -> None:
+        csv_text = (
+            "issue,date,n1,n2,n3,n4,n5,n6,special\n"
+            "2026133,2026-12-17,44,9,42,37,46,35,9\n"
+            "2026134,2026-12-19,1,2,3,4,5,6\n"
+            "2026135,not-a-date,1,2,3,4,5,6,7\n"
+        )
+        records = marksix.parse_github_dataset_csv(csv_text)
+        self.assertEqual(records, [])
+
+    def test_fetch_github_dataset_records_decodes_base64(self) -> None:
+        csv_text = "issue,date,n1,n2,n3,n4,n5,n6,special\n2026133,2026-12-17,44,9,42,37,46,35,43\n"
+        payload = {
+            "content": base64.b64encode(csv_text.encode("utf-8")).decode("ascii"),
+            "encoding": "base64",
+        }
+        with patch.object(marksix, "urlopen") as fake_urlopen:
+            resp = fake_urlopen.return_value.__enter__.return_value
+            resp.read.return_value = json.dumps(payload).encode("utf-8")
+            records = marksix.fetch_github_dataset_records("https://api.github.test/dataset")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].issue_no, "26/133")
+        self.assertEqual(records[0].special_number, 43)
+
+    def test_latest_source_uses_github_dataset_when_others_fail(self) -> None:
+        self.add_draws(1, 25)
+        github_records = [
+            self.make_draw("26/026", "2026-01-26", seed=26),
+            self.make_draw("26/027", "2026-01-27", seed=27),
+        ]
+        with patch.object(marksix, "fetch_marksix6_records", side_effect=RuntimeError("blocked")):
+            with patch.object(marksix, "fetch_records_from_url", side_effect=RuntimeError("blocked")):
+                with patch.object(marksix, "fetch_lottery_hk_records", side_effect=RuntimeError("blocked")):
+                    with patch.object(
+                        marksix, "fetch_github_dataset_records", return_value=github_records
+                    ) as github:
+                        records, source, url = marksix.fetch_latest_records_with_fallback(
+                            self.conn,
+                            "official-url",
+                            [],
+                            marksix6_url="marksix6-url",
+                            lottery_hk_url="lottery-hk-url",
+                            github_dataset_url="github-url",
+                        )
+        github.assert_called_once_with("github-url")
+        self.assertEqual(source, "github_dataset_api")
+        self.assertEqual(url, "github-url")
+        self.assertEqual([r.issue_no for r in records], ["26/026", "26/027"])
+
+    def test_github_dataset_can_be_disabled(self) -> None:
+        self.add_draws(1, 25)
+        with patch.object(marksix, "fetch_marksix6_records", side_effect=RuntimeError("blocked")):
+            with patch.object(marksix, "fetch_records_from_url", side_effect=RuntimeError("blocked")):
+                with patch.object(marksix, "fetch_lottery_hk_records", side_effect=RuntimeError("blocked")):
+                    with patch.object(marksix, "fetch_github_dataset_records") as github:
+                        with self.assertRaises(RuntimeError):
+                            marksix.fetch_latest_records_with_fallback(
+                                self.conn,
+                                "official-url",
+                                [],
+                                marksix6_url="marksix6-url",
+                                lottery_hk_url="lottery-hk-url",
+                                github_dataset_url="",
+                            )
+        github.assert_not_called()
 
     def test_parse_lottery_hk_html(self) -> None:
         html = """
@@ -559,6 +640,66 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("香港六合彩本地看板", html)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM prediction_runs").fetchone()[0], 0)
 
+    def test_page_motion_is_progressive_enhancement(self) -> None:
+        self.add_draws(1, 25)
+        html = web_app.render_home(self.db_path)
+        self.assertIn("motion-ready", html)
+        self.assertIn("prefers-reduced-motion", html)
+        self.assertIn("data-count=", html)
+        self.assertIn("ms-rise-in", html)
+        # Static export keeps motion script and relative links.
+        out = Path(self.temp_dir.name) / "motion_site"
+        web_app.export_static_site(self.db_path, str(out))
+        index = (out / "index.html").read_text(encoding="utf-8")
+        self.assertIn("motion-ready", index)
+        self.assertNotIn('href="/"', index)
+
+    def test_page_metadata_and_skip_link(self) -> None:
+        self.add_draws(1, 25)
+        html = web_app.render_home(self.db_path)
+        self.assertIn('<meta name="description"', html)
+        self.assertIn('<meta name="theme-color"', html)
+        self.assertIn('<meta property="og:title"', html)
+        self.assertIn('rel="icon" href="data:image/svg+xml', html)
+        self.assertIn('class="skip-link" href="#main-content"', html)
+        self.assertIn('<main id="main-content">', html)
+        self.assertIn('aria-label="主导航"', html)
+
+    def test_home_picker_targets_issue_route(self) -> None:
+        self.add_draws(1, 25)
+        html = web_app.render_home(self.db_path)
+        self.assertIn("action='/issue'", html)
+        self.assertNotIn("action='/'", html)
+
+    def test_routes_home_always_newest_and_issue_allows_specific(self) -> None:
+        self.add_draws(1, 25)
+
+        class QuietHandler(web_app.Handler):
+            db_path = self.db_path
+            auto_sync_enabled = False
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        def fetch(path: str) -> str:
+            server = web_app.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urlopen(f"http://127.0.0.1:{server.server_port}{path}", timeout=2) as response:
+                    return response.read().decode("utf-8")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+        # Home ignores a stale ?issue= parameter and always renders newest (26/025).
+        home = fetch("/?issue=26%2F003")
+        self.assertIn("最新开奖期号</div><div class='kpi-value count-up'>2026/025", home)
+        # Dedicated /issue route still opens a specific historical issue.
+        specific = fetch("/issue?issue=26%2F003")
+        self.assertIn("开奖期号 · 2026/003", specific)
+
     def test_health_endpoint_reports_database_status(self) -> None:
         class QuietHandler(web_app.Handler):
             db_path = self.db_path
@@ -593,12 +734,110 @@ class MarkSixLocalTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def _reset_auto_sync(self) -> None:
+        with web_app.AUTO_SYNC._lock:
+            web_app.AUTO_SYNC._last_attempt = 0.0
+            web_app.AUTO_SYNC._last_success = 0.0
+            web_app.AUTO_SYNC._last_error = ""
+
+    def test_auto_sync_runs_on_visit_and_is_throttled(self) -> None:
+        self.add_draws(1, 25)
+        self._reset_auto_sync()
+        calls = []
+
+        def fake_sync(conn, args):
+            calls.append(args.db)
+
+        with patch.object(web_app, "sync_latest_once", side_effect=fake_sync):
+            web_app.AUTO_SYNC.maybe_sync(
+                self.db_path, web_app.build_sync_args(self.db_path), 300.0
+            )
+            web_app.AUTO_SYNC.maybe_sync(
+                self.db_path, web_app.build_sync_args(self.db_path), 300.0
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(web_app.AUTO_SYNC.snapshot()["last_success"], 0)
+
+    def test_auto_sync_failure_does_not_raise(self) -> None:
+        self.add_draws(1, 25)
+        self._reset_auto_sync()
+
+        with patch.object(
+            web_app, "sync_latest_once", side_effect=RuntimeError("network down")
+        ):
+            web_app.AUTO_SYNC.maybe_sync(
+                self.db_path, web_app.build_sync_args(self.db_path), 300.0
+            )
+
+        self.assertIn("network down", web_app.AUTO_SYNC.snapshot()["last_error"])
+        self.assertEqual(web_app.AUTO_SYNC.snapshot()["last_success"], 0)
+
+    def test_visit_skips_sync_when_disabled(self) -> None:
+        self.add_draws(1, 25)
+        self._reset_auto_sync()
+        calls = []
+
+        class QuietHandler(web_app.Handler):
+            db_path = self.db_path
+            auto_sync_enabled = False
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        with patch.object(
+            web_app, "sync_latest_once", side_effect=lambda conn, args: calls.append(1)
+        ):
+            server = web_app.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urlopen(f"http://127.0.0.1:{server.server_port}/", timeout=2) as response:
+                    self.assertEqual(response.status, 200)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+        self.assertEqual(calls, [])
+
+    def test_html_response_has_no_store_headers(self) -> None:
+        self.add_draws(1, 25)
+        self._reset_auto_sync()
+
+        class QuietHandler(web_app.Handler):
+            db_path = self.db_path
+            auto_sync_enabled = False
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        server = web_app.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{server.server_port}/", timeout=2) as response:
+                self.assertEqual(response.status, 200)
+                self.assertIn("no-store", response.headers.get("Cache-Control", ""))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_build_sync_args_uses_defaults(self) -> None:
+        args = web_app.build_sync_args(self.db_path)
+        self.assertEqual(args.db, self.db_path)
+        self.assertEqual(args.csv, marksix.CSV_PATH_DEFAULT)
+        self.assertTrue(args.require_continuity)
+        self.assertFalse(args.with_backtest)
+        self.assertFalse(args.remine)
+
     def test_history_page_renders_stats_and_pagination(self) -> None:
         self.add_draws(1, 55)
         html = web_app.render_history(self.db_path, page=2, sort_mode="number")
         self.assertIn("历史开奖数据", html)
         self.assertIn("特别号码出现统计", html)
-        self.assertIn("26/005", html)
+        self.assertIn("2026/005", html)
         self.assertIn("共 55 期", html)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 55)
 
@@ -836,6 +1075,30 @@ class MarkSixLocalTests(unittest.TestCase):
         mine.assert_called_once()
         self.assertEqual(len(mine.call_args.args[0]), 150)
 
+    def test_duckdb_mining_matches_python_reference(self) -> None:
+        self.add_draws(1, 130)
+        rows = marksix._draws_ordered_asc(self.conn)
+        candidates = marksix._candidate_mined_configs()[:12]
+        duckdb_scores = marksix._duckdb_candidate_scores(rows, candidates, 20, 100)
+        python_scores = marksix._python_candidate_scores(rows, candidates, 20, 100)
+        self.assertEqual(len(duckdb_scores), len(candidates))
+        for duck, py in zip(duckdb_scores, python_scores):
+            self.assertAlmostEqual(duck, py, places=12)
+
+    def test_mined_config_falls_back_without_duckdb(self) -> None:
+        self.add_draws(1, 130)
+        rows = marksix._draws_ordered_asc(self.conn)
+        candidates = marksix._candidate_mined_configs()
+        fallback_scores = [0.25] * len(candidates)
+        with (
+            patch.object(marksix, "_duckdb_candidate_scores", side_effect=ImportError("no duckdb")),
+            patch.object(
+                marksix, "_python_candidate_scores", return_value=fallback_scores
+            ) as fallback,
+        ):
+            cfg = marksix.mine_pattern_config_from_rows(rows)
+        fallback.assert_called_once()
+        self.assertEqual(cfg, candidates[0])
 
     def test_schema_version_and_storage_indexes(self) -> None:
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
@@ -1153,6 +1416,23 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(restore_args.func, marksix.cmd_restore)
         self.assertEqual(check_args.func, marksix.cmd_check)
         self.assertEqual(maintain_args.func, marksix.cmd_maintain)
+
+    def test_display_issue_uses_full_year(self) -> None:
+        self.assertEqual(marksix.display_issue("26/133"), "2026/133")
+        self.assertEqual(marksix.display_issue("08/001"), "2008/001")
+        self.assertEqual(marksix.display_issue("2026/133"), "2026/133")
+        self.assertEqual(marksix.display_issue("--"), "--")
+        self.assertEqual(marksix.display_issue(""), "")
+
+    def test_cli_output_uses_full_year_for_issue(self) -> None:
+        self.add_draws(1, 3)
+        marksix.record_sync_state(self.conn, "test", "test-url", "26/003")
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            marksix.print_dashboard(self.conn)
+        output = buffer.getvalue()
+        self.assertIn("最新开奖: 2026/003", output)
+        self.assertIn("最新期: 2026/003", output)
 
 
 if __name__ == "__main__":

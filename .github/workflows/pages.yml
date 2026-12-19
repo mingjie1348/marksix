@@ -7,6 +7,7 @@ on:
       - Mark_Six.csv
       - marksix_local.py
       - web_app.py
+      - tests/**
       - .github/workflows/pages.yml
   workflow_dispatch:
   schedule:
@@ -14,17 +15,17 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -34,19 +35,56 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build database and recent backtest
+      - name: Install dependencies
+        run: python3 -m pip install -r requirements.txt
+
+      - name: Validate sources
         run: |
-          python marksix_local.py --db /tmp/marksix-pages.db bootstrap --csv Mark_Six.csv
-          if ! python marksix_local.py --db /tmp/marksix-pages.db sync --source latest; then
+          set -euo pipefail
+          python3 -m py_compile marksix_local.py web_app.py
+          python3 -m unittest discover -s tests
+
+      - name: Restore cached database
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: /tmp/marksix-pages.db
+          key: marksix-pages-db-v2-${{ hashFiles('Mark_Six.csv', 'marksix_local.py', 'web_app.py', 'requirements.txt', 'tests/**') }}
+
+      - name: Build database and full backtest
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f /tmp/marksix-pages.db ]; then
+            echo "Using cached database; only new issues will be backtested."
+          else
+            python3 marksix_local.py --db /tmp/marksix-pages.db bootstrap --csv Mark_Six.csv
+          fi
+          if ! python3 marksix_local.py --db /tmp/marksix-pages.db sync --source latest; then
             echo "::warning::Latest data sync failed; publishing from bundled Mark_Six.csv."
           fi
-          total=$(python3 -c "import sqlite3; print(sqlite3.connect('/tmp/marksix-pages.db').execute('SELECT COUNT(*) FROM draws').fetchone()[0])")
-          min_history=$(( total > 420 ? total - 400 : 20 ))
-          python marksix_local.py --db /tmp/marksix-pages.db backtest --rebuild --min-history "$min_history" --progress-every 0
-          python marksix_local.py --db /tmp/marksix-pages.db check
+          python3 marksix_local.py --db /tmp/marksix-pages.db backtest --min-history 20 --progress-every 0
+          python3 marksix_local.py --db /tmp/marksix-pages.db check
 
       - name: Export static site
-        run: python web_app.py --db /tmp/marksix-pages.db --export public
+        run: python3 web_app.py --db /tmp/marksix-pages.db --export public
+
+      - name: Validate static export
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in index.html review.html history.html; do
+            test -s "public/$file" || { echo "Missing or empty: public/$file" >&2; exit 1; }
+          done
+          test -f public/.nojekyll || { echo "Missing: public/.nojekyll" >&2; exit 1; }
+          count=$(find public -type f -name '*.html' | wc -l)
+          test "$count" -ge 3 || { echo "Too few HTML files: $count" >&2; exit 1; }
+          absolute_links=$(grep -rlE '(href|src)="/' public --include='*.html' || true)
+          if [ -n "$absolute_links" ]; then
+            echo "Absolute links found in static export (Pages serves from a subpath):" >&2
+            printf '%s\n' "$absolute_links" | head -5 >&2
+            exit 1
+          fi
+          echo "Static export validated: $count HTML files"
 
       - name: Configure Pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b
@@ -62,6 +100,10 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

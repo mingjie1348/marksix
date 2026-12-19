@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import io
 import json
@@ -23,6 +24,11 @@ CSV_PATH_DEFAULT = str(SCRIPT_DIR / "Mark_Six.csv")
 OFFICIAL_URL_DEFAULT = "https://bet.hkjc.com/contentserver/jcbw/cmc/last30draw.json"
 MARKSIX6_URL_DEFAULT = "https://api3.marksix6.net/lottery_api.php?type=hk"
 LOTTERY_HK_URL_DEFAULT = "https://lottery.hk/en/mark-six/results/"
+# GitHub Contents API is reachable from mainland China even when the live
+# result sites are TLS-blocked. This public dataset is updated daily.
+GITHUB_DATASET_API_DEFAULT = (
+    "https://api.github.com/repos/marksixdata/marksix-draws-dataset/contents/data/hkjc.csv"
+)
 # The final draw of the year falls between December 28 and 31.
 YEAR_END_ROLLOVER_DAY = 28
 THIRD_PARTY_MAX_PAGES_DEFAULT = 60
@@ -1057,6 +1063,85 @@ def fetch_marksix6_records(marksix6_url: str) -> List[DrawRecord]:
     return records
 
 
+def parse_github_dataset_csv(csv_text: str) -> List[DrawRecord]:
+    """Parse the marksixdata hkjc.csv dataset (issue,date,n1..n6,special,...).
+
+    The dataset uses a 7-digit issue number (e.g. 2026133). Convert it to the
+    project's ``YY/NNN`` form so it shares parse_issue/issue_sort_key semantics.
+    """
+    records: List[DrawRecord] = []
+    reader = csv.DictReader(io.StringIO(csv_text))
+    for raw in reader:
+        row = {k.strip(): (v or "").strip() for k, v in raw.items() if k}
+        raw_issue = _pick(row, ["issue", "issue_no", "issueNo", "期号", "期數"])
+        draw_date = _parse_date(_pick(row, ["date", "draw_date", "drawDate", "日期"]))
+
+        nums: List[int] = []
+        for key in ("n1", "n2", "n3", "n4", "n5", "n6"):
+            n = _to_int(row.get(key))
+            if n is None:
+                nums = []
+                break
+            nums.append(n)
+        special_n = _to_int(_pick(row, ["special", "special_number", "特别号码", "特別號碼"]))
+
+        issue_no = raw_issue
+        if re.fullmatch(r"\d{7}", issue_no):
+            issue_no = f"{issue_no[2:4]}/{issue_no[4:]}"
+
+        if not issue_no or not draw_date or special_n is None:
+            continue
+        if len(nums) != 6 or len(set(nums)) != 6 or special_n in nums:
+            continue
+        record = DrawRecord(
+            issue_no=issue_no,
+            draw_date=draw_date,
+            numbers=nums,
+            special_number=special_n,
+        )
+        try:
+            validate_draw_record(record)
+        except ValueError:
+            continue
+        records.append(record)
+
+    dedup: Dict[str, DrawRecord] = {}
+    for record in records:
+        dedup[record.issue_no] = record
+    return sorted(dedup.values(), key=lambda r: (r.draw_date, r.issue_no))
+
+
+def fetch_github_dataset_records(api_url: str) -> List[DrawRecord]:
+    """Fetch a public draw dataset through the GitHub Contents API.
+
+    ``api.github.com`` stays reachable from mainland China when the live result
+    sites are TLS-blocked. The API returns file content as base64.
+    """
+    req = Request(
+        api_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; marksix-local/1.0)",
+            "Accept": "application/vnd.github+json,application/json",
+        },
+    )
+    with urlopen(req, timeout=25) as resp:
+        payload = json.loads(resp.read().decode("utf-8-sig"))
+    if not isinstance(payload, dict) or "content" not in payload:
+        raise RuntimeError("GitHub dataset response has no content field.")
+    encoding = str(payload.get("encoding") or "base64").lower()
+    if encoding != "base64":
+        raise RuntimeError(f"Unsupported GitHub dataset encoding: {encoding}")
+    content = "".join(str(payload["content"]).split())
+    try:
+        csv_text = base64.b64decode(content).decode("utf-8-sig")
+    except Exception as exc:
+        raise RuntimeError(f"Failed to decode GitHub dataset content: {exc}") from exc
+    records = parse_github_dataset_csv(csv_text)
+    if not records:
+        raise RuntimeError("GitHub dataset parsed 0 records.")
+    return records
+
+
 def fetch_records_from_url(url: str, source_label: str, third_party_max_pages: int = THIRD_PARTY_MAX_PAGES_DEFAULT) -> List[DrawRecord]:
     if "lottolyzer.com/history/hong-kong/mark-six" in url:
         records = fetch_lottolyzer_records(url, max_pages=third_party_max_pages)
@@ -1304,6 +1389,7 @@ def fetch_latest_records_with_fallback(
     marksix6_url: str = MARKSIX6_URL_DEFAULT,
     require_continuity: bool = True,
     lottery_hk_url: str = LOTTERY_HK_URL_DEFAULT,
+    github_dataset_url: str = GITHUB_DATASET_API_DEFAULT,
 ) -> Tuple[List[DrawRecord], str, str]:
     errors: List[str] = []
     recent_sources: List[Tuple[List[DrawRecord], str, str]] = []
@@ -1361,6 +1447,15 @@ def fetch_latest_records_with_fallback(
             errors.append(f"third_party[{idx + 1}] is older or has continuity gaps")
         except Exception as exc:
             errors.append(f"third_party[{idx + 1}] failed: {exc}")
+
+    if github_dataset_url.strip():
+        try:
+            records = fetch_github_dataset_records(github_dataset_url)
+            if acceptable(records):
+                return records, "github_dataset_api", github_dataset_url
+            errors.append("github dataset is older or has continuity gaps")
+        except Exception as exc:
+            errors.append(f"github dataset failed: {exc}")
 
     for records, source_label, _ in recent_sources:
         missing = missing_issues_since_latest(conn, records)
@@ -1726,21 +1821,126 @@ def _apply_weight_config(
     return main_picks, special_number, special_score, scores
 
 
-def mine_pattern_config_from_rows(rows: Sequence[sqlite3.Row]) -> Dict[str, float]:
-    if len(rows) < 120:
-        return _default_mined_config()
+def _feature_records_for_mining(
+    parsed_main: List[List[int]],
+    start: int,
+    end: int,
+    windows: Sequence[int],
+) -> list[tuple]:
+    """Compute normalized feature maps per (issue, window) and flatten to rows.
 
-    candidates = _candidate_mined_configs()
-    best_cfg = _default_mined_config()
-    best_score = -1.0
-
+    Feature maps depend only on the history window, not on the weight config,
+    so they are computed once per (issue, window) and reused by all 36 configs
+    that share that window. This is the main source of the speedup.
+    """
     min_history = 20
-    eval_span = min(500, len(rows) - min_history)
-    start = max(min_history, len(rows) - eval_span)
+    records: list[tuple] = []
+    for i in range(start, end):
+        for w in windows:
+            hist_start = max(0, i - w)
+            history_desc = [parsed_main[j] for j in range(i - 1, hist_start - 1, -1)]
+            if len(history_desc) < min_history:
+                continue
+            freq = _normalize(_freq_map(history_desc))
+            omission = _normalize(_omission_map(history_desc))
+            momentum = _normalize(_momentum_map(history_desc))
+            pair = _normalize(_pair_affinity_map(history_desc, window=min(200, len(history_desc))))
+            zone = _normalize(_zone_heat_map(history_desc, window=min(80, len(history_desc))))
+            for n in ALL_NUMBERS:
+                records.append((i, w, n, freq[n], omission[n], momentum[n], pair[n], zone[n]))
+    return records
+
+
+def _duckdb_candidate_scores(
+    rows: Sequence[sqlite3.Row],
+    candidates: List[Dict[str, float]],
+    min_history: int = 20,
+    eval_span: int = 500,
+) -> List[float]:
+    """Vectorized candidate scoring via DuckDB.
+
+    DuckDB computes the weighted score for every (issue, config, number) triple
+    in one SQL pass; the sequential pick-top-six constraints are still applied
+    in Python, but each config's score map is now a cheap table lookup instead
+    of recomputing five feature maps from scratch.
+    """
+    import duckdb
+    import pandas as pd
 
     parsed_main = [json.loads(r["numbers_json"]) for r in rows]
     parsed_special = [int(r["special_number"]) for r in rows]
+    start = max(min_history, len(rows) - eval_span)
+    windows = sorted({int(c["window"]) for c in candidates})
 
+    records = _feature_records_for_mining(parsed_main, start, len(rows), windows)
+    df_features = pd.DataFrame(
+        records, columns=["i", "w", "n", "freq", "omit", "mom", "pair", "zone"]
+    )
+    df_configs = pd.DataFrame(
+        [
+            {
+                "cid": k,
+                "window": int(c["window"]),
+                "w_freq": float(c["w_freq"]),
+                "w_omit": float(c["w_omit"]),
+                "w_mom": float(c["w_mom"]),
+                "w_pair": float(c["w_pair"]),
+                "w_zone": float(c["w_zone"]),
+                "bonus": float(c["special_bonus"]),
+            }
+            for k, c in enumerate(candidates)
+        ]
+    )
+
+    con = duckdb.connect()
+    try:
+        con.register("features", df_features)
+        con.register("configs", df_configs)
+        df_scores = con.execute(
+            """
+            SELECT f.i, c.cid, f.n,
+                   f.freq * c.w_freq + f.omit * c.w_omit + f.mom * c.w_mom
+                   + f.pair * c.w_pair + f.zone * c.w_zone AS score
+            FROM features f
+            JOIN configs c ON f.w = c.window
+            """
+        ).fetchdf()
+    finally:
+        con.close()
+
+    accum: dict[int, list[float]] = {k: [0.0, 0] for k in range(len(candidates))}
+    for (i, cid), group in df_scores.groupby(["i", "cid"], sort=False):
+        score_map = {int(n): float(s) for n, s in zip(group["n"], group["score"])}
+        picks = _pick_top_six(score_map, "规律挖掘")
+        picked_main = [n for n, _, _, _ in picks]
+        main_set = set(picked_main)
+        special_candidates = [
+            (n, s)
+            for n, s in sorted(score_map.items(), key=lambda x: x[1], reverse=True)
+            if n not in main_set
+        ]
+        if not special_candidates:
+            special_candidates = sorted(score_map.items(), key=lambda x: x[1], reverse=True)
+        special = special_candidates[0][0]
+        hit_count = len([n for n in picked_main if n in set(parsed_main[i])])
+        special_hit = 1 if int(special) == parsed_special[i] else 0
+        accum[cid][0] += hit_count / 6.0 + float(candidates[cid]["special_bonus"]) * special_hit
+        accum[cid][1] += 1
+
+    return [a[0] / a[1] if a[1] else -1.0 for a in accum.values()]
+
+
+def _python_candidate_scores(
+    rows: Sequence[sqlite3.Row],
+    candidates: List[Dict[str, float]],
+    min_history: int = 20,
+    eval_span: int = 500,
+) -> List[float]:
+    """Original Python loop, kept as a fallback and consistency reference."""
+    start = max(min_history, len(rows) - eval_span)
+    parsed_main = [json.loads(r["numbers_json"]) for r in rows]
+    parsed_special = [int(r["special_number"]) for r in rows]
+    scores: List[float] = []
     for cfg in candidates:
         score_sum = 0.0
         count = 0
@@ -1756,14 +1956,30 @@ def mine_pattern_config_from_rows(rows: Sequence[sqlite3.Row]) -> Dict[str, floa
             special_hit = 1 if int(special) == parsed_special[i] else 0
             score_sum += hit_count / 6.0 + float(cfg.get("special_bonus", 0.10)) * special_hit
             count += 1
+        scores.append(score_sum / count if count else -1.0)
+    return scores
 
-        if count == 0:
-            continue
-        score = score_sum / count
+
+def mine_pattern_config_from_rows(rows: Sequence[sqlite3.Row]) -> Dict[str, float]:
+    if len(rows) < 120:
+        return _default_mined_config()
+
+    candidates = _candidate_mined_configs()
+    min_history = 20
+    eval_span = min(500, len(rows) - min_history)
+
+    # DuckDB is optional: fall back to the original loop when unavailable.
+    try:
+        scores = _duckdb_candidate_scores(rows, candidates, min_history, eval_span)
+    except (ImportError, ModuleNotFoundError):
+        scores = _python_candidate_scores(rows, candidates, min_history, eval_span)
+
+    best_cfg = _default_mined_config()
+    best_score = -1.0
+    for cfg, score in zip(candidates, scores):
         if score > best_score:
             best_score = score
             best_cfg = cfg
-
     return best_cfg
 
 
@@ -2490,6 +2706,18 @@ def _fmt_num(n: int) -> str:
     return str(n).zfill(2)
 
 
+def display_issue(issue_no: object) -> str:
+    """Return an issue number with a four-digit year for user-facing output."""
+    if not issue_no:
+        return ""
+    value = str(issue_no)
+    head, sep, tail = value.partition("/")
+    if sep and head.isdigit() and len(head) <= 2:
+        year = int(head)
+        return f"{2000 + year if year < 100 else year:04d}{sep}{tail}"
+    return value
+
+
 def get_latest_draw(conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
     return conn.execute(
         "SELECT issue_no, draw_date, numbers_json, special_number FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
@@ -2659,7 +2887,7 @@ def print_recommendation_sheet(conn: sqlite3.Connection, limit: int = 8) -> None
         p10 = " ".join(_fmt_num(n) for n in pool10)
         p14 = " ".join(_fmt_num(n) for n in pool14)
         p20 = " ".join(_fmt_num(n) for n in pool20)
-        print(f"  [{r['issue_no']}] {strategy_name}")
+        print(f"  [{display_issue(r['issue_no'])}] {strategy_name}")
         print(f"    6号池 : {p6} | 特别号: {special_text}")
         print(f"    10号池: {p10} | 特别号: {special_text}")
         print(f"    14号池: {p14} | 特别号: {special_text}")
@@ -2670,7 +2898,7 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
     latest = get_latest_draw(conn)
     if latest:
         nums = " ".join(_fmt_num(n) for n in json.loads(latest["numbers_json"]))
-        print(f"最新开奖: {latest['issue_no']} {latest['draw_date']} | 主号: {nums} | 特别号: {_fmt_num(int(latest['special_number']))}")
+        print(f"最新开奖: {display_issue(latest['issue_no'])} {latest['draw_date']} | 主号: {nums} | 特别号: {_fmt_num(int(latest['special_number']))}")
     else:
         print("暂无开奖数据。")
 
@@ -2678,7 +2906,7 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
     if sync_state.get("last_sync_at"):
         print(
             f"最近同步: {sync_state['last_sync_at']} | 源: {sync_state.get('last_sync_source', '--')} "
-            f"| 最新期: {sync_state.get('last_sync_issue', '--')}"
+            f"| 最新期: {display_issue(sync_state.get('last_sync_issue', '--'))}"
         )
     if sync_state.get("last_check_at"):
         print(f"最近检查: {sync_state['last_check_at']} | 源: {sync_state.get('last_check_source', '--')}")
@@ -2910,7 +3138,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
         else:
             total, inserted, updated = sync_from_csv(conn, args.csv, source="bootstrap_csv")
         issue = generate_predictions(conn)
-        print(f"Bootstrap done. total={total}, inserted={inserted}, updated={updated}, next_prediction={issue}")
+        print(f"Bootstrap done. total={total}, inserted={inserted}, updated={updated}, next_prediction={display_issue(issue)}")
     finally:
         conn.close()
 
@@ -3015,7 +3243,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
             used_source_url,
             str(latest["issue_no"]) if latest else "",
         )
-        print(f"Sync done. total={total}, inserted={inserted}, updated={updated}, reviewed={reviewed}, next_prediction={issue}")
+        print(f"Sync done. total={total}, inserted={inserted}, updated={updated}, reviewed={reviewed}, next_prediction={display_issue(issue)}")
         print(f"Mined config: {json.dumps(mined_cfg, ensure_ascii=False)}")
         if bt_issues > 0:
             print(f"Backtest updated. issues={bt_issues}, strategy_runs={bt_runs}")
@@ -3043,6 +3271,7 @@ def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool
         marksix6_url=args.marksix6_url,
         require_continuity=args.require_continuity,
         lottery_hk_url=args.lottery_hk_url,
+        github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
     )
     latest = get_latest_draw(conn)
     incoming_latest = max(records, key=lambda record: issue_sort_key(record.issue_no) or -1)
@@ -3126,7 +3355,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if not changed:
                     latest = get_latest_draw(conn)
                     latest_issue = str(latest["issue_no"]) if latest else "--"
-                    print(f"[watch] no new draw latest={latest_issue}", flush=True)
+                    print(f"[watch] no new draw latest={display_issue(latest_issue)}", flush=True)
             except Exception as exc:
                 conn.rollback()
                 print(f"[watch] error: {exc}", flush=True)
@@ -3148,7 +3377,7 @@ def cmd_predict(args: argparse.Namespace) -> None:
         init_db(conn)
         issue = generate_predictions(conn, issue_no=args.issue)
         patched = backfill_missing_special_picks(conn)
-        print(f"Predictions generated for {issue}")
+        print(f"Predictions generated for {display_issue(issue)}")
         if patched > 0:
             print(f"Patched missing special picks: {patched}")
     finally:
@@ -3223,6 +3452,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
     p.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
     p.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
+    p.add_argument("--github-dataset-url", default=GITHUB_DATASET_API_DEFAULT, help=f"GitHub Contents API URL for the public draw dataset (default: {GITHUB_DATASET_API_DEFAULT}); empty string disables it")
     p.add_argument(
         "--third-party-url",
         action="append",
@@ -3250,6 +3480,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
     p_boot.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
     p_boot.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
+    p_boot.add_argument("--github-dataset-url", default=GITHUB_DATASET_API_DEFAULT, help="GitHub dataset API URL; empty string disables it")
     p_boot.add_argument(
         "--third-party-url",
         action="append",
@@ -3275,6 +3506,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
     p_sync.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
     p_sync.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
+    p_sync.add_argument("--github-dataset-url", default=GITHUB_DATASET_API_DEFAULT, help="GitHub dataset API URL; empty string disables it")
     p_sync.add_argument(
         "--third-party-url",
         action="append",
@@ -3300,6 +3532,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
     p_watch.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
     p_watch.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
+    p_watch.add_argument("--github-dataset-url", default=GITHUB_DATASET_API_DEFAULT, help="GitHub dataset API URL; empty string disables it")
     p_watch.add_argument(
         "--third-party-url",
         action="append",

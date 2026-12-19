@@ -1,4 +1,4 @@
-# 本地 Python 版（零第三方依赖）
+# 本地 Python 版（核心零依赖，规律挖掘可选加速）
 
 脚本：`marksix_local.py`
 
@@ -7,7 +7,8 @@
 ## 环境
 - Python 3.10+
 - SQLite 3.38+（需启用 JSON1，用于数据库级号码与候选池校验）
-- 不需要 `pip install`
+- 核心功能不需要 `pip install`
+- 可选：`pip install -r requirements.txt` 安装 DuckDB + pandas，用于加速规律挖掘（全量回测约 4× 提速）。未安装时自动回退到纯 Python 实现，结果完全一致。
 
 ## 快速开始
 在项目根目录执行：
@@ -83,15 +84,20 @@ Marksix6 源默认地址：
 Lottery.hk 历史源默认地址：
 `https://lottery.hk/en/mark-six/results/`
 
+GitHub 公开数据集默认地址（境内网络可用）：
+`https://api.github.com/repos/marksixdata/marksix-draws-dataset/contents/data/hkjc.csv`
+
 数据源规则：
 - `auto`：数据库为空时用 `Mark_Six.csv` 初始化；已有历史后按官方 → 第三方 → Marksix6 回退
-- `latest`：优先检查 Marksix6 与官方最新数据；若最新源存在断档，自动回退到 Lottery.hk 最近一年历史，再回退自定义第三方源补齐，适合持续更新
+- `latest`：优先检查 Marksix6 与官方最新数据；若最新源存在断档，自动回退到 Lottery.hk 最近一年历史，再回退自定义第三方源，最后通过 GitHub 公开数据集兜底，适合持续更新
+- 境内网络若无法直连 Marksix6 / 赛马会 / Lottery.hk（TLS 阻断），`latest` 会自动落到 GitHub 数据集；该数据集每日更新，开奖后最多延迟约 1 天入库
+- 可用 `--github-dataset-url` 覆盖数据集地址，传空字符串 `--github-dataset-url ""` 可关闭该兜底源
 - `watch`：固定使用 `latest` 模式定时轮询，默认每 300 秒检查一次；没有新期时不会重复生成预测
 - 默认开启连续性检查：发现期号断档会直接失败并提示缺失期号样例（避免静默漏数据）
 - 如你确认数据源不完整但仍想继续更新，可加 `--no-require-continuity`
 
 预测策略引擎：
-- `规律挖掘 (pattern_mined_v1)`：从历史数据搜索窗口与权重参数；每 50 期重建一次，缓存随最新开奖期号失效，实时预测与回测使用相同口径
+- `规律挖掘 (pattern_mined_v1)`：从历史数据搜索窗口与权重参数；每 50 期重建一次，缓存随最新开奖期号失效，实时预测与回测使用相同口径。安装 DuckDB 后，180 个候选配置的评分由 DuckDB 批量向量化计算（特征图按 `(期号, 窗口)` 只算一次），未安装时自动回退到纯 Python 循环，两者结果一致。
 - `集成投票 (ensemble_v2)`：融合热号/冷号/动量/组合/规律挖掘的排名投票
 - `一致性自适应集成 (coherence_adaptive_v3)`：基于近 120 期样本外表现、指数衰减、经验贝叶斯收缩、策略排名一致性和权重下限，动态融合组合/热号/冷号/动量策略；只使用目标期之前的复盘数据
 - `自适应元集成 (ensemble_v3)`：把一致性自适应集成作为第六个专家，与热号/冷号/动量/组合/规律挖掘一起进行排名投票；旧 `ensemble_v2` 保持原口径，便于历史比较
@@ -108,27 +114,43 @@ Lottery.hk 历史源默认地址：
 内置第三方与历史源：
 - Lottery.hk（最近一年完整开奖，用于断档补齐）：`https://lottery.hk/en/mark-six/results/`
 - Lottolyzer（旧版分页回退）：`https://lottolyzer.com/history/hong-kong/mark-six/page/1/per-page/50/summary-view`
+- GitHub 公开数据集（境内兜底，每日更新）：`marksixdata/marksix-draws-dataset` 的 `data/hkjc.csv`，经 GitHub Contents API 读取并 base64 解码，7 位期号自动转为 `YY/NNN`
 
 ## 本地 Web 页面
 ```bash
 python3 web_app.py --host 127.0.0.1 --port 8081
 ```
 打开浏览器访问：
-- `http://127.0.0.1:8081/`（预测看板）
+- `http://127.0.0.1:8081/`（预测看板，始终展示最新开奖期；URL 里携带的旧 `issue` 参数会被忽略，避免书签/旧链接把页面固定在过期期号）
+- `http://127.0.0.1:8081/issue?issue=26/022`（预测看板查看指定历史期；首页"选择开奖期数"下拉框提交到此路由）
 - `http://127.0.0.1:8081/review`（复盘总览）
 - `http://127.0.0.1:8081/review?issue=26/022`（按期查看预测与准确率）
 - `http://127.0.0.1:8081/history`（历史开奖分页与特别号统计）
 
-页面为只读模式，不会在访问时生成或修改预测。数据变化后请显式执行 `bootstrap`、`sync`、`predict`，或运行 `watch` 自动保持更新。首页会显示最近同步与最近检查时间。
+**访问时自动同步（默认开启）**：浏览器打开预测/复盘/历史页面时，Web 服务会先尝试按 `latest` 模式拉取最新开奖、复盘并生成下一期预测，然后渲染页面；因此刷新页面即可看到最新数据，无需手动执行 `sync`。为避免频繁刷新反复打网络，同步默认有 300 秒冷却期，且有并发锁保证同时只进行一次同步。数据源暂时不可达时，同步失败只会写入服务日志，页面仍正常展示库中已有数据（降级只读）。首页会显示最近同步与最近检查时间。
+
+如需关闭自动同步或调整冷却时间：
+
+```bash
+# 关闭访问时同步（恢复纯只读；数据更新靠 sync / watch）
+python3 web_app.py --no-auto-sync
+
+# 自定义冷却时间（秒）
+python3 web_app.py --sync-cooldown 60
+```
+
+页面本身不提供写操作，预测/复盘只在自动同步成功时由同步流程生成。静态导出（`--export`）不受此开关影响，始终为静态快照。
 
 首页每个策略卡片会同时显示 `6/10/14/20` 四档小型命中率对比条，无需切换参数。
 页面已适配窄屏：移动端导航纵向排列，表格可横向滚动，号码池和长文本自动换行。
 
 ## GitHub Pages 静态看板
 
-仓库推送、每日定时或手动触发时，`.github/workflows/pages.yml` 会使用 `Mark_Six.csv` 构建临时数据库，尝试同步最新开奖，回测最近 400 期、导出静态看板并发布到 GitHub Pages；同步失败时使用仓库内 CSV 数据继续发布。站点地址：
+仓库推送（CSV、Python 源码、测试或工作流变更）、每日定时（UTC 01:00 / 北京时间 09:00）或手动触发时，`.github/workflows/pages.yml` 会先编译校验并运行全部测试，再用 `Mark_Six.csv` 构建临时数据库，尝试同步最新开奖，**回测全部期数**，导出静态看板并校验产物（关键页面、`.nojekyll`、相对链接）后发布到 GitHub Pages；同步失败时使用仓库内 CSV 数据继续发布。构建数据库会按 CSV 与源码哈希缓存，命中缓存时只回测新增期号，日常更新明显更快。首次冷构建的全量回测约需十余分钟（DuckDB 加速），job 超时已放宽到 90 分钟。
 
-`https://mingjie1348.github.io/marksix/`
+站点地址：`https://mingjie1348.github.io/marksix/`
+
+> 本地 git origin 与 Pages 发布仓库均为 `https://github.com/mingjie1348/marksix.git`；推送到 `main` 会触发 Pages 工作流更新站点。
 
 本地也可以生成同样的静态站点：
 
@@ -165,9 +187,9 @@ curl --fail http://127.0.0.1:8081/healthz
 
 GitHub Actions 工作流：
 
-- `.github/workflows/ci.yml`：推送或 PR 时执行 Python 编译、全量测试、临时数据库 bootstrap/check、镜像构建和容器健康检查
-- `.github/workflows/pages.yml`：推送或手动触发时自动构建静态看板并发布到 GitHub Pages
-- `.github/workflows/deploy.yml`：`main` 推送或手动触发时构建多架构镜像到 GHCR，并通过 SSH 更新服务器上的 Compose 服务；未配置 SSH Secrets 时会跳过远程部署而不是失败
+- `.github/workflows/ci.yml`：推送或 PR 时执行 Python 编译、全量测试、临时数据库 bootstrap/check、静态导出校验、镜像构建（GitHub Actions 缓存）和容器健康检查；同分支的新推送会取消仍在运行的旧 CI
+- `.github/workflows/pages.yml`：推送、每日定时或手动触发时，先跑测试门禁，再构建临时库（按 CSV/源码哈希缓存，首次全量回测、之后仅回测新增期号）、导出并校验静态产物后发布；发布过程不中途取消，避免半完成部署
+- `.github/workflows/deploy.yml`：`main` 推送或手动触发时构建镜像到 GHCR，并通过 SSH 更新服务器上的 Compose 服务；未配置 SSH Secrets 时会跳过远程部署而不是失败。默认只构建 `linux/amd64` 以加快发布，需要 arm64 时设置仓库变量 `MARKSIX_PLATFORMS`
 - 生产部署使用 GitHub `production` Environment，建议开启 Required reviewers，避免未经审批自动上线
 
 部署服务器需要 Docker Engine 与 Compose v2，并能访问 GHCR。请在仓库 Actions Secrets 中配置：
@@ -184,6 +206,13 @@ GitHub Actions 工作流：
 | `GHCR_TOKEN` | 具有 `read:packages` 权限的 PAT，拉取私有镜像时使用 |
 
 如果 GHCR 包设为公开，或服务器已预先登录 GHCR，可省略 `GHCR_USERNAME` / `GHCR_TOKEN`。
+
+仓库 Variables（`Settings > Secrets and variables > Actions > Variables`）：
+
+| Variable | 说明 |
+| --- | --- |
+| `MARKSIX_PLATFORMS` | Docker 构建平台，默认 `linux/amd64`；需要多架构时设为 `linux/amd64,linux/arm64`（会启用 QEMU，构建明显变慢） |
+
 本地数据库、WAL/SHM、缓存和环境变量文件已加入 `.gitignore`，不会随代码推送。
 
 ## 数据库
