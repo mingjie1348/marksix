@@ -1448,6 +1448,50 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("最新开奖: 2026/003", output)
         self.assertIn("最新期: 2026/003", output)
 
+    def test_strategy_significance_compares_to_random_baseline(self) -> None:
+        self.add_draws(1, 20)
+        now = marksix.utc_now()
+        for seq in range(1, 21):
+            self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, 'hot_v1', 'REVIEWED', 2, ?, 1, ?, 1, ?, 1, ?, 0, ?, ?)
+                """,
+                (f"26/{seq:03d}", 2 / 6, 1 / 6, 1 / 6, 1 / 6, now, now),
+            )
+        self.conn.commit()
+        sig = {str(s["strategy"]): s for s in marksix.strategy_significance(self.conn)}["hot_v1"]
+        self.assertEqual(sig["count"], 20)
+        self.assertAlmostEqual(float(sig["avg_hit"]), 2.0, places=6)
+        self.assertAlmostEqual(float(sig["excess"]), 2.0 - marksix.RANDOM_MAIN_HITS, places=6)
+        self.assertGreater(float(sig["z"]), 2.73)
+        self.assertEqual(sig["verdict"], "显著优于随机")
+
+    def test_review_page_shows_random_baseline(self) -> None:
+        self.add_draws(1, 20)
+        now = marksix.utc_now()
+        for seq in range(1, 21):
+            hit = 1 if seq <= 15 else 0
+            self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, 'hot_v1', 'REVIEWED', ?, ?, 1, ?, 1, ?, 1, ?, 0, ?, ?)
+                """,
+                (f"26/{seq:03d}", hit, hit / 6, 1 / 6, 1 / 6, 1 / 6, now, now),
+            )
+        self.conn.commit()
+        html = web_app.render_review(self.db_path)
+        self.assertIn("随机基准与显著性检验", html)
+        self.assertIn("12.24%", html)
+        self.assertIn("z 值", html)
+        self.assertIn("与随机无异", html)
+
 
 if __name__ == "__main__":
     unittest.main()

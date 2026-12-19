@@ -2756,6 +2756,53 @@ def get_review_stats(conn: sqlite3.Connection) -> List[sqlite3.Row]:
     ).fetchall()
 
 
+# Random-selection baselines for a 6/49 draw (6 main numbers + 1 special).
+RANDOM_MAIN_RATE = 6.0 / 49.0
+RANDOM_MAIN_HITS = 6.0 * RANDOM_MAIN_RATE
+RANDOM_SPECIAL_RATE = 1.0 / 49.0
+SIGNIFICANCE_Z_THRESHOLD = 2.73  # Bonferroni-corrected for 8 strategies at alpha=0.05
+
+
+def strategy_significance(conn: sqlite3.Connection) -> List[Dict[str, object]]:
+    """Compare each reviewed strategy with the random-selection baseline.
+
+    z = (mean hits - expected hits) / sqrt(var / n), approximating each issue as
+    6 independent Bernoulli(6/49) draws. Selecting the best of 8 strategies needs
+    a Bonferroni-corrected |z| of about 2.73 to call a result significant.
+    """
+    variance = 6.0 * RANDOM_MAIN_RATE * (1.0 - RANDOM_MAIN_RATE)
+    rows = conn.execute(
+        """
+        SELECT strategy, COUNT(*) AS c, AVG(hit_count) AS avg_hit
+        FROM prediction_runs WHERE status='REVIEWED'
+        GROUP BY strategy ORDER BY avg_hit DESC
+        """
+    ).fetchall()
+    result: List[Dict[str, object]] = []
+    for row in rows:
+        count = int(row["c"])
+        avg_hit = float(row["avg_hit"] or 0.0)
+        se = math.sqrt(variance / count) if count else 0.0
+        z = (avg_hit - RANDOM_MAIN_HITS) / se if se else 0.0
+        if abs(z) >= SIGNIFICANCE_Z_THRESHOLD:
+            verdict = "显著优于随机" if z > 0 else "显著低于随机"
+        elif abs(z) >= 2.0:
+            verdict = "边缘（可能是噪声）"
+        else:
+            verdict = "与随机无异"
+        result.append(
+            {
+                "strategy": str(row["strategy"]),
+                "count": count,
+                "avg_hit": avg_hit,
+                "excess": avg_hit - RANDOM_MAIN_HITS,
+                "z": z,
+                "verdict": verdict,
+            }
+        )
+    return result
+
+
 def get_recent_reviews(conn: sqlite3.Connection, limit: int = 20) -> List[sqlite3.Row]:
     return conn.execute(
         """
@@ -2914,6 +2961,10 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
     print_recommendation_sheet(conn, limit=8)
 
     print("\n策略平均主号命中率（命中数/6）:")
+    print(
+        f"  随机基准: 命中率6={RANDOM_MAIN_RATE * 100:.2f}% ({RANDOM_MAIN_HITS:.4f} 个/期) "
+        f"| 特别号={RANDOM_SPECIAL_RATE * 100:.2f}% | N号池=N/49"
+    )
     stats = get_review_stats(conn)
     if not stats:
         print("  (暂无复盘)")
@@ -2924,6 +2975,13 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
             f"命中率6={s['avg_rate'] * 100:.2f}% 10={float(s['avg_rate_10'] or 0) * 100:.2f}% "
             f"14={float(s['avg_rate_14'] or 0) * 100:.2f}% 20={float(s['avg_rate_20'] or 0) * 100:.2f}% "
             f"特别号命中率={s['special_rate'] * 100:.2f}% 至少中1个={s['hit1_rate'] * 100:.2f}% 至少中2个={s['hit2_rate'] * 100:.2f}%"
+        )
+    print("\n相对随机基准的显著性检验 (8 策略需 |z| >= 2.73):")
+    for sig in strategy_significance(conn):
+        label = STRATEGY_LABELS.get(str(sig["strategy"]), str(sig["strategy"]))
+        print(
+            f"  - {label}: 命中={float(sig['avg_hit']):.3f} "
+            f"超额={float(sig['excess']):+.3f} z={float(sig['z']):+.2f} {sig['verdict']}"
         )
 
 

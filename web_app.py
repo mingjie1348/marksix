@@ -20,6 +20,8 @@ from marksix_local import (
     LOTTERY_HK_URL_DEFAULT,
     MARKSIX6_URL_DEFAULT,
     OFFICIAL_URL_DEFAULT,
+    RANDOM_MAIN_RATE,
+    RANDOM_SPECIAL_RATE,
     STRATEGY_LABELS,
     THIRD_PARTY_MAX_PAGES_DEFAULT,
     build_parser,
@@ -34,6 +36,7 @@ from marksix_local import (
     get_reviewed_runs_for_issue,
     get_review_stats,
     get_sync_state,
+    strategy_significance,
     sync_latest_once,
 )
 
@@ -844,6 +847,7 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
     with closing(connect_db(db_path)) as conn:
         stats = get_review_stats(conn)
         recents = get_recent_reviews(conn, limit=30)
+        significance = strategy_significance(conn)
         issues = get_draw_issues_desc(conn, limit=STATIC_ISSUE_LIMIT)
 
         stat_rows = "".join(
@@ -877,6 +881,22 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
             for r in recents
         )
 
+        sig_rows = "".join(
+            (
+                "<tr>"
+                f"<td>{html.escape(STRATEGY_LABELS.get(str(s['strategy']), str(s['strategy'])))}</td>"
+                f"<td>{int(s['count'])}</td>"
+                f"<td>{float(s['avg_hit']):.3f}</td>"
+                f"<td>{float(s['excess']):+.3f}</td>"
+                f"<td>{float(s['z']):+.2f}</td>"
+                f"<td>{html.escape(str(s['verdict']))}</td>"
+                "</tr>"
+            )
+            for s in significance
+        )
+        if not sig_rows:
+            sig_rows = "<tr><td colspan='6'>暂无复盘数据</td></tr>"
+
         if not stat_rows:
             stat_rows = "<tr><td colspan='10'>暂无复盘数据</td></tr>"
         if not recent_rows:
@@ -906,6 +926,14 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
         "<th>策略</th><th>次数</th><th>平均命中</th><th>主号命中率6</th><th>主号命中率10</th><th>主号命中率14</th><th>主号命中率20</th><th>特别号</th><th>≥1命中</th><th>≥2命中</th>"
         "</tr></thead><tbody>"
         + stat_rows
+        + "</tbody></table></div></div>"
+        + "<div class='card'><div class='card-head'><span class='card-title'>随机基准与显著性检验</span>"
+        f"<span class='muted'>6 号池理论命中率 {RANDOM_MAIN_RATE * 100:.2f}%｜特别号 {RANDOM_SPECIAL_RATE * 100:.2f}%｜N 号池 = N/49</span></div>"
+        f"<div class='muted'>随机基准平均命中 {6 * RANDOM_MAIN_RATE:.4f} 个/期；8 策略多重比较需 |z| ≥ 2.73 才判显著。</div>"
+        "<div class='table-wrap'><table><thead><tr>"
+        "<th>策略</th><th>期数</th><th>平均命中</th><th>超额</th><th>z 值</th><th>判定</th>"
+        "</tr></thead><tbody>"
+        + sig_rows
         + "</tbody></table></div></div>"
         "<div class='card'><div class='card-title'>最近复盘</div><div class='table-wrap'><table><thead><tr>"
         "<th>期号</th><th>策略</th><th>命中数</th><th>命中率</th><th>特别号</th>"
