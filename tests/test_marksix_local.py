@@ -736,9 +736,23 @@ class MarkSixLocalTests(unittest.TestCase):
 
     def _reset_auto_sync(self) -> None:
         with web_app.AUTO_SYNC._lock:
-            web_app.AUTO_SYNC._last_attempt = 0.0
+            web_app.AUTO_SYNC._last_attempt = None
             web_app.AUTO_SYNC._last_success = 0.0
             web_app.AUTO_SYNC._last_error = ""
+
+    def test_auto_sync_first_attempt_is_not_throttled_on_fresh_process(self) -> None:
+        # CI runners can have a small time.monotonic() right after boot; an
+        # unset attempt must not look like "recently tried" and block sync.
+        self.add_draws(1, 25)
+        self._reset_auto_sync()
+        self.assertIsNone(web_app.AUTO_SYNC.snapshot()["last_attempt"])
+        calls = []
+        with patch.object(web_app, "sync_latest_once", side_effect=lambda conn, args: calls.append(1)):
+            with patch.object(web_app.time, "monotonic", return_value=10.0):
+                web_app.AUTO_SYNC.maybe_sync(
+                    self.db_path, web_app.build_sync_args(self.db_path), 300.0
+                )
+        self.assertEqual(len(calls), 1)
 
     def test_auto_sync_runs_on_visit_and_is_throttled(self) -> None:
         self.add_draws(1, 25)

@@ -51,14 +51,14 @@ class AutoSyncManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._last_attempt: float = 0.0
+        self._last_attempt: float | None = None
         self._last_success: float = 0.0
         self._last_error: str = ""
 
     def maybe_sync(self, db_path: str, args: argparse.Namespace, cooldown: float) -> None:
         now = time.monotonic()
         with self._lock:
-            if now - self._last_attempt < cooldown:
+            if self._last_attempt is not None and now - self._last_attempt < cooldown:
                 return
             self._last_attempt = now
         try:
