@@ -1,0 +1,580 @@
+/* ==========================================================================
+   Mark Six Local Dashboard — Design Token System v1.0
+   像素君 / UI Designer · 设计系统基础层
+   --------------------------------------------------------------------------
+   三层结构（禁止跨层直接引用原始色值写组件）：
+     Layer 1  Primitive  原子色板，仅作取值来源
+     Layer 2  Semantic   语义角色，主题切换只改这一层
+     Layer 3  Component  组件别名，组件 CSS 只引用这一层
+   兼容层：保留现有 _BASE_CSS 的旧变量名，指向新语义 token，可渐进采用。
+   --------------------------------------------------------------------------
+   WCAG 2.1 AA 标注规则：
+     · 正文文本 ≥ 4.5:1（>=18.66px bold 或 >=24px 可用 3:1）
+     · UI 图形 / 焦点环 / 边界 ≥ 3:1（与相邻色）
+     · *-fill 用于填充与图形；*-text 用于文字，二者不可混用
+   所有对比度均由相对亮度公式 (WCAG 2.1) 对真实背景实测，见 DESIGN_SYSTEM.md。
+   ========================================================================== */
+
+:root {
+  /* ------------------------------------------------------------------------
+     LAYER 1 · PRIMITIVE COLOR PALETTE
+     ------------------------------------------------------------------------ */
+  /* Brand blue — 取自现有 --accent #3b5bdb / --accent2 #4263eb */
+  --blue-50:  #eef2ff;
+  --blue-100: #e9efff;
+  --blue-200: #d5e0ff;
+  --blue-400: #5b7cf0;
+  --blue-500: #4263eb;
+  --blue-600: #3b5bdb;   /* 品牌主色 · 5.67:1 on white */
+  --blue-700: #2f49b0;
+  --blue-900: #152344;
+
+  /* Teal — success / 命中率 */
+  --teal-400: #0ca678;   /* 原 --teal，仅作填充：3.12:1 on white */
+  --teal-600: #0a805d;   /* 4.93:1 on white */
+  --teal-700: #087f5b;   /* 5.00:1 on white, 4.55:1 on teal-50 → 文字用 */
+  --teal-50:  #e3f9f1;
+
+  /* Amber — warning / 命中号 */
+  --amber-400: #f08c00;  /* 原 --amber，仅作填充：2.48:1 on white，禁止用于文字 */
+  --amber-500: #f59f00;
+  --amber-600: #b26600;  /* 4.38:1 on white */
+  --amber-700: #a35a00;  /* 5.22:1 on white, 4.79:1 on amber-50 → 文字用 */
+  --amber-50:  #fff4e0;
+  --amber-100: #fff1cf;
+
+  /* Red — danger / 特别号 */
+  --red-400:  #e03131;   /* 原 --red，4.51:1 on white，勉强达标 */
+  --red-500:  #e5484d;   /* 评估报告用，3.91:1 on white，禁止用于文字 */
+  --red-600:  #c92a2a;   /* 5.46:1 on white → 文字用 */
+  --red-50:   #ffe9e9;
+
+  /* Neutral / ink */
+  --ink-900: #0b1220;    /* 深色 Hero 底 */
+  --ink-800: #16223c;    /* 原 --text，15.81:1 on white */
+  --ink-700: #1c2740;
+  --ink-600: #48587a;    /* 原 --text2，7.11:1 on white */
+  --ink-500: #5f6f8f;    /* 合规 muted：5.05:1 on white / 4.75:1 on surface2 */
+  --ink-400: #7b89a5;    /* 原 --muted，3.52:1 on white → 仅允许非文本装饰 */
+  --ink-300: #cbd5e1;    /* 原 --line-strong */
+  --ink-200: #e3e9f3;    /* 原 --line */
+  --ink-100: #f5f8fd;    /* 原 --surface2 */
+  --ink-50:  #eef2f9;    /* 原 --bg */
+  --paper:   #f4f7fc;
+  --white:   #ffffff;
+
+  /* ------------------------------------------------------------------------
+     LAYER 1 (cont.) · EXTENDED PRIMITIVES — 第三批组件字面量登记
+     值逐项取自既有页面 CSS 字面量，等价搬运，不改变视觉与合规结论。
+     --alpha-* 仅用于图形/阴影/晕光，禁止用于文字。
+     ------------------------------------------------------------------------ */
+  --black: #000;
+  --ink-40: #f7f9fd;
+  --blue-25: #f4f7ff;
+  --blue-30: #f8faff;
+  --blue-20: #fbfcff;
+  --blue-40: #f2f6fd;
+  --blue-35: #f7faff;
+  --ink-250: #cfdaf0;
+  --ink-225: #d9e2f2;
+  --ink-850: #101a30;
+  --steel-200: #b9c6e4;
+  --blue-250: #9fc4ff;
+  --blue-300: #8fd3ff;
+  --blue-350: #8fa5cc;
+  --blue-450: #9fb4e8;
+  --blue-650: #5b74c9;
+  --blue-750: #1e3fa8;
+  --red-350: #f06565;
+  --red-300: #ff6b6b;
+  --red-200: #ff8b8f;
+  --red-800: #a31515;
+  --red-25: #fff5f5;
+  --red-100: #f3d0d0;
+  --amber-300: #ffc947;
+  --amber-200: #f3c969;
+  --amber-250: #ffd43b;
+  --amber-800: #b26b00;
+  --amber-25: #fffaf0;
+  --amber-150: #f3dcb4;
+  --brown-900: #3d2600;
+  --brown-700: #8a5200;
+  --mint-50: #d8f7ea;
+  --mint-200: #8fd8b4;
+  --mint-300: #72d9ae;
+  --mint-400: #5ee0b0;
+  --mint-700: #279c72;
+  --gray-300: #adb5bd;
+  --gray-600: #868e96;
+  --alpha-brand-06: rgba(59,91,219,.06);
+  --alpha-brand-07: rgba(59,91,219,.07);
+  --alpha-brand-09: rgba(59,91,219,.09);
+  --alpha-brand-13: rgba(59,91,219,.13);
+  --alpha-brand-14: rgba(59,91,219,.14);
+  --alpha-brand-26: rgba(59,91,219,.26);
+  --alpha-brand-28: rgba(59,91,219,.28);
+  --alpha-brand-30: rgba(59,91,219,.3);
+  --alpha-brand-36: rgba(59,91,219,.36);
+  --alpha-brand-40: rgba(59,91,219,.4);
+  --alpha-brand-42: rgba(59,91,219,.42);
+  --alpha-brand-50: rgba(59,91,219,.5);
+  --alpha-teal-20: rgba(12,166,120,.20);
+  --alpha-red-05: rgba(229,72,77,.05);
+  --alpha-red-12: rgba(229,72,77,.12);
+  --alpha-red-20: rgba(229,72,77,.20);
+  --alpha-red-45: rgba(229,72,77,.45);
+  --alpha-red-55: rgba(229,72,77,.55);
+  --alpha-red-60: rgba(229,72,77,.6);
+  --alpha-red-ink-28: rgba(224,49,49,.28);
+  --alpha-red-ink-30: rgba(224,49,49,.3);
+  --alpha-amber-30: rgba(240,140,0,.3);
+  --alpha-mint-03: rgba(94,224,176,.03);
+  --alpha-mint-30: rgba(94,224,176,.30);
+  --alpha-mint-70: rgba(94,224,176,.7);
+  --alpha-eyebrow-08: rgba(159,196,255,.08);
+  --alpha-eyebrow-30: rgba(159,196,255,.3);
+  --alpha-white-09: rgba(255,255,255,.09);
+  --alpha-white-10: rgba(255,255,255,.10);
+  --alpha-white-12: rgba(255,255,255,.12);
+  --alpha-white-16: rgba(255,255,255,.16);
+  --alpha-white-18: rgba(255,255,255,.18);
+  --alpha-white-35: rgba(255,255,255,.35);
+  --alpha-white-40: rgba(255,255,255,.4);
+  --alpha-white-45: rgba(255,255,255,.45);
+  --alpha-white-50: rgba(255,255,255,.5);
+  --alpha-white-60: rgba(255,255,255,.6);
+  --alpha-white-75: rgba(255,255,255,.75);
+  --alpha-white-05: rgba(255,255,255,.05);
+  --alpha-ink-30: rgba(16,32,64,.3);
+  --alpha-ink-32: rgba(16,32,64,.32);
+  --alpha-black-12: rgba(0,0,0,.12);
+
+  /* ------------------------------------------------------------------------
+     LAYER 2 · SEMANTIC ROLES  (theme switch overrides ONLY this layer)
+     ------------------------------------------------------------------------ */
+  /* Surface & background */
+  --color-bg:            var(--ink-50);
+  --color-bg-subtle:     var(--ink-40);
+  --color-surface:       var(--white);
+  --color-surface-2:     var(--ink-100);
+  --color-border:        var(--ink-200);
+  --color-border-strong: var(--ink-300);
+
+  /* Text */
+  --color-text:        var(--ink-800);   /* 15.81:1 */
+  --color-text-2:      var(--ink-600);   /* 7.11:1  */
+  --color-text-muted:  var(--ink-500);   /* 5.05:1  ← 由 #7b89a5 修正 */
+  --color-text-on-brand: var(--white);   /* 5.67:1 on brand */
+  --color-text-inverse: var(--steel-200);         /* 10.93:1 on ink-900 */
+
+  /* Brand */
+  --color-brand:       var(--blue-600);  /* 5.67:1 on white */
+  --color-brand-hover: var(--blue-500);  /* 4.98:1 on white for white text */
+  --color-brand-soft:  var(--blue-100);  /* accent-soft bg */
+
+  /* Status: fill = 图形/背景, text = 文字, soft = 浅底 */
+  --color-success-fill: var(--teal-400);
+  --color-success-text: var(--teal-700);
+  --color-success-soft: var(--teal-50);
+  --color-warning-fill: var(--amber-400);
+  --color-warning-text: var(--amber-700);
+  --color-warning-soft: var(--amber-50);
+  --color-danger-fill:  var(--red-400);
+  --color-danger-text:  var(--red-600);
+  --color-danger-soft:  var(--red-50);
+
+  /* Domain: 命中号 / 特别号 */
+  --color-hit:          var(--amber-500);
+  --color-hit-special:  var(--red-400);
+  --color-hit-text:     var(--brown-900);         /* 9.28:1 on #ffc947 */
+  --color-hit-bg:       var(--amber-100);
+  --color-hit-bg-text:  var(--brown-700);         /* 5.70:1 on hit-bg */
+
+  /* ------------------------------------------------------------------------
+     LAYER 3 · COMPONENT TOKENS
+     ------------------------------------------------------------------------ */
+  /* Card */
+  --card-bg: var(--color-surface);
+  --card-border: var(--color-border);
+  --card-radius: var(--radius-lg);
+  --card-shadow: var(--elevation-1);
+  --card-shadow-hover: var(--elevation-2);
+  --card-padding: var(--space-4) var(--space-5);
+
+  /* Header / brand mark */
+  --header-bg: linear-gradient(120deg, var(--white), var(--white) 58%, var(--blue-25));
+  --brand-mark-bg: linear-gradient(135deg, var(--blue-500), var(--blue-600) 55%, var(--blue-400));
+  --brand-gradient: linear-gradient(90deg, var(--color-brand), var(--color-success-fill), var(--color-warning-fill));
+
+  /* Navigation pill */
+  --nav-bg: var(--color-surface-2);
+  --nav-radius: var(--radius-pill);
+  --nav-link-color: var(--color-text-2);
+  --nav-link-hover-bg: var(--color-brand-soft);
+  --nav-link-active-bg: var(--color-brand);
+  --nav-link-active-color: var(--color-text-on-brand);
+
+  /* KPI */
+  --kpi-bg: linear-gradient(160deg, var(--white), var(--blue-30));
+  --kpi-accent-width: 3px;
+  --kpi-label-color: var(--color-text-muted);
+  --kpi-value-color: var(--color-text);
+
+  /* Badge */
+  --badge-bg: var(--color-brand-soft);
+  --badge-color: var(--color-brand);           /* 4.93:1 on soft */
+  --badge-teal-bg: var(--color-success-soft);
+  --badge-teal-color: var(--color-success-text); /* 修正：原 #0ca678 仅 2.83:1 */
+  --badge-amber-bg: var(--color-warning-soft);
+  --badge-amber-color: var(--color-warning-text); /* 修正：原 #b26600 仅 4.02:1 */
+
+  /* Ball (号码球) */
+  --ball-size: 36px;
+  --ball-size-sm: 28px;
+  --ball-bg: linear-gradient(145deg, var(--blue-400), var(--blue-600));
+  --ball-special-bg: linear-gradient(145deg, var(--red-350), var(--red-400));
+  --ball-hit-bg: linear-gradient(145deg, var(--amber-300), var(--amber-400));
+  --ball-hit-special-bg: linear-gradient(145deg, var(--red-300), var(--red-400));
+  --ball-color: var(--white);
+
+  /* Rate bar */
+  --rate-track-bg: var(--color-surface-2);
+  --rate-fill-bg: linear-gradient(90deg, var(--color-success-fill), var(--color-brand));
+  --rate-low-bg: linear-gradient(90deg, var(--gray-300), var(--gray-600));
+  --rate-mid-bg: linear-gradient(90deg, var(--amber-250), var(--amber-400));
+
+  /* Table */
+  --table-head-bg: var(--color-surface-2);
+  --table-head-color: var(--color-text-2);
+  --table-row-alt: var(--color-surface-2);
+  --table-row-hover: var(--color-brand-soft);
+  --table-cell-padding: var(--space-3) var(--space-3);
+
+  /* Control: button / select / pagination */
+  --control-radius: 9px;
+  --control-padding: var(--space-2) var(--space-3);
+  --control-border: var(--color-border-strong);
+  --control-primary-bg: var(--color-brand);
+  --control-primary-hover: var(--color-brand-hover);
+
+  /* Focus — WCAG 2.4.7, >=3:1 against adjacent colors */
+  --focus-ring-color: var(--color-brand);
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+
+  /* ------------------------------------------------------------------------
+     LAYER 3 (cont.) · COMPONENT FX TOKENS — 第三批
+     组件 CSS 只引用本层；本层只引用 Primitive/Semantic，无裸色值。
+     ------------------------------------------------------------------------ */
+  --fx-white: var(--white);   /* skip-link / nav active / picker 白字 */
+  --fx-mask-black: var(--black);   /* Hero 遮罩渐变 */
+  --fx-bg-subtle: var(--ink-40);   /* --color-bg-subtle 取值来源 */
+  --fx-header-gradient-end: var(--blue-25);   /* app-header 渐变末端 */
+  --fx-kpi-gradient-end: var(--blue-30);   /* KPI 渐变末端 */
+  --fx-grade-bg: var(--blue-20);   /* grade 卡片底 */
+  --fx-kpi-report-end: var(--blue-40);   /* 报告 KPI 渐变末端 */
+  --fx-row-hover-bg: var(--blue-35);   /* 表格行 hover 底 */
+  --fx-page-gradient-end: var(--ink-50);   /* 页面渐变末端 / ptrack */
+  --fx-mono-bg: var(--ink-100);   /* mono / note 底 */
+  --fx-card-hover-border: var(--ink-250);   /* 卡片 hover 边框 */
+  --fx-note-border: var(--ink-225);   /* note 虚线边框 */
+  --fx-hero-bg-from: var(--ink-900);   /* Hero 渐变起点 */
+  --fx-hero-bg-mid: var(--blue-900);   /* Hero 渐变中点 */
+  --fx-hero-bg-to: var(--ink-850);   /* Hero 渐变末端 */
+  --fx-hero-sub-text: var(--steel-200);   /* Hero 副标题 / 站点导航文字 */
+  --fx-ball-gradient-from: var(--blue-400);   /* 号码球渐变起点 */
+  --fx-nav-mark-from: var(--blue-500);   /* 站点导航标记渐变起点 */
+  --fx-nav-mark-to: var(--blue-600);   /* 站点导航标记渐变末端 */
+  --fx-eyebrow-text: var(--blue-250);   /* eyebrow 文字 */
+  --fx-radar-dot: var(--blue-300);   /* 雷达点 */
+  --fx-radar-foot: var(--blue-350);   /* 雷达脚注 */
+  --fx-powbar-from: var(--blue-450);   /* 功效柱渐变起点 */
+  --fx-powbar-to: var(--blue-650);   /* 功效柱渐变末端 */
+  --fx-src-hover: var(--blue-750);   /* 来源链接 hover */
+  --fx-danger-fill: var(--red-400);   /* 特别号 / danger fill */
+  --fx-special-from: var(--red-350);   /* 特别号球渐变起点 */
+  --fx-hit-special-from: var(--red-300);   /* 命中特别号球渐变起点 */
+  --fx-verdict-mark: var(--red-200);   /* 结论徽章标记 */
+  --fx-hit-special-border: var(--red-800);   /* 命中特别号球内描边 */
+  --fx-verdict-bg-from: var(--red-25);   /* 结论卡渐变起点 */
+  --fx-verdict-border: var(--red-100);   /* 结论卡边框 */
+  --fx-hit-from: var(--amber-300);   /* 命中球渐变起点 */
+  --fx-pool-hit-border: var(--amber-200);   /* 命中池边框 */
+  --fx-rate-mid-from: var(--amber-250);   /* 中等命中率渐变起点 */
+  --fx-hit-border: var(--amber-800);   /* 命中球内描边 */
+  --fx-note-warn-bg: var(--amber-25);   /* warn note 底 */
+  --fx-note-warn-border: var(--amber-150);   /* warn note 边框 */
+  --fx-hit-bg: var(--amber-100);   /* 命中池底 */
+  --fx-hit-text: var(--brown-900);   /* 命中球文字 */
+  --fx-hit-bg-text: var(--brown-700);   /* 命中池文字 */
+  --fx-radar-label: var(--mint-50);   /* 雷达中心标签 */
+  --fx-pfill-from: var(--mint-200);   /* p 值进度渐变起点 */
+  --fx-powbar-hi-from: var(--mint-300);   /* 高功效柱渐变起点 */
+  --fx-eyebrow-dot: var(--mint-400);   /* eyebrow 圆点 */
+  --fx-powbar-hi-to: var(--mint-700);   /* 高功效柱渐变末端 */
+  --fx-rate-low-from: var(--gray-300);   /* 低命中率渐变起点 */
+  --fx-rate-low-to: var(--gray-600);   /* 低命中率渐变末端 */
+  --fx-alpha-brand-06: var(--alpha-brand-06);   /* 页面顶部品牌晕光 */
+  --fx-alpha-brand-07: var(--alpha-brand-07);   /* 报告 KPI 晕光 */
+  --fx-alpha-brand-09: var(--alpha-brand-09);   /* 看板 KPI 晕光 */
+  --fx-alpha-brand-13: var(--alpha-brand-13);   /* header 呼吸晕光 */
+  --fx-alpha-brand-14: var(--alpha-brand-14);   /* dot pulse 光环 */
+  --fx-alpha-brand-26: var(--alpha-brand-26);   /* 进度条 glow / --glow */
+  --fx-alpha-brand-28: var(--alpha-brand-28);   /* 号码球阴影 */
+  --fx-alpha-brand-30: var(--alpha-brand-30);   /* nav active 阴影 */
+  --fx-alpha-brand-36: var(--alpha-brand-36);   /* brand-mark 阴影 */
+  --fx-alpha-brand-40: var(--alpha-brand-40);   /* 号码球 hover 阴影 */
+  --fx-alpha-brand-42: var(--alpha-brand-42);   /* Hero 品牌晕光 */
+  --fx-alpha-brand-50: var(--alpha-brand-50);   /* 报告进度条 glow */
+  --fx-alpha-teal-20: var(--alpha-teal-20);   /* Hero 青色晕光 */
+  --fx-alpha-red-05: var(--alpha-red-05);   /* 结论徽章渐变末端 */
+  --fx-alpha-red-12: var(--alpha-red-12);   /* 阈值线光环 */
+  --fx-alpha-red-20: var(--alpha-red-20);   /* 结论徽章渐变起点 */
+  --fx-alpha-red-45: var(--alpha-red-45);   /* 结论徽章边框 */
+  --fx-alpha-red-55: var(--alpha-red-55);   /* 目标虚线 */
+  --fx-alpha-red-60: var(--alpha-red-60);   /* 结论徽章阴影 */
+  --fx-alpha-red-ink-28: var(--alpha-red-ink-28);   /* 特别号球阴影 */
+  --fx-alpha-red-ink-30: var(--alpha-red-ink-30);   /* 命中特别号球阴影 */
+  --fx-alpha-amber-30: var(--alpha-amber-30);   /* 命中球阴影 */
+  --fx-alpha-mint-03: var(--alpha-mint-03);   /* 雷达扫掠起点 */
+  --fx-alpha-mint-30: var(--alpha-mint-30);   /* 雷达扫掠末端 */
+  --fx-alpha-mint-70: var(--alpha-mint-70);   /* 雷达标签辉光 */
+  --fx-alpha-eyebrow-08: var(--alpha-eyebrow-08);   /* eyebrow 底 */
+  --fx-alpha-eyebrow-30: var(--alpha-eyebrow-30);   /* eyebrow 边框 */
+  --fx-alpha-white-09: var(--alpha-white-09);   /* 站点导航分隔线 */
+  --fx-alpha-white-10: var(--alpha-white-10);   /* 雷达十字线 */
+  --fx-alpha-white-12: var(--alpha-white-12);   /* 导航 hover 底 */
+  --fx-alpha-white-16: var(--alpha-white-16);   /* 雷达环 */
+  --fx-alpha-white-18: var(--alpha-white-18);   /* Hero 点阵 */
+  --fx-alpha-white-35: var(--alpha-white-35);   /* 号码球内高光 */
+  --fx-alpha-white-40: var(--alpha-white-40);   /* brand-mark 内高光 */
+  --fx-alpha-white-45: var(--alpha-white-45);   /* 号码球 hover 内高光 */
+  --fx-alpha-white-50: var(--alpha-white-50);   /* 功效柱内高光 */
+  --fx-alpha-white-60: var(--alpha-white-60);   /* 号码球光泽带 */
+  --fx-alpha-white-75: var(--alpha-white-75);   /* 命中率条光泽带 */
+  --fx-alpha-white-05: var(--alpha-white-05);   /* 导航胶囊轨道 */
+  --fx-alpha-ink-30: var(--alpha-ink-30);   /* 卡片 hover 阴影 */
+  --fx-alpha-ink-32: var(--alpha-ink-32);   /* grade hover 阴影 */
+  --fx-alpha-black-12: var(--alpha-black-12);   /* p 值游标阴影 */
+
+  /* 组合型组件令牌（渐变为整体替换，避免组件规则自行拼装色值） */
+  --fx-hero-gradient: linear-gradient(150deg, var(--ink-900), var(--blue-900) 58%, var(--ink-850));
+  --fx-verdict-gradient: linear-gradient(135deg, var(--red-25), var(--white) 70%);
+  --fx-kpi-report-gradient: linear-gradient(155deg, var(--blue-30), var(--blue-40));
+  --fx-powbar-gradient: linear-gradient(180deg, var(--blue-450), var(--blue-650));
+  --fx-powbar-hi-gradient: linear-gradient(180deg, var(--mint-300), var(--mint-700));
+  --fx-pfill-gradient: linear-gradient(90deg, var(--mint-200), var(--green));
+  --fx-nav-mark-gradient: linear-gradient(135deg, var(--blue-500), var(--blue-600));
+  /* 阴影 / 晕光 / 光泽组合 */
+  --fx-header-halo: radial-gradient(circle, var(--alpha-brand-13), transparent 68%);
+  --fx-kpi-halo: radial-gradient(circle, var(--alpha-brand-09), transparent 70%);
+  --fx-ball-shadow: inset 0 1px 1px var(--alpha-white-35), 0 3px 6px var(--alpha-brand-28);
+  --fx-ball-special-shadow: inset 0 1px 1px var(--alpha-white-35), 0 3px 6px var(--alpha-red-ink-28);
+  --fx-ball-hit-shadow: inset 0 0 0 2px var(--amber-800), 0 3px 6px var(--alpha-amber-30);
+  --fx-ball-hit-special-shadow: inset 0 0 0 2px var(--red-800), 0 3px 6px var(--alpha-red-ink-30);
+  --fx-ball-hover-shadow: inset 0 1px 1px var(--alpha-white-45), 0 6px 12px var(--alpha-brand-40);
+  --fx-ball-shine: linear-gradient(115deg, transparent 28%, var(--alpha-white-60) 47%, transparent 66%);
+  --fx-rate-shine: linear-gradient(90deg, transparent, var(--alpha-white-75), transparent);
+  --fx-brand-mark-shadow: 0 6px 16px var(--alpha-brand-36), inset 0 1px 0 var(--alpha-white-40);
+  --fx-nav-active-shadow: 0 3px 10px var(--alpha-brand-30);
+  --fx-card-hover-shadow: 0 18px 42px -18px var(--alpha-ink-30);
+  --fx-kpi-hover-shadow: 0 10px 22px -12px var(--alpha-ink-30);
+  --fx-grade-hover-shadow: 0 12px 26px -14px var(--alpha-ink-32);
+  --fx-verdict-badge-shadow: 0 8px 30px -12px var(--alpha-red-60);
+  --fx-verdict-badge-bg: linear-gradient(120deg, var(--alpha-red-20), var(--alpha-red-05));
+  --fx-pfill-cursor-shadow: 0 1px 5px var(--alpha-black-12);
+  --fx-powbar-inner-highlight: inset 0 1px 0 var(--alpha-white-50);
+  --fx-radar-label-glow: 0 0 18px var(--alpha-mint-70);
+  --fx-eyebrow-dot-glow: 0 0 10px var(--mint-400);
+  --fx-thresh-ring: 0 0 0 2px var(--alpha-red-12);
+  --fx-progress-glow: 0 0 10px var(--alpha-brand-50);
+  --fx-body-top-glow: radial-gradient(900px 500px at 100% 0%, var(--alpha-brand-06), transparent 60%);
+  --fx-body-gradient: linear-gradient(180deg, var(--paper), var(--ink-50));
+  --fx-hero-brand-glow: radial-gradient(900px 420px at 12% -12%, var(--alpha-brand-42), transparent 62%);
+  --fx-hero-teal-glow: radial-gradient(760px 460px at 96% 18%, var(--alpha-teal-20), transparent 60%);
+  --fx-hero-dots: radial-gradient(var(--alpha-white-18) 1px, transparent 1px);
+  --fx-hero-mask: linear-gradient(to bottom, var(--black), transparent 88%);
+  --fx-hero-fade: linear-gradient(to bottom, transparent, var(--paper));
+  --fx-sweepcone: conic-gradient(from 0deg, transparent 0deg, transparent 292deg, var(--alpha-mint-03) 320deg, var(--alpha-mint-30) 360deg);
+  --fx-blink-glow: 0 0 3px var(--mint-400);
+  --fx-pulse-ring: 0 0 0 5px var(--alpha-brand-14);
+
+  /* ------------------------------------------------------------------------
+     TYPOGRAPHY
+     ------------------------------------------------------------------------ */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-numeric: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --text-2xs: 11px;   /* footer / badge */
+  --text-xs:  12px;   /* label / hint / table head */
+  --text-sm:  13px;   /* table body / meta */
+  --text-base:14px;   /* nav / control */
+  --text-md:  15px;   /* card title */
+  --text-lg:  17px;   /* section head */
+  --text-xl:  20px;
+  --text-2xl: 24px;
+  --text-3xl: 30px;
+  --text-4xl: 36px;
+
+  --weight-regular: 400;
+  --weight-medium:  500;
+  --weight-semibold:600;
+  --weight-bold:    700;
+  --weight-heavy:   800;
+
+  --leading-tight:  1.2;
+  --leading-snug:   1.4;
+  --leading-normal: 1.55;
+  --leading-relaxed:1.7;
+
+  --tracking-tight: -.5px;
+  --tracking-snug:  -.2px;
+  --tracking-normal:0;
+  --tracking-wide:  .3px;
+
+  /* ------------------------------------------------------------------------
+     SPACING — 4px base unit, 8pt rhythm above 8px
+     ------------------------------------------------------------------------ */
+  --space-1:  4px;
+  --space-2:  8px;
+  --space-3:  12px;
+  --space-4:  16px;
+  --space-5:  18px;   /* 兼容现有 card padding 18px */
+  --space-6:  24px;
+  --space-8:  32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* ------------------------------------------------------------------------
+     RADIUS
+     ------------------------------------------------------------------------ */
+  --radius-sm:   10px;
+  --radius-md:   12px;
+  --radius-lg:   16px;
+  --radius-xl:   20px;
+  --radius-pill: 999px;
+
+  /* ------------------------------------------------------------------------
+     ELEVATION — 4 级，越高越靠近用户
+     ------------------------------------------------------------------------ */
+  --elevation-0: none;
+  --elevation-1: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.04);
+  --elevation-2: 0 4px 8px -2px rgba(16,24,40,.08), 0 12px 28px -10px rgba(16,24,40,.14);
+  --elevation-3: 0 18px 42px -18px rgba(16,32,64,.30);
+  --elevation-brand: 0 6px 16px rgba(59,91,219,.36), inset 0 1px 0 rgba(255,255,255,.4);
+
+  /* ------------------------------------------------------------------------
+     MOTION
+     ------------------------------------------------------------------------ */
+  --dur-instant: 120ms;  /* 进度条 / 数值反馈 */
+  --dur-fast:    180ms;  /* hover / 微交互 */
+  --dur-normal:  300ms;  /* 状态切换 */
+  --dur-slow:    660ms;  /* 滚动渐入 */
+  --dur-ambient: 5s;     /* 光泽 / 呼吸 / 浮动循环 */
+  --ease-standard:   cubic-bezier(.22,.61,.36,1);
+  --ease-decelerate: cubic-bezier(.2,.7,.2,1);
+  --ease-spring:     cubic-bezier(.34,1.56,.64,1);
+  --stagger-step: 50ms;  /* --rd = n × step */
+
+  /* ------------------------------------------------------------------------
+     Z-INDEX SCALE
+     ------------------------------------------------------------------------ */
+  --z-base: 0;
+  --z-raised: 5;
+  --z-nav: 10;
+  --z-overlay: 100;
+  --z-progress: 200;
+  --z-toast: 300;
+
+  /* ------------------------------------------------------------------------
+     LAYOUT / BREAKPOINTS (参考值；CSS 媒体查询仍需字面量)
+     ------------------------------------------------------------------------ */
+  --container-max: 1180px;   /* 看板 */
+  --container-report: 1080px;/* 报告 */
+  --bp-sm: 520px;
+  --bp-md: 768px;
+  --bp-lg: 820px;
+  --bp-xl: 1024px;
+
+  /* ------------------------------------------------------------------------
+     COMPAT ALIASES — 现有 _BASE_CSS 变量名，指向新语义层（渐进迁移用）
+     ------------------------------------------------------------------------ */
+  --bg: var(--color-bg);
+  --bg2: var(--color-bg-subtle);
+  --surface: var(--color-surface);
+  --surface2: var(--color-surface-2);
+  --line: var(--color-border);
+  --line-strong: var(--color-border-strong);
+  --text: var(--color-text);
+  --text2: var(--color-text-2);
+  --muted: var(--color-text-muted);
+  --accent: var(--color-brand);
+  --accent2: var(--color-brand-hover);
+  --accent-soft: var(--color-brand-soft);
+  --teal: var(--color-success-fill);
+  --amber: var(--color-warning-fill);
+  --red: var(--color-danger-fill);
+  --hit: var(--color-hit);
+  --hit-special: var(--color-hit-special);
+  --shadow-sm: var(--elevation-1);
+  --shadow: var(--elevation-2);
+  --radius: var(--radius-lg);
+  /* --radius-sm 在新体系中同名同值，无需别名，避免自引用循环 */
+  --ease: var(--ease-standard);
+  --glow: var(--alpha-brand-26);
+  --grad: var(--brand-mark-bg);
+}
+
+/* ==========================================================================
+   DARK THEME (预备)
+   只覆盖 Semantic 层；Component 层与兼容别名自动继承，无需逐项改写。
+   ========================================================================== */
+[data-theme="dark"] {
+  --color-bg:            #0b1220;
+  --color-bg-subtle:     #101a30;
+  --color-surface:       #152344;
+  --color-surface-2:     #1b2c50;
+  --color-border:        #2a3b63;
+  --color-border-strong: #3a4d78;
+
+  --color-text:        #eef2fb;
+  --color-text-2:      #c2cde6;
+  --color-text-muted:  #9aabc9;   /* >=4.5:1 on #152344 */
+  --color-text-on-brand: #ffffff;
+
+  --color-brand:       #7c96ff;
+  --color-brand-hover: #93a8ff;
+  --color-brand-soft:  #24355e;
+
+  --color-success-fill: #24c08d;
+  --color-success-text: #5ce0b0;
+  --color-success-soft: #123c33;
+  --color-warning-fill: #f5a524;
+  --color-warning-text: #ffc978;
+  --color-warning-soft: #3d2c0d;
+  --color-danger-fill:  #f06565;
+  --color-danger-text:  #ff9b9b;
+  --color-danger-soft:  #3d1c22;
+
+  --header-bg: linear-gradient(120deg, #152344, #1b2c50);
+  --kpi-bg: linear-gradient(160deg, #152344, #1b2c50);
+  --elevation-1: 0 1px 2px rgba(0,0,0,.4);
+  --elevation-2: 0 12px 28px -10px rgba(0,0,0,.6);
+  --elevation-3: 0 18px 42px -18px rgba(0,0,0,.7);
+  --rate-track-bg: #1b2c50;
+}
+
+/* ==========================================================================
+   REDUCED MOTION — WCAG 2.3.3 / 2.3.1
+   组件层用 var(--dur-*) 定义时长，此处统一归零；并兜底关闭所有动画。
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-instant: 0ms;
+    --dur-fast: 0ms;
+    --dur-normal: 0ms;
+    --dur-slow: 0ms;
+    --dur-ambient: 0s;
+  }
+}

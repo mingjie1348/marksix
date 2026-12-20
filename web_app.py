@@ -199,6 +199,23 @@ def _pool_line(
     )
 
 
+# 设计令牌层唯一真源：design_tokens.css（与 web_app.py 同目录，随仓库提交）。
+# 采用「后加载覆盖」注入 <style>：令牌层的 24 个兼容别名覆盖 _BASE_CSS 内联
+# :root 中的同名变量，语义/组件层随之生效，实现渐进迁移而零改动旧规则。
+# 文件缺失时返回空串，内联 :root 自动兜底，单文件拷贝或异常部署下页面仍完整可用。
+DESIGN_TOKENS_PATH = Path(__file__).with_name("design_tokens.css")
+
+
+def _load_design_tokens() -> str:
+    try:
+        return DESIGN_TOKENS_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+_DESIGN_TOKENS_CSS = _load_design_tokens()
+
+
 _BASE_CSS = """
     :root {
       --bg:#eef2f9; --bg2:#f7f9fd; --surface:#ffffff; --surface2:#f5f8fd;
@@ -219,7 +236,7 @@ _BASE_CSS = """
       background:linear-gradient(90deg,var(--accent),var(--teal)); box-shadow:0 0 12px var(--glow);
       transition:width .12s linear; }
     .motion-ready .app-header { animation:ms-rise-in .6s var(--ease) both; }
-    .skip-link { position:absolute; left:-9999px; top:0; z-index:100; background:var(--accent); color:#fff; padding:8px 14px; border-radius:0 0 8px 0; text-decoration:none; }
+    .skip-link { position:absolute; left:-9999px; top:0; z-index:100; background:var(--accent); color:var(--fx-white); padding:8px 14px; border-radius:0 0 8px 0; text-decoration:none; }
     .skip-link:focus { left:0; }
     html { -webkit-text-size-adjust:100%; }
     body { margin:0; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
@@ -232,17 +249,17 @@ _BASE_CSS = """
       display:flex; justify-content:space-between; align-items:center; gap:18px; flex-wrap:wrap;
       margin-bottom:22px; padding:18px 22px; border:1px solid var(--line);
       border-radius:var(--radius); box-shadow:var(--shadow);
-      background:linear-gradient(120deg,#fff 0%,#fff 58%,#f4f7ff 100%); }
+      background:var(--header-bg); }
     .app-header::before { content:''; position:absolute; left:0; right:0; top:0; height:3px;
-      background:linear-gradient(90deg,var(--accent),var(--teal),var(--amber)); }
+      background:var(--brand-gradient); }
     .app-header::after { content:''; position:absolute; z-index:-1; right:-46px; top:-74px;
       width:220px; height:220px; border-radius:50%;
-      background:radial-gradient(circle,rgba(59,91,219,.13),transparent 68%);
+      background:var(--fx-header-halo);
       animation:ms-breathe 6s ease-in-out infinite; }
     .brand { display:flex; align-items:center; gap:14px; }
     .brand-mark { flex:none; width:52px; height:52px; border-radius:15px; display:flex; align-items:center;
-      justify-content:center; font-size:17px; font-weight:800; letter-spacing:-.5px; color:#fff;
-      background:var(--grad); box-shadow:0 6px 16px rgba(59,91,219,.36),inset 0 1px 0 rgba(255,255,255,.4);
+      justify-content:center; font-size:17px; font-weight:800; letter-spacing:-.5px; color:var(--fx-white);
+      background:var(--grad); box-shadow:var(--fx-brand-mark-shadow);
       animation:ms-mark-float 5s ease-in-out infinite; }
     .brand-mark span { opacity:.65; margin:0 1px; }
     .brand-text h1 { margin:0; font-size:clamp(18px,2.4vw,24px); letter-spacing:-.3px; }
@@ -252,27 +269,41 @@ _BASE_CSS = """
     .nav a { padding:8px 18px; border-radius:999px; font-size:14px; font-weight:600; color:var(--text2);
       transition:background .18s,color .18s; }
     .nav a:hover { background:var(--accent-soft); color:var(--accent); }
-    .nav a.active { background:var(--accent); color:#fff; box-shadow:0 3px 10px rgba(59,91,219,.3); }
+    .nav a.active { background:var(--accent); color:var(--fx-white); box-shadow:var(--fx-nav-active-shadow); }
 
     .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:14px; margin-bottom:20px; }
-    .kpi-card { background:linear-gradient(160deg,#fff,#f8faff); border:1px solid var(--line); border-radius:var(--radius);
+    .kpi-card { background:var(--kpi-bg); border:1px solid var(--line); border-radius:var(--radius);
       padding:16px 18px; box-shadow:var(--shadow-sm); position:relative; overflow:hidden; }
     .kpi-card::after { content:''; position:absolute; right:-22px; bottom:-26px; width:86px; height:86px;
-      border-radius:50%; background:radial-gradient(circle,rgba(59,91,219,.09),transparent 70%); pointer-events:none; }
+      border-radius:50%; background:var(--fx-kpi-halo); pointer-events:none; }
     .kpi-card::before { content:''; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--accent); }
     .kpi-card.kpi-teal::before { background:var(--teal); }
     .kpi-card.kpi-amber::before { background:var(--amber); }
     .kpi-card.kpi-red::before { background:var(--red); }
     .kpi-label { font-size:12px; color:var(--muted); font-weight:600; letter-spacing:.3px; }
     .kpi-value { font-size:clamp(20px,2.6vw,28px); font-weight:800; margin-top:4px; letter-spacing:-.5px; line-height:1.2; }
-    .kpi-card.kpi-teal .kpi-value { color:var(--teal); }
-    .kpi-card.kpi-amber .kpi-value { color:var(--amber); }
-    .kpi-card.kpi-red .kpi-value { color:var(--red); }
+    /* 首批合规色替换：数值为文字，改用 *-text token（fill 仅用于图形，见 ::before） */
+    .kpi-card.kpi-teal .kpi-value { color:var(--badge-teal-color); }
+    .kpi-card.kpi-amber .kpi-value { color:var(--badge-amber-color); }
+    .kpi-card.kpi-red .kpi-value { color:var(--color-danger-text); }
     .kpi-hint { font-size:12px; color:var(--muted); margin-top:3px; }
 
     .section-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin:22px 0 12px; }
     .section-head h3 { margin:0; font-size:17px; letter-spacing:-.2px; }
     .section-hint { font-size:12px; color:var(--muted); }
+    /* 策略卡片排序控件（Component 层令牌，无写死色值） */
+    .sort-bar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:-4px 0 12px; }
+    .sort-bar label { font-size:var(--text-sm); color:var(--text2); font-weight:600; }
+    .sort-bar select, .sort-bar button { font-size:var(--text-sm); padding:7px 12px; border:1px solid var(--line-strong);
+      border-radius:var(--radius-sm); background:var(--surface); color:var(--text); }
+    .sort-bar button { background:var(--accent-soft); color:var(--accent); border-color:var(--accent);
+      font-weight:700; cursor:pointer; }
+    .sort-bar button:hover { background:var(--accent2); color:var(--fx-white); }
+    .sort-status { font-size:var(--text-xs); color:var(--muted); }
+    .rank-badge { display:inline-flex; min-width:28px; height:20px; padding:0 6px; margin-right:8px;
+      border-radius:var(--radius-sm); background:var(--accent-soft); color:var(--accent);
+      font-size:var(--text-2xs); font-weight:700; align-items:center; justify-content:center; }
+    .sort-flash .strategy-card { animation:ms-sort-flash .45s var(--ease); }
     .card { background:var(--surface); border:1px solid var(--line); border-radius:var(--radius);
       padding:16px 18px; margin-bottom:14px; box-shadow:var(--shadow-sm); }
     .card-title { font-weight:700; font-size:15px; margin-bottom:4px; }
@@ -283,20 +314,20 @@ _BASE_CSS = """
     .muted { color:var(--muted); font-size:12.5px; }
     .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:11px; font-weight:700;
       background:var(--accent-soft); color:var(--accent); }
-    .badge-teal { background:#e3f9f1; color:var(--teal); }
-    .badge-amber { background:#fff4e0; color:#b26600; }
+    .badge-teal { background:var(--badge-teal-bg); color:var(--badge-teal-color); }
+    .badge-amber { background:var(--badge-amber-bg); color:var(--badge-amber-color); }
 
     .ball-row { display:flex; flex-wrap:wrap; gap:7px; margin-top:10px; }
     .ball { position:relative; overflow:hidden; display:inline-flex; width:36px; height:36px; border-radius:50%;
-      background:linear-gradient(145deg,#5b7cf0,var(--accent)); color:#fff; align-items:center;
+      background:var(--ball-bg); color:var(--fx-white); align-items:center;
       justify-content:center; font-weight:800; font-size:14px;
-      box-shadow:inset 0 1px 1px rgba(255,255,255,.35),0 3px 6px rgba(59,91,219,.28); }
+      box-shadow:var(--fx-ball-shadow); }
     .ball::after { content:''; position:absolute; inset:0; border-radius:50%; pointer-events:none; opacity:.5;
-      background:linear-gradient(115deg,transparent 28%,rgba(255,255,255,.6) 47%,transparent 66%);
+      background:var(--fx-ball-shine);
       background-size:220% 100%; animation:ms-shine 5s linear infinite; }
-    .special { background:linear-gradient(145deg,#f06565,var(--red)); box-shadow:inset 0 1px 1px rgba(255,255,255,.35),0 3px 6px rgba(224,49,49,.28); }
-    .hit { background:linear-gradient(145deg,#ffc947,var(--amber)); color:#3d2600; box-shadow:inset 0 0 0 2px #b26b00,0 3px 6px rgba(240,140,0,.3); }
-    .hit-special { background:linear-gradient(145deg,#ff6b6b,var(--red)); color:#fff; box-shadow:inset 0 0 0 2px #a31515,0 3px 6px rgba(224,49,49,.3); }
+    .special { background:var(--ball-special-bg); box-shadow:var(--fx-ball-special-shadow); }
+    .hit { background:var(--ball-hit-bg); color:var(--color-hit-text); box-shadow:var(--fx-ball-hit-shadow); }
+    .hit-special { background:var(--ball-hit-special-bg); color:var(--fx-white); box-shadow:var(--fx-ball-hit-special-shadow); }
     .ball-sm { width:28px; height:28px; font-size:12px; }
 
     .pool-list { display:flex; flex-direction:column; gap:10px; margin-top:10px; }
@@ -307,16 +338,16 @@ _BASE_CSS = """
     .pool-num { display:inline-flex; min-width:28px; height:28px; padding:0 6px; border-radius:8px;
       background:var(--surface2); border:1px solid var(--line); align-items:center; justify-content:center;
       text-align:center; font-weight:700; font-size:12px; color:var(--text); }
-    .pool-hit { background:#fff1cf; border-color:#f3c969; color:#8a5200; }
+    .pool-hit { background:var(--color-hit-bg); border-color:var(--fx-pool-hit-border); color:var(--color-hit-bg-text); }
     .pool-meta { color:var(--muted); font-size:12px; }
     .rate-bar { height:6px; border-radius:999px; background:var(--surface2); margin-top:6px; overflow:hidden; border:1px solid var(--line); }
     .rate-bar-fill { position:relative; overflow:hidden; height:100%; border-radius:999px;
       background:linear-gradient(90deg,var(--teal),var(--accent)); transition:width .3s; }
     .rate-bar-fill::after { content:''; position:absolute; inset:0; pointer-events:none;
-      background:linear-gradient(90deg,transparent,rgba(255,255,255,.75),transparent);
+      background:var(--fx-rate-shine);
       background-size:200% 100%; animation:ms-shine 2.8s linear infinite; }
-    .rate-bar-fill.rate-low { background:linear-gradient(90deg,#adb5bd,#868e96); }
-    .rate-bar-fill.rate-mid { background:linear-gradient(90deg,#ffd43b,var(--amber)); }
+    .rate-bar-fill.rate-low { background:var(--rate-low-bg); }
+    .rate-bar-fill.rate-mid { background:var(--rate-mid-bg); }
 
     .table-wrap { width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; border-radius:var(--radius-sm); }
     table { width:100%; border-collapse:separate; border-spacing:0; background:var(--surface);
@@ -330,13 +361,13 @@ _BASE_CSS = """
     .picker label { font-size:14px; font-weight:600; color:var(--text2); }
     .picker select, .picker button { font-size:14px; padding:9px 14px; border:1px solid var(--line-strong);
       border-radius:9px; background:var(--surface); color:var(--text); }
-    .picker button { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; cursor:pointer; }
+    .picker button { background:var(--accent); color:var(--fx-white); border-color:var(--accent); font-weight:600; cursor:pointer; }
     .picker button:hover { background:var(--accent2); }
     .page-btn { display:inline-flex; min-width:34px; height:34px; padding:0 10px; border-radius:8px;
       background:var(--surface); border:1px solid var(--line); align-items:center; justify-content:center;
       font-size:13px; font-weight:600; color:var(--text2); margin-right:5px; }
     a.page-btn:hover { background:var(--accent-soft); color:var(--accent); border-color:var(--accent); }
-    .page-btn.page-current { background:var(--accent); color:#fff; border-color:var(--accent); }
+    .page-btn.page-current { background:var(--accent); color:var(--fx-white); border-color:var(--accent); }
     .empty-state { color:var(--muted); font-size:13px; padding:6px 0; }
     .app-footer { text-align:center; color:var(--muted); font-size:11px; margin-top:28px; }
 
@@ -347,6 +378,7 @@ _BASE_CSS = """
     @keyframes ms-shine { 0% { background-position:0% 50%; } 100% { background-position:200% 50%; } }
     @keyframes ms-breathe { 0%,100% { opacity:.75; transform:scale(1); } 50% { opacity:.35; transform:scale(1.12); } }
     @keyframes ms-mark-float { 0%,100% { transform:translateY(0); } 50% { transform:translateY(-3px); } }
+    @keyframes ms-sort-flash { from { box-shadow:0 0 0 2px var(--accent); } to { box-shadow:var(--shadow-sm); } }
     /* Scroll reveal: elements start hidden only after JS opts in, with stagger via --rd */
     .motion-ready .ms-reveal { opacity:0; transform:translateY(20px);
       transition:opacity .66s var(--ease), transform .66s var(--ease); transition-delay:var(--rd,0s); }
@@ -367,7 +399,7 @@ _BASE_CSS = """
     .motion-ready .ms-reveal.in-view .pool-num { animation:ms-pop-in .38s cubic-bezier(.34,1.56,.64,1) both; animation-delay:calc(var(--rd,0s) + var(--d,0s)); }
     .motion-ready .ms-reveal.in-view .rate-bar-fill { transform-origin:left; animation:ms-bar-grow .9s var(--ease) both; animation-delay:calc(var(--rd,0s) + var(--d,0s)); }
     .ball { transition:transform .18s ease, box-shadow .18s ease; }
-    .ball:hover { transform:translateY(-3px) scale(1.1); box-shadow:inset 0 1px 1px rgba(255,255,255,.45),0 6px 12px rgba(59,91,219,.4); }
+    .ball:hover { transform:translateY(-3px) scale(1.1); box-shadow:var(--fx-ball-hover-shadow); }
     .kpi-card { transition:transform .2s ease, box-shadow .2s ease; }
     .kpi-card:hover { transform:translateY(-3px); box-shadow:var(--shadow); }
     .card { transition:box-shadow .2s ease; }
@@ -436,6 +468,47 @@ _MOTION_JS = """
           (path.indexOf('history') >= 0 && href.indexOf('history') >= 0)) {
         links[n].classList.add('active');
       }
+    }
+
+    // 策略卡片按命中率动态排序：服务端已输出默认（6 号池命中率 高→低）顺序，
+    // 这里允许切换命中率口径与方向；reduced-motion 下同样可用（只禁用装饰动画）。
+    var sortSelect = document.getElementById('strategy-sort');
+    var sortGrid = document.getElementById('strategy-grid');
+    if (sortSelect && sortGrid) {
+      var dirBtn = document.getElementById('strategy-sort-dir');
+      var sortStatus = document.getElementById('strategy-sort-status');
+      var sortLabels = {'6':'6 号池命中率','10':'10 号池命中率','14':'14 号池命中率','20':'20 号池命中率'};
+      function applySort() {
+        var key = sortSelect.value;
+        var desc = !dirBtn || dirBtn.getAttribute('data-dir') !== 'asc';
+        var nodes = Array.prototype.slice.call(sortGrid.querySelectorAll('.strategy-card'));
+        nodes.sort(function (a, b) {
+          var av = parseFloat(a.getAttribute('data-rate-' + key));
+          var bv = parseFloat(b.getAttribute('data-rate-' + key));
+          if (isNaN(av)) av = -1;
+          if (isNaN(bv)) bv = -1;
+          if (av < 0) return 1;      // 无命中率数据的卡片始终垫底
+          if (bv < 0) return -1;
+          if (bv !== av) return desc ? bv - av : av - bv;
+          return (a.getAttribute('data-strategy') || '').localeCompare(b.getAttribute('data-strategy') || '');
+        });
+        for (var s = 0; s < nodes.length; s++) {
+          sortGrid.appendChild(nodes[s]);
+          var slot = nodes[s].querySelector('[data-rank-slot]');
+          if (slot) slot.textContent = '#' + (s + 1);
+        }
+        if (sortStatus) sortStatus.textContent = '按 ' + (sortLabels[key] || key) + ' · ' + (desc ? '高 → 低' : '低 → 高');
+        sortGrid.classList.remove('sort-flash');
+        void sortGrid.offsetWidth;
+        sortGrid.classList.add('sort-flash');
+      }
+      sortSelect.addEventListener('change', applySort);
+      if (dirBtn) dirBtn.addEventListener('click', function () {
+        var asc = dirBtn.getAttribute('data-dir') === 'asc';
+        dirBtn.setAttribute('data-dir', asc ? 'desc' : 'asc');
+        dirBtn.textContent = asc ? '高 → 低' : '低 → 高';
+        applySort();
+      });
     }
 
     if (reduce) return;
@@ -559,7 +632,8 @@ def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
   <meta property=\"og:description\" content=\"香港六合彩本地数据分析看板：开奖、预测、复盘与历史统计\" />
   <link rel=\"icon\" href=\"data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22><rect width=%2264%22 height=%2264%22 rx=%2214%22 fill=%22%233b5bdb%22/><text x=%2232%22 y=%2243%22 font-size=%2234%22 text-anchor=%22middle%22 fill=%22%23fff%22 font-family=%22sans-serif%22>6</text></svg>\" />
   <title>{html.escape(title)}</title>
-  <style>{_BASE_CSS}</style>
+  <style>{_BASE_CSS}
+{_DESIGN_TOKENS_CSS}</style>
 </head>
 <body>
   <a class=\"skip-link\" href=\"#main-content\">跳转到主要内容</a>
@@ -613,7 +687,8 @@ def render_assessment(*, static_mode: bool = False) -> str:
         }
     for placeholder, href in links.items():
         template = template.replace(placeholder, href)
-    return template
+    # 令牌层后加载覆盖报告页自身的 :root，与看板共用唯一真源。
+    return template.replace("__DESIGN_TOKENS_CSS__", _DESIGN_TOKENS_CSS)
 
 
 def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) -> str:
@@ -731,6 +806,8 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
             pool14 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 14) or pool6)]
             pool20 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 20) or pool6)]
             strategy_name = STRATEGY_LABELS.get(r["strategy"], r["strategy"])
+            # 排序键：依次为 6/10/14/20 号池命中率；-1 表示暂无命中率数据。
+            rates: list[float | None] = [-1.0, -1.0, -1.0, -1.0]
             matched = sorted([int(n) for n in pool6 if int(n) in winning_main])
             matched_text = "｜".join(_fmt_num(n) for n in matched) if matched else "--"
             special_hit = special is not None and winning_special is not None and int(special) == winning_special
@@ -791,6 +868,7 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
                         special_text=("命中" if int(r["special_hit"] or 0) == 1 else "未中"),
                     )
                 )
+                rates = [hit_rate, hit_rate_10, hit_rate_14, hit_rate_20]
             else:
                 pool_rows = (
                     _pool_line("6号池", pool6, special=special, special_text="待开奖")
@@ -803,15 +881,55 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
                 if str(r["status"]) == "REVIEWED"
                 else "<span class='badge badge-amber'>待开奖</span>"
             )
+            rate_values = [-1.0 if v is None else float(v) for v in rates]
+            rate_attrs = " ".join(
+                f"data-rate-{size}='{value:.6f}'"
+                for size, value in zip((6, 10, 14, 20), rate_values)
+            )
             cards.append(
-                f"<div class='card'><div class='card-head'><span class='card-title'>{html.escape(strategy_name)}</span>"
-                f"{reviewed_badge}</div>"
-                f"<div class='muted'>期号 {html.escape(display_issue(r['issue_no']))}</div>"
-                f"<div class='pool-list'>{pool_rows}</div></div>"
+                {
+                    "html": (
+                        f"<div class='card strategy-card' data-strategy='{html.escape(str(r['strategy']))}' {rate_attrs}>"
+                        f"<div class='card-head'><span class='card-title'>"
+                        f"<span class='rank-badge' data-rank-slot>#__RANK__</span>{html.escape(strategy_name)}</span>"
+                        f"{reviewed_badge}</div>"
+                        f"<div class='muted'>期号 {html.escape(display_issue(r['issue_no']))}</div>"
+                        f"<div class='pool-list'>{pool_rows}</div></div>"
+                    ),
+                    "rates": rate_values,
+                    "name": str(r["strategy"]),
+                }
             )
 
         if not cards:
-            cards.append("<div class='card'>该期暂无预测记录，请先执行 sync/backtest。</div>")
+            cards_html = "<div class='card'>该期暂无预测记录，请先执行 sync/backtest。</div>"
+            sort_html = ""
+        else:
+            # 服务端默认按 6 号池命中率降序输出（无数据垫底，同名按策略 id 稳定排序）。
+            ordered = sorted(
+                cards,
+                key=lambda c: (0 if c["rates"][0] >= 0 else 1, -c["rates"][0], c["name"]),
+            )
+            cards_html = "".join(
+                card["html"].replace("__RANK__", str(rank))
+                for rank, card in enumerate(ordered, 1)
+            )
+            sortable = sum(1 for c in cards if c["rates"][0] >= 0) > 1
+            sort_html = (
+                "<div class='sort-bar' role='group' aria-label='策略卡片排序'>"
+                "<label for='strategy-sort'>排序依据</label>"
+                "<select id='strategy-sort' aria-label='选择命中率口径'>"
+                "<option value='6' selected>6 号池命中率</option>"
+                "<option value='10'>10 号池命中率</option>"
+                "<option value='14'>14 号池命中率</option>"
+                "<option value='20'>20 号池命中率</option>"
+                "</select>"
+                "<button type='button' id='strategy-sort-dir' data-dir='desc' "
+                "aria-label='切换排序方向'>高 → 低</button>"
+                "<span class='sort-status' id='strategy-sort-status' aria-live='polite'>"
+                "按 6 号池命中率 · 高 → 低</span>"
+                "</div>"
+            ) if sortable else ""
 
         next_cards = []
         for r in next_runs:
@@ -851,8 +969,9 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
         + freshness_html
         + draw_html
         + _section("本期回测结果", selected_date_text or "")
-        + "<div class='grid'>"
-        + "".join(cards)
+        + sort_html
+        + "<div class='grid' id='strategy-grid'>"
+        + cards_html
         + "</div>"
         + next_section
     )

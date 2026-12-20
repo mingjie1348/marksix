@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import math
+import re
 import sqlite3
 import tempfile
 import threading
@@ -655,6 +656,61 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("motion-ready", index)
         self.assertNotIn('href="/"', index)
 
+    def test_design_token_layer_injected_after_base_css(self) -> None:
+        self.add_draws(1, 25)
+        for page_html in (
+            web_app.render_home(self.db_path),
+            web_app.render_review(self.db_path),
+            web_app.render_history(self.db_path),
+        ):
+            self.assertIn("Design Token System v1.0", page_html)
+            self.assertIn("--color-text-muted", page_html)
+            self.assertIn("--badge-teal-color", page_html)
+            # 令牌层后加载覆盖：出现在 _BASE_CSS 的组件规则之后
+            self.assertLess(
+                page_html.find(".kpi-label"), page_html.find("--color-text-muted")
+            )
+            self.assertEqual(page_html.count("<style>"), 1)
+
+    def test_first_batch_compliant_text_colors(self) -> None:
+        css = web_app._BASE_CSS
+        self.assertIn("color:var(--badge-teal-color)", css)
+        self.assertIn("color:var(--badge-amber-color)", css)
+        self.assertIn("color:var(--color-danger-text)", css)
+        self.assertIn("color:var(--color-hit-text)", css)
+        self.assertIn("color:var(--color-hit-bg-text)", css)
+        # 不合规色不再用于文字；仍保留为填充/图形（fill 与 text 分离）
+        for bad in (
+            "color:var(--teal)",
+            "color:var(--amber)",
+            "color:var(--red)",
+            "color:#b26600",
+        ):
+            self.assertNotIn(bad, css)
+        self.assertIn("background:var(--teal)", css)
+        tokens = web_app._DESIGN_TOKENS_CSS
+        self.assertIn("--muted: var(--color-text-muted)", tokens)
+        self.assertIn("--color-text-muted:", tokens)
+        self.assertIn("--ink-500: #5f6f8f", tokens)
+        self.assertIn("--teal-700: #087f5b", tokens)
+        self.assertIn("--amber-700: #a35a00", tokens)
+        self.assertIn("--red-600:  #c92a2a", tokens)
+
+    def test_design_tokens_fallback_when_file_missing(self) -> None:
+        original_path = web_app.DESIGN_TOKENS_PATH
+        original_css = web_app._DESIGN_TOKENS_CSS
+        web_app.DESIGN_TOKENS_PATH = Path(self.temp_dir.name) / "missing-tokens.css"
+        web_app._DESIGN_TOKENS_CSS = web_app._load_design_tokens()
+        try:
+            self.assertEqual(web_app._DESIGN_TOKENS_CSS, "")
+            page_html = web_app._layout("测试", "<p>fallback</p>")
+            self.assertIn("--bg:#eef2f9", page_html)  # 内联 :root 兜底
+            self.assertIn("<p>fallback</p>", page_html)
+            self.assertNotIn("Design Token System v1.0", page_html)
+        finally:
+            web_app.DESIGN_TOKENS_PATH = original_path
+            web_app._DESIGN_TOKENS_CSS = original_css
+
     def test_page_metadata_and_skip_link(self) -> None:
         self.add_draws(1, 25)
         html = web_app.render_home(self.db_path)
@@ -681,7 +737,13 @@ class MarkSixLocalTests(unittest.TestCase):
             self.assertIn("引入外部特征的可行性评估", report)
             for label in ("预测看板", "复盘总览", "历史开奖", "评估报告"):
                 self.assertIn(label, report)
-            for ph in ("__HOME_HREF__", "__REVIEW_HREF__", "__HISTORY_HREF__", "__ASSESSMENT_HREF__"):
+            for ph in (
+                "__HOME_HREF__",
+                "__REVIEW_HREF__",
+                "__HISTORY_HREF__",
+                "__ASSESSMENT_HREF__",
+                "__DESIGN_TOKENS_CSS__",
+            ):
                 self.assertNotIn(ph, report)
         static_report = web_app.render_assessment(static_mode=True)
         self.assertIn('href="assessment.html"', static_report)
@@ -689,6 +751,170 @@ class MarkSixLocalTests(unittest.TestCase):
         live_report = web_app.render_assessment()
         self.assertIn('href="/assessment"', live_report)
         self.assertIn('href="/history"', live_report)
+
+    def test_assessment_shares_design_token_layer(self) -> None:
+        # 第二批：报告页与三个看板共用同一令牌真源，后加载覆盖本页 :root。
+        for mode in (False, True):
+            report = web_app.render_assessment(static_mode=mode)
+            self.assertIn("Design Token System v1.0", report)
+            self.assertIn("--color-text-muted", report)
+            self.assertIn("--color-danger-text", report)
+            self.assertLess(
+                report.find("--ink:#0b1220"), report.find("Design Token System v1.0")
+            )
+            self.assertEqual(report.count("<style>"), 1)
+
+    def test_second_batch_compliant_report_colors(self) -> None:
+        report = web_app.render_assessment(static_mode=True)
+        # 文字一律使用 *-text 合规档
+        for good in (
+            "color:var(--color-danger-text)",
+            "color:var(--color-warning-text)",
+            "color:var(--color-success-text)",
+            "background:var(--color-danger-soft)",
+            "background:var(--color-success-soft)",
+        ):
+            self.assertIn(good, report)
+        # 不合规色不再用于文字（原 tag-green 2.84:1、tag-red 3.43:1、red 3.91:1）
+        for bad in (
+            "color:var(--red)",
+            "color:var(--green)",
+            "color:#a86400",
+            "background:#fdecec",
+            "background:#e6f7ee",
+        ):
+            self.assertNotIn(bad, report)
+        # --red / --green 仍作图形填充角色，深色 Hero 视觉语言不变
+        self.assertIn("border-left:5px solid var(--red)", report)
+        self.assertIn("background:var(--green)", report)
+        # 第三批：Hero 文字与渐变改为 Component 令牌，视觉等价
+        self.assertIn("color:var(--fx-hero-sub-text)", report)
+        self.assertIn("var(--fx-hero-gradient)", report)
+
+    def test_third_batch_component_css_has_no_raw_colors(self) -> None:
+        literal = re.compile(r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)")
+        root_block = re.compile(r":root\s*\{[^}]*\}")
+        comment = re.compile(r"/\*[\s\S]*?\*/")
+
+        def component_rules(text):
+            # :root 是兼容兜底/令牌定义，注释是说明文字，二者允许写字面量
+            return comment.sub("", root_block.sub("", text))
+
+        tokens = web_app._DESIGN_TOKENS_CSS
+        start = tokens.index("LAYER 2 · SEMANTIC ROLES")
+        end = tokens.index("TYPOGRAPHY")
+        self.assertEqual(literal.findall(component_rules(tokens[start:end])), [])
+
+        report_path = Path(web_app.__file__).with_name("assessment.html")
+        report = report_path.read_text(encoding="utf-8")
+        report_css = report[report.index("<style>") + 7 : report.index("</style>")]
+        self.assertEqual(literal.findall(component_rules(report_css)), [])
+        self.assertEqual(literal.findall(component_rules(web_app._BASE_CSS)), [])
+
+        # 组件规则只引用 Component 层令牌，且原有组件令牌被真正启用
+        for good in (
+            "background:var(--header-bg)",
+            "background:var(--kpi-bg)",
+            "background:var(--ball-bg)",
+            "background:var(--brand-gradient)",
+            "background:var(--fx-header-halo)",
+            "box-shadow:var(--fx-ball-shadow)",
+            "background:var(--fx-rate-shine)",
+        ):
+            self.assertIn(good, web_app._BASE_CSS)
+        for good in (
+            "var(--fx-hero-gradient)",
+            "var(--fx-body-top-glow)",
+            "var(--fx-verdict-badge-bg)",
+            "var(--fx-sweepcone)",
+            "var(--fx-nav-mark-gradient)",
+            "var(--fx-pulse-ring)",
+        ):
+            self.assertIn(good, report_css)
+        # 报告页渲染结果里同样带令牌层
+        self.assertIn("--fx-hero-gradient", web_app.render_assessment())
+
+    def test_third_batch_tokens_preserve_visual_values(self) -> None:
+        tokens = web_app._DESIGN_TOKENS_CSS
+        # 登记的原子值逐项等于原页面字面量（等价搬运，不改视觉）
+        registry = {
+            "--blue-25": "#f4f7ff",
+            "--blue-30": "#f8faff",
+            "--blue-35": "#f7faff",
+            "--ink-225": "#d9e2f2",
+            "--ink-250": "#cfdaf0",
+            "--amber-800": "#b26b00",
+            "--alpha-brand-42": "rgba(59,91,219,.42)",
+            "--alpha-white-75": "rgba(255,255,255,.75)",
+        }
+        for name, value in registry.items():
+            self.assertIn("%s: %s;" % (name, value), tokens)
+        # Component 层只引用下层，不写死色值
+        for name in (
+            "--fx-white", "--fx-hero-gradient", "--fx-kpi-gradient-end",
+            "--fx-note-border", "--fx-alpha-brand-42",
+        ):
+            lines = [l for l in tokens.splitlines() if l.strip().startswith(name + ":")]
+            self.assertEqual(len(lines), 1, name)
+            self.assertIn("var(", lines[0])
+            self.assertNotIn("#", lines[0].split("/*")[0])
+        # 第一批/第二批合规结论不变
+        for chain in (
+            "--muted: var(--color-text-muted)",
+            "--ink-500: #5f6f8f",
+            "--teal-700: #087f5b",
+            "--amber-700: #a35a00",
+            "--red-600:  #c92a2a",
+            "--glow: var(--alpha-brand-26)",
+            "--alpha-brand-26: rgba(59,91,219,.26);",
+        ):
+            self.assertIn(chain, tokens)
+
+    def test_home_strategy_cards_sorted_by_hit_rate(self) -> None:
+        self.add_draws(1, 25)
+        self._add_reviewed_run("26/025", "hot_v1", 3)             # 50.00%
+        self._add_reviewed_run("26/025", "balanced_v1", 1)        # 16.67%
+        self._add_reviewed_run("26/025", "momentum_v1", 2)        # 33.33%
+        self._add_reviewed_run("26/025", "cold_rebound_v1", 0)    # 0.00%
+        now = marksix.utc_now()
+        self.conn.execute(
+            "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) "
+            "VALUES ('26/025', 'ensemble_v3', 'PENDING', ?)",
+            (now,),
+        )
+        self.conn.commit()
+
+        for mode in (False, True):
+            html = web_app.render_home(self.db_path, static_mode=mode)
+            order = re.findall(r"data-strategy='([^']+)'", html)
+            self.assertEqual(
+                order,
+                ["hot_v1", "momentum_v1", "balanced_v1", "cold_rebound_v1", "ensemble_v3"],
+            )
+            rates = re.findall(r"data-rate-6='([0-9.\-]+)'", html)
+            self.assertEqual(len(rates), 5)
+            for got, expected in zip(rates, [0.5, 2 / 6, 1 / 6, 0.0, -1.0]):
+                self.assertAlmostEqual(float(got), expected, places=6)
+            self.assertEqual(re.findall(r"data-rank-slot>#(\d+)</span>", html),
+                             ["1", "2", "3", "4", "5"])
+            # 排序控件、四档命中率数据与动态排序脚本在两种模式下都完整
+            for token in (
+                "id='strategy-grid'", "id='strategy-sort'", "id='strategy-sort-dir'",
+                "id='strategy-sort-status'", "data-rate-10='", "data-rate-14='",
+                "data-rate-20='", "applySort", "高 → 低",
+            ):
+                self.assertIn(token, html)
+            self.assertNotIn("__RANK__", html)
+            self.assertEqual(html.count("class='sort-bar'"), 1)
+            self.assertEqual(html.count("id='strategy-grid'"), 1)
+
+    def test_home_sort_control_absent_without_comparable_rates(self) -> None:
+        # 无预测记录时不显示排序控件，避免对占位卡片排序
+        self.add_draws(1, 5)
+        html = web_app.render_home(self.db_path)
+        self.assertNotIn("id='strategy-sort'", html)
+        self.assertIn("该期暂无预测记录", html)
+        self.assertIn("id='strategy-grid'", html)
 
     def test_home_picker_targets_issue_route(self) -> None:
         self.add_draws(1, 25)
@@ -944,6 +1170,8 @@ class MarkSixLocalTests(unittest.TestCase):
         assessment = (output / "assessment.html").read_text(encoding="utf-8")
         self.assertIn("引入外部特征的可行性评估", assessment)
         self.assertIn('href="assessment.html"', assessment)
+        self.assertIn("--color-danger-text", assessment)  # 报告页共享令牌层
+        self.assertNotIn("__DESIGN_TOKENS_CSS__", assessment)
         self.assertIn("评估报告", index)
         self.assertNotIn("__HOME_HREF__", assessment)
 
