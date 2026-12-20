@@ -42,6 +42,7 @@ from marksix_local import (
     get_reviewed_runs_for_issue,
     get_review_stats,
     get_sync_state,
+    recover_latest_issue,
     mining_diagnostics,
     momentum_diagnostics,
     meta_ensemble_diagnostics,
@@ -84,6 +85,19 @@ class AutoSyncManager:
             with self._lock:
                 self._last_error = f"{type(exc).__name__}: {exc}"
             print(f"[web] auto-sync failed: {exc}", file=sys.stderr, flush=True)
+            # sync_latest_once already recovers from online-source failures;
+            # this second guard anchors the newest local issue for any other
+            # exception (csv_path=None keeps it lightweight).
+            try:
+                conn = connect_db(db_path)
+                try:
+                    recover_latest_issue(
+                        conn, None, reason=f"auto-sync failed: {type(exc).__name__}"
+                    )
+                finally:
+                    conn.close()
+            except Exception as rollback_exc:
+                print(f"[web] rollback failed: {rollback_exc}", file=sys.stderr, flush=True)
         else:
             with self._lock:
                 self._last_success = time.monotonic()
@@ -763,6 +777,13 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
                 freshness_parts.append(
                     f"最近检查: {html.escape(sync_state['last_check_at'])} "
                     f"({html.escape(sync_state.get('last_check_source', '--'))})"
+                )
+            if sync_state.get("last_rollback_at"):
+                freshness_parts.append(
+                    f"最近回滚: {html.escape(sync_state['last_rollback_at'])} "
+                    f"({html.escape(sync_state.get('last_rollback_source', '--'))}, "
+                    f"{html.escape(display_issue(sync_state.get('last_rollback_issue', '--')))}"
+                    ")"
                 )
             if freshness_parts:
                 freshness_html = (

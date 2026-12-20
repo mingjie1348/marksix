@@ -734,7 +734,7 @@ def get_sync_state(conn: sqlite3.Connection) -> Dict[str, str]:
         "last_check_source",
         "last_check_url",
         "last_check_issue",
-    ]
+    ] + list(ROLLBACK_STATE_KEYS)
     return {key: value for key in keys if (value := get_model_state(conn, key)) is not None}
 
 
@@ -3918,24 +3918,37 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 source_label = "csv"
                 used_source_url = args.csv
             if args.source == "latest" or not was_empty:
-                if args.source == "latest":
-                    records, source_label, used_source_url = fetch_latest_records_with_fallback(
+                try:
+                    if args.source == "latest":
+                        records, source_label, used_source_url = fetch_latest_records_with_fallback(
+                            conn,
+                            args.official_url,
+                            third_party_urls,
+                            third_party_max_pages=args.third_party_max_pages,
+                            marksix6_url=args.marksix6_url,
+                            require_continuity=args.require_continuity,
+                            lottery_hk_url=args.lottery_hk_url,
+                            github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
+                        )
+                    else:
+                        records, source_label, used_source_url = fetch_online_records_with_multi_fallback(
+                            args.official_url,
+                            third_party_urls,
+                            third_party_max_pages=args.third_party_max_pages,
+                            marksix6_url=args.marksix6_url,
+                            lottery_hk_url=args.lottery_hk_url,
+                        )
+                except Exception as exc:
+                    # Roll back before surfacing the failure so every consumer
+                    # (CI build, watch, manual sync) sees the newest local draw.
+                    recover_latest_issue(
                         conn,
-                        args.official_url,
-                        third_party_urls,
-                        third_party_max_pages=args.third_party_max_pages,
-                        marksix6_url=args.marksix6_url,
-                        require_continuity=args.require_continuity,
-                        lottery_hk_url=args.lottery_hk_url,
+                        args.csv,
+                        remine=args.remine,
+                        with_backtest=args.with_backtest,
+                        reason=f"{args.source} sync failed: {type(exc).__name__}",
                     )
-                else:
-                    records, source_label, used_source_url = fetch_online_records_with_multi_fallback(
-                        args.official_url,
-                        third_party_urls,
-                        third_party_max_pages=args.third_party_max_pages,
-                        marksix6_url=args.marksix6_url,
-                        lottery_hk_url=args.lottery_hk_url,
-                    )
+                    raise
                 if args.require_continuity:
                     missing = missing_issues_since_latest(conn, records)
                     if missing:
@@ -3972,6 +3985,93 @@ def cmd_sync(args: argparse.Namespace) -> None:
         conn.close()
 
 
+def cmd_rollback(args: argparse.Namespace) -> None:
+    """Explicit, idempotent fallback to the newest locally available issue."""
+    conn = connect_db(args.db)
+    try:
+        init_db(conn)
+        result = recover_latest_issue(
+            conn,
+            args.csv,
+            remine=getattr(args, "remine", False),
+            with_backtest=getattr(args, "with_backtest", False),
+            reason="manual rollback",
+        )
+    finally:
+        conn.close()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+ROLLBACK_STATE_KEYS = (
+    "last_rollback_at",
+    "last_rollback_issue",
+    "last_rollback_source",
+    "last_rollback_reason",
+)
+
+
+def recover_latest_issue(
+    conn: sqlite3.Connection,
+    csv_path: str | None = None,
+    *,
+    remine: bool = False,
+    with_backtest: bool = False,
+    reason: str = "sync failed",
+) -> Dict[str, object]:
+    """Anchor the database to the newest issue available after a failed sync.
+
+    The bundled CSV is the offline authority. When it is ahead of the database
+    we restore from it and refresh predictions; otherwise we simply confirm the
+    database's own newest draw. Either way a failed online sync can never pin
+    the dashboard to an older issue.
+    """
+    csv_records: List[DrawRecord] = []
+    csv_latest: Optional[DrawRecord] = None
+    if csv_path:
+        csv_records = parse_draw_csv(csv_path)
+        if csv_records:
+            csv_latest = max(csv_records, key=lambda r: issue_sort_key(r.issue_no) or -1)
+
+    db_latest = get_latest_draw(conn)
+    db_key = issue_sort_key(str(db_latest["issue_no"])) if db_latest else -1
+    csv_key = issue_sort_key(csv_latest.issue_no) if csv_latest else -1
+    restored = False
+    inserted = 0
+    source = "database"
+    next_prediction = ""
+    if csv_latest is not None and csv_key > db_key:
+        _, inserted, _ = sync_from_csv(conn, csv_path, source="rollback_csv")
+        restored = True
+        source = "bundled_csv"
+        set_model_state(conn, REFRESH_REQUIRED_KEY, "1")
+        conn.commit()
+        try:
+            _, _, _, _, next_prediction, _ = refresh_after_sync(
+                conn, remine=remine, with_backtest=with_backtest
+            )
+        finally:
+            set_model_state(conn, REFRESH_REQUIRED_KEY, "0")
+            conn.commit()
+
+    latest = get_latest_draw(conn)
+    issue = str(latest["issue_no"]) if latest else ""
+    for key, value in zip(ROLLBACK_STATE_KEYS, (utc_now(), issue, source, reason)):
+        set_model_state(conn, key, value)
+    conn.commit()
+    print(
+        f"[rollback] newest={display_issue(issue)} source={source} "
+        f"restored={restored} inserted={inserted}",
+        flush=True,
+    )
+    return {
+        "issue": issue,
+        "source": source,
+        "restored": restored,
+        "inserted": inserted,
+        "next_prediction": next_prediction,
+    }
+
+
 def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool:
     if not has_any_draw(conn):
         set_model_state(conn, REFRESH_REQUIRED_KEY, "1")
@@ -3980,16 +4080,31 @@ def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool
 
     configured_urls = parse_url_list(args.third_party_url or [])
     third_party_urls = configured_urls if configured_urls else THIRD_PARTY_URLS_DEFAULT
-    records, source_label, source_url = fetch_latest_records_with_fallback(
-        conn,
-        args.official_url,
-        third_party_urls,
-        third_party_max_pages=args.third_party_max_pages,
-        marksix6_url=args.marksix6_url,
-        require_continuity=args.require_continuity,
-        lottery_hk_url=args.lottery_hk_url,
-        github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
-    )
+    try:
+        records, source_label, source_url = fetch_latest_records_with_fallback(
+            conn,
+            args.official_url,
+            third_party_urls,
+            third_party_max_pages=args.third_party_max_pages,
+            marksix6_url=args.marksix6_url,
+            require_continuity=args.require_continuity,
+            lottery_hk_url=args.lottery_hk_url,
+            github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
+        )
+    except Exception as exc:
+        # A failed online sync must never leave the dashboard pinned to an old
+        # issue: fall back to the newest locally available draw automatically.
+        try:
+            recover_latest_issue(
+                conn,
+                getattr(args, "csv", None),
+                remine=getattr(args, "remine", False),
+                with_backtest=getattr(args, "with_backtest", False),
+                reason=f"latest sync failed: {type(exc).__name__}",
+            )
+        except Exception as rollback_exc:
+            print(f"[rollback] failed: {rollback_exc}", flush=True)
+        return False
     latest = get_latest_draw(conn)
     incoming_latest = max(records, key=lambda record: issue_sort_key(record.issue_no) or -1)
     if latest:
@@ -4240,6 +4355,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--no-require-continuity", dest="require_continuity", action="store_false", help="Allow gaps")
     p_sync.add_argument("--with-backtest", action="store_true", help="Run incremental backtest after sync")
     p_sync.set_defaults(func=cmd_sync)
+
+    p_rollback = sub.add_parser("rollback", help="Roll back to newest locally available issue after a failed sync")
+    p_rollback.add_argument("--csv", default=CSV_PATH_DEFAULT, help=f"CSV path (default: {CSV_PATH_DEFAULT})")
+    p_rollback.add_argument("--with-backtest", action="store_true", help="Run incremental backtest after rollback")
+    p_rollback.set_defaults(func=cmd_rollback)
 
     p_watch = sub.add_parser("watch", help="Poll latest online data and keep predictions fresh")
     p_watch.add_argument("--interval", type=float, default=300, help="Seconds between checks (default: 300)")

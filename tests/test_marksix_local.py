@@ -54,6 +54,20 @@ class MarkSixLocalTests(unittest.TestCase):
             )
         marksix.sync_from_records(self.conn, records, source="test")
 
+    def write_fallback_csv(self, records: list[marksix.DrawRecord]) -> str:
+        path = Path(self.temp_dir.name) / "fallback.csv"
+        lines = ["issue_no,date,1,2,3,4,5,6,special"]
+        for r in records:
+            lines.append(
+                ",".join(
+                    [r.issue_no, r.draw_date]
+                    + [str(n) for n in r.numbers]
+                    + [str(r.special_number)]
+                )
+            )
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return str(path)
+
     def make_draw(self, issue_no: str, draw_date: str, seed: int = 1) -> marksix.DrawRecord:
         numbers = [((seed * 3 + index * 7) % 49) + 1 for index in range(6)]
         special = (numbers[0] % 49) + 1
@@ -350,6 +364,8 @@ class MarkSixLocalTests(unittest.TestCase):
         step = text.split("- name: Build database and full backtest", 1)[1].split("- name:", 1)[0]
         self.assertIn('GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"', step)
         self.assertIn("sync --source latest", step)
+        self.assertIn("rollback --csv Mark_Six.csv", step)
+        self.assertIn("rolled back to newest bundled issue", step)
 
     def test_latest_source_uses_github_dataset_when_others_fail(self) -> None:
         self.add_draws(1, 25)
@@ -480,6 +496,124 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(source, "third_party_api_1")
         self.assertEqual(url, "history-url")
         self.assertEqual([record.issue_no for record in records], ["26/026", "26/027"])
+
+    def test_recover_latest_issue_restores_from_bundled_csv(self) -> None:
+        self.add_draws(1, 25)
+        csv_path = self.write_fallback_csv(
+            [
+                self.make_draw("26/026", "2026-01-26", seed=26),
+                self.make_draw("26/027", "2026-01-27", seed=27),
+            ]
+        )
+        result = marksix.recover_latest_issue(self.conn, csv_path, reason="unit test")
+        self.assertTrue(result["restored"])
+        self.assertEqual(result["issue"], "26/027")
+        self.assertEqual(result["source"], "bundled_csv")
+        self.assertEqual(result["inserted"], 2)
+        self.assertEqual(result["next_prediction"], "26/028")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM prediction_runs WHERE issue_no='26/028' AND status='PENDING'"
+            ).fetchone()[0],
+            len(marksix.STRATEGY_IDS),
+        )
+        state = marksix.get_sync_state(self.conn)
+        self.assertEqual(state["last_rollback_issue"], "26/027")
+        self.assertEqual(state["last_rollback_source"], "bundled_csv")
+        self.assertEqual(state["last_rollback_reason"], "unit test")
+        again = marksix.recover_latest_issue(self.conn, csv_path)
+        self.assertFalse(again["restored"])
+        self.assertEqual(again["issue"], "26/027")
+
+    def test_recover_latest_issue_keeps_database_when_ahead(self) -> None:
+        self.add_draws(1, 25)
+        csv_path = self.write_fallback_csv(
+            [self.make_draw("26/024", "2026-01-24", seed=24)]
+        )
+        before = self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0]
+        result = marksix.recover_latest_issue(self.conn, csv_path)
+        self.assertFalse(result["restored"])
+        self.assertEqual(result["source"], "database")
+        self.assertEqual(result["issue"], "26/025")
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0], before
+        )
+        self.assertEqual(marksix.get_sync_state(self.conn)["last_rollback_issue"], "26/025")
+
+    def test_sync_latest_once_rolls_back_on_source_failure(self) -> None:
+        self.add_draws(1, 25)
+        csv_path = self.write_fallback_csv(
+            [self.make_draw("26/026", "2026-01-26", seed=26)]
+        )
+        args = SimpleNamespace(
+            csv=csv_path,
+            third_party_url=[],
+            third_party_max_pages=1,
+            official_url="official-url",
+            marksix6_url="marksix6-url",
+            lottery_hk_url="lottery-hk-url",
+            require_continuity=True,
+            remine=False,
+            with_backtest=False,
+            github_dataset_url="github-url",
+        )
+        with patch.object(
+            marksix, "fetch_latest_records_with_fallback",
+            side_effect=RuntimeError("network down"),
+        ):
+            changed = marksix.sync_latest_once(self.conn, args)
+        self.assertFalse(changed)
+        self.assertEqual(marksix.get_latest_draw(self.conn)["issue_no"], "26/026")
+        self.assertIn(
+            "latest sync failed: RuntimeError",
+            marksix.get_sync_state(self.conn)["last_rollback_reason"],
+        )
+
+    def test_cmd_sync_rolls_back_before_raising(self) -> None:
+        self.add_draws(1, 25)
+        csv_path = self.write_fallback_csv(
+            [self.make_draw("26/026", "2026-01-26", seed=26)]
+        )
+        args = marksix.build_parser().parse_args(
+            ["--db", self.db_path, "sync", "--source", "latest", "--csv", csv_path]
+        )
+        with patch.object(
+            marksix, "fetch_latest_records_with_fallback",
+            side_effect=RuntimeError("network down"),
+        ):
+            with self.assertRaises(RuntimeError):
+                marksix.cmd_sync(args)
+        self.assertEqual(marksix.get_latest_draw(self.conn)["issue_no"], "26/026")
+        state = marksix.get_sync_state(self.conn)
+        self.assertEqual(state["last_rollback_issue"], "26/026")
+        self.assertIn("latest sync failed", state["last_rollback_reason"])
+
+    def test_rollback_cli_is_idempotent(self) -> None:
+        self.add_draws(1, 25)
+        csv_path = self.write_fallback_csv(
+            [self.make_draw("26/026", "2026-01-26", seed=26)]
+        )
+        args = marksix.build_parser().parse_args(
+            ["--db", self.db_path, "rollback", "--csv", csv_path]
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            args.func(args)
+            args.func(args)
+        output = buf.getvalue()
+        self.assertIn('"issue": "26/026"', output)
+        self.assertEqual(output.count('"restored": true'), 1)
+        self.assertEqual(output.count('"restored": false'), 1)
+
+    def test_home_render_shows_rollback_state(self) -> None:
+        self.add_draws(1, 25)
+        marksix.set_model_state(self.conn, "last_rollback_at", "2026-12-20T13:00:00+00:00")
+        marksix.set_model_state(self.conn, "last_rollback_issue", "26/025")
+        marksix.set_model_state(self.conn, "last_rollback_source", "bundled_csv")
+        self.conn.commit()
+        html = web_app.render_home(self.db_path)
+        self.assertIn("最近回滚", html)
+        self.assertIn("2026/025", html)
 
     def test_sync_latest_once_skips_when_no_new_draw(self) -> None:
         self.add_draws(1, 25)
@@ -1108,6 +1242,9 @@ class MarkSixLocalTests(unittest.TestCase):
 
         self.assertIn("network down", web_app.AUTO_SYNC.snapshot()["last_error"])
         self.assertEqual(web_app.AUTO_SYNC.snapshot()["last_success"], 0)
+        state = marksix.get_sync_state(self.conn)
+        self.assertEqual(state["last_rollback_issue"], "26/025")
+        self.assertEqual(state["last_rollback_source"], "database")
 
     def test_visit_skips_sync_when_disabled(self) -> None:
         self.add_draws(1, 25)
