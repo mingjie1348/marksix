@@ -19,14 +19,20 @@ from marksix_local import (
     DB_PATH_DEFAULT,
     LOTTERY_HK_URL_DEFAULT,
     MARKSIX6_URL_DEFAULT,
+    MINED_SELECTION_Z,
     OFFICIAL_URL_DEFAULT,
     RANDOM_MAIN_RATE,
     RANDOM_SPECIAL_RATE,
+    SIGNIFICANCE_Z_THRESHOLD,
     STRATEGY_LABELS,
     THIRD_PARTY_MAX_PAGES_DEFAULT,
     build_parser,
+    coherence_structure_diagnostics,
+    cold_rebound_diagnostics,
     connect_db,
     display_issue,
+    ensemble_integration_diagnostics,
+    hot_diagnostics,
     get_draw_issues_desc,
     get_latest_draw,
     get_pending_runs,
@@ -36,8 +42,12 @@ from marksix_local import (
     get_reviewed_runs_for_issue,
     get_review_stats,
     get_sync_state,
+    mining_diagnostics,
+    momentum_diagnostics,
+    meta_ensemble_diagnostics,
     strategy_significance,
     sync_latest_once,
+    vote_aggregation_diagnostics,
 )
 
 
@@ -199,8 +209,16 @@ _BASE_CSS = """
       --shadow-sm:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.04);
       --shadow:0 4px 8px -2px rgba(16,24,40,.08),0 12px 28px -10px rgba(16,24,40,.14);
       --radius:16px; --radius-sm:10px;
+      --ease:cubic-bezier(.22,.61,.36,1);
+      --glow:rgba(59,91,219,.26);
+      --grad:linear-gradient(135deg,#4263eb,#3b5bdb 55%,#5b7cf0);
     }
     * { box-sizing:border-box; }
+    html { scroll-behavior:smooth; }
+    #ms-progress { position:fixed; top:0; left:0; height:3px; width:0; z-index:200;
+      background:linear-gradient(90deg,var(--accent),var(--teal)); box-shadow:0 0 12px var(--glow);
+      transition:width .12s linear; }
+    .motion-ready .app-header { animation:ms-rise-in .6s var(--ease) both; }
     .skip-link { position:absolute; left:-9999px; top:0; z-index:100; background:var(--accent); color:#fff; padding:8px 14px; border-radius:0 0 8px 0; text-decoration:none; }
     .skip-link:focus { left:0; }
     html { -webkit-text-size-adjust:100%; }
@@ -210,13 +228,22 @@ _BASE_CSS = """
     a { color:var(--accent); text-decoration:none; }
     .wrap { max-width:1180px; margin:0 auto; padding:24px 18px 48px; }
 
-    .app-header { display:flex; justify-content:space-between; align-items:center; gap:18px; flex-wrap:wrap;
-      margin-bottom:22px; padding:18px 22px; background:var(--surface); border:1px solid var(--line);
-      border-radius:var(--radius); box-shadow:var(--shadow); }
+    .app-header { position:relative; isolation:isolate; overflow:hidden;
+      display:flex; justify-content:space-between; align-items:center; gap:18px; flex-wrap:wrap;
+      margin-bottom:22px; padding:18px 22px; border:1px solid var(--line);
+      border-radius:var(--radius); box-shadow:var(--shadow);
+      background:linear-gradient(120deg,#fff 0%,#fff 58%,#f4f7ff 100%); }
+    .app-header::before { content:''; position:absolute; left:0; right:0; top:0; height:3px;
+      background:linear-gradient(90deg,var(--accent),var(--teal),var(--amber)); }
+    .app-header::after { content:''; position:absolute; z-index:-1; right:-46px; top:-74px;
+      width:220px; height:220px; border-radius:50%;
+      background:radial-gradient(circle,rgba(59,91,219,.13),transparent 68%);
+      animation:ms-breathe 6s ease-in-out infinite; }
     .brand { display:flex; align-items:center; gap:14px; }
-    .brand-mark { flex:none; width:52px; height:52px; border-radius:14px; display:flex; align-items:center;
+    .brand-mark { flex:none; width:52px; height:52px; border-radius:15px; display:flex; align-items:center;
       justify-content:center; font-size:17px; font-weight:800; letter-spacing:-.5px; color:#fff;
-      background:linear-gradient(145deg,var(--accent2),var(--accent)); box-shadow:0 6px 14px rgba(59,91,219,.32); }
+      background:var(--grad); box-shadow:0 6px 16px rgba(59,91,219,.36),inset 0 1px 0 rgba(255,255,255,.4);
+      animation:ms-mark-float 5s ease-in-out infinite; }
     .brand-mark span { opacity:.65; margin:0 1px; }
     .brand-text h1 { margin:0; font-size:clamp(18px,2.4vw,24px); letter-spacing:-.3px; }
     .brand-sub { margin:2px 0 0; color:var(--muted); font-size:12px; }
@@ -225,10 +252,13 @@ _BASE_CSS = """
     .nav a { padding:8px 18px; border-radius:999px; font-size:14px; font-weight:600; color:var(--text2);
       transition:background .18s,color .18s; }
     .nav a:hover { background:var(--accent-soft); color:var(--accent); }
+    .nav a.active { background:var(--accent); color:#fff; box-shadow:0 3px 10px rgba(59,91,219,.3); }
 
     .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:14px; margin-bottom:20px; }
-    .kpi-card { background:var(--surface); border:1px solid var(--line); border-radius:var(--radius);
+    .kpi-card { background:linear-gradient(160deg,#fff,#f8faff); border:1px solid var(--line); border-radius:var(--radius);
       padding:16px 18px; box-shadow:var(--shadow-sm); position:relative; overflow:hidden; }
+    .kpi-card::after { content:''; position:absolute; right:-22px; bottom:-26px; width:86px; height:86px;
+      border-radius:50%; background:radial-gradient(circle,rgba(59,91,219,.09),transparent 70%); pointer-events:none; }
     .kpi-card::before { content:''; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--accent); }
     .kpi-card.kpi-teal::before { background:var(--teal); }
     .kpi-card.kpi-amber::before { background:var(--amber); }
@@ -257,10 +287,13 @@ _BASE_CSS = """
     .badge-amber { background:#fff4e0; color:#b26600; }
 
     .ball-row { display:flex; flex-wrap:wrap; gap:7px; margin-top:10px; }
-    .ball { display:inline-flex; width:36px; height:36px; border-radius:50%;
+    .ball { position:relative; overflow:hidden; display:inline-flex; width:36px; height:36px; border-radius:50%;
       background:linear-gradient(145deg,#5b7cf0,var(--accent)); color:#fff; align-items:center;
       justify-content:center; font-weight:800; font-size:14px;
       box-shadow:inset 0 1px 1px rgba(255,255,255,.35),0 3px 6px rgba(59,91,219,.28); }
+    .ball::after { content:''; position:absolute; inset:0; border-radius:50%; pointer-events:none; opacity:.5;
+      background:linear-gradient(115deg,transparent 28%,rgba(255,255,255,.6) 47%,transparent 66%);
+      background-size:220% 100%; animation:ms-shine 5s linear infinite; }
     .special { background:linear-gradient(145deg,#f06565,var(--red)); box-shadow:inset 0 1px 1px rgba(255,255,255,.35),0 3px 6px rgba(224,49,49,.28); }
     .hit { background:linear-gradient(145deg,#ffc947,var(--amber)); color:#3d2600; box-shadow:inset 0 0 0 2px #b26b00,0 3px 6px rgba(240,140,0,.3); }
     .hit-special { background:linear-gradient(145deg,#ff6b6b,var(--red)); color:#fff; box-shadow:inset 0 0 0 2px #a31515,0 3px 6px rgba(224,49,49,.3); }
@@ -277,7 +310,11 @@ _BASE_CSS = """
     .pool-hit { background:#fff1cf; border-color:#f3c969; color:#8a5200; }
     .pool-meta { color:var(--muted); font-size:12px; }
     .rate-bar { height:6px; border-radius:999px; background:var(--surface2); margin-top:6px; overflow:hidden; border:1px solid var(--line); }
-    .rate-bar-fill { height:100%; border-radius:999px; background:linear-gradient(90deg,var(--teal),var(--accent)); transition:width .3s; }
+    .rate-bar-fill { position:relative; overflow:hidden; height:100%; border-radius:999px;
+      background:linear-gradient(90deg,var(--teal),var(--accent)); transition:width .3s; }
+    .rate-bar-fill::after { content:''; position:absolute; inset:0; pointer-events:none;
+      background:linear-gradient(90deg,transparent,rgba(255,255,255,.75),transparent);
+      background-size:200% 100%; animation:ms-shine 2.8s linear infinite; }
     .rate-bar-fill.rate-low { background:linear-gradient(90deg,#adb5bd,#868e96); }
     .rate-bar-fill.rate-mid { background:linear-gradient(90deg,#ffd43b,var(--amber)); }
 
@@ -308,24 +345,27 @@ _BASE_CSS = """
     @keyframes ms-pop-in { 0% { opacity:0; transform:scale(.4); } 70% { opacity:1; transform:scale(1.12); } 100% { transform:scale(1); } }
     @keyframes ms-bar-grow { from { transform:scaleX(0); } to { transform:scaleX(1); } }
     @keyframes ms-shine { 0% { background-position:0% 50%; } 100% { background-position:200% 50%; } }
-    .motion-ready .app-header,
-    .motion-ready .kpi-card,
-    .motion-ready .card,
-    .motion-ready .section-head { animation:ms-rise-in .5s cubic-bezier(.22,.61,.36,1) both; }
-    .motion-ready .kpi-grid .kpi-card:nth-child(1) { animation-delay:.04s; }
-    .motion-ready .kpi-grid .kpi-card:nth-child(2) { animation-delay:.09s; }
-    .motion-ready .kpi-grid .kpi-card:nth-child(3) { animation-delay:.14s; }
-    .motion-ready .kpi-grid .kpi-card:nth-child(4) { animation-delay:.19s; }
-    .motion-ready .grid .card:nth-child(1) { animation-delay:.05s; }
-    .motion-ready .grid .card:nth-child(2) { animation-delay:.1s; }
-    .motion-ready .grid .card:nth-child(3) { animation-delay:.15s; }
-    .motion-ready .grid .card:nth-child(4) { animation-delay:.2s; }
-    .motion-ready .grid .card:nth-child(5) { animation-delay:.25s; }
-    .motion-ready .grid .card:nth-child(6) { animation-delay:.3s; }
-    .motion-ready .grid .card:nth-child(n+7) { animation-delay:.34s; }
-    .motion-ready .ball-row .ball,
-    .motion-ready .pool-num { animation:ms-pop-in .38s cubic-bezier(.34,1.56,.64,1) both; animation-delay:var(--d,0s); }
-    .motion-ready .rate-bar-fill { transform-origin:left; animation:ms-bar-grow .9s cubic-bezier(.22,.61,.36,1) both; animation-delay:var(--d,0s); }
+    @keyframes ms-breathe { 0%,100% { opacity:.75; transform:scale(1); } 50% { opacity:.35; transform:scale(1.12); } }
+    @keyframes ms-mark-float { 0%,100% { transform:translateY(0); } 50% { transform:translateY(-3px); } }
+    /* Scroll reveal: elements start hidden only after JS opts in, with stagger via --rd */
+    .motion-ready .ms-reveal { opacity:0; transform:translateY(20px);
+      transition:opacity .66s var(--ease), transform .66s var(--ease); transition-delay:var(--rd,0s); }
+    .motion-ready .ms-reveal.in-view { opacity:1; transform:none; }
+    .motion-ready .app-header { animation:ms-rise-in .6s var(--ease) both; }
+    .motion-ready .kpi-grid .kpi-card:nth-child(1) { --rd:.04s; }
+    .motion-ready .kpi-grid .kpi-card:nth-child(2) { --rd:.09s; }
+    .motion-ready .kpi-grid .kpi-card:nth-child(3) { --rd:.14s; }
+    .motion-ready .kpi-grid .kpi-card:nth-child(4) { --rd:.19s; }
+    .motion-ready .grid .card:nth-child(1) { --rd:.05s; }
+    .motion-ready .grid .card:nth-child(2) { --rd:.1s; }
+    .motion-ready .grid .card:nth-child(3) { --rd:.15s; }
+    .motion-ready .grid .card:nth-child(4) { --rd:.2s; }
+    .motion-ready .grid .card:nth-child(5) { --rd:.25s; }
+    .motion-ready .grid .card:nth-child(6) { --rd:.3s; }
+    .motion-ready .grid .card:nth-child(n+7) { --rd:.34s; }
+    .motion-ready .ms-reveal.in-view .ball-row .ball,
+    .motion-ready .ms-reveal.in-view .pool-num { animation:ms-pop-in .38s cubic-bezier(.34,1.56,.64,1) both; animation-delay:calc(var(--rd,0s) + var(--d,0s)); }
+    .motion-ready .ms-reveal.in-view .rate-bar-fill { transform-origin:left; animation:ms-bar-grow .9s var(--ease) both; animation-delay:calc(var(--rd,0s) + var(--d,0s)); }
     .ball { transition:transform .18s ease, box-shadow .18s ease; }
     .ball:hover { transform:translateY(-3px) scale(1.1); box-shadow:inset 0 1px 1px rgba(255,255,255,.45),0 6px 12px rgba(59,91,219,.4); }
     .kpi-card { transition:transform .2s ease, box-shadow .2s ease; }
@@ -369,14 +409,75 @@ _MOTION_JS = """
 (function () {
   try {
     var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var root = document.documentElement;
+
+    // Reading progress — available regardless of motion preference.
+    var prog = document.createElement('div');
+    prog.id = 'ms-progress';
+    prog.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(prog);
+    function onScroll() {
+      var h = document.documentElement;
+      var max = h.scrollHeight - h.clientHeight;
+      prog.style.width = (max > 0 ? (h.scrollTop / max) * 100 : 0) + '%';
+    }
+    window.addEventListener('scroll', onScroll, {passive:true});
+    window.addEventListener('resize', onScroll);
+    onScroll();
+
+    // Highlight the active navigation entry.
+    var path = (location.pathname || '').toLowerCase();
+    var links = document.querySelectorAll('.nav a');
+    for (var n = 0; n < links.length; n++) {
+      var href = (links[n].getAttribute('href') || '').toLowerCase();
+      var isHome = path.indexOf('review') < 0 && path.indexOf('history') < 0;
+      if ((isHome && (href === '/' || href.indexOf('index') >= 0)) ||
+          (path.indexOf('review') >= 0 && href.indexOf('review') >= 0) ||
+          (path.indexOf('history') >= 0 && href.indexOf('history') >= 0)) {
+        links[n].classList.add('active');
+      }
+    }
+
     if (reduce) return;
-    document.documentElement.classList.add('motion-ready');
+    root.classList.add('motion-ready');
+
+    // Scroll-triggered reveal with per-container stagger.
+    var targets = document.querySelectorAll('.app-header, .kpi-card, .card, .section-head, .table-wrap, .picker');
+    var seq = new WeakMap();
+    for (var i = 0; i < targets.length; i++) {
+      var el = targets[i];
+      if (el.classList.contains('app-header')) continue;
+      el.classList.add('ms-reveal');
+      var parent = el.parentElement;
+      var idx = parent ? (seq.get(parent) || 0) : 0;
+      if (parent) seq.set(parent, idx + 1);
+      el.style.setProperty('--rd', (Math.min(idx, 6) * 0.055).toFixed(3) + 's');
+    }
+    var reveal = document.querySelectorAll('.ms-reveal');
+    function showAll() {
+      for (var q = 0; q < reveal.length; q++) reveal[q].classList.add('in-view');
+    }
+    if ('IntersectionObserver' in window) {
+      var io = new IntersectionObserver(function (entries) {
+        entries.forEach(function (e) {
+          if (e.isIntersecting) { e.target.classList.add('in-view'); io.unobserve(e.target); }
+        });
+      }, {threshold:0.06, rootMargin:'0px 0px -24px 0px'});
+      for (var r = 0; r < reveal.length; r++) io.observe(reveal[r]);
+      // Safety net: never leave content hidden if scrolling never happens
+      // (static snapshots, print, embedded previews).
+      setTimeout(showAll, 1200);
+    } else {
+      showAll();
+    }
+
+    // Count-up for plain integer KPIs.
     var nodes = document.querySelectorAll('[data-count]');
-    for (var i = 0; i < nodes.length; i++) {
+    for (var c = 0; c < nodes.length; c++) {
       (function (el) {
         var target = parseInt(el.getAttribute('data-count'), 10);
         if (isNaN(target)) return;
-        var dur = 850, start = null;
+        var dur = 950, start = null;
         function step(ts) {
           if (start === null) start = ts;
           var p = Math.min(1, (ts - start) / dur);
@@ -386,7 +487,7 @@ _MOTION_JS = """
           else el.textContent = String(target);
         }
         requestAnimationFrame(step);
-      })(nodes[i]);
+      })(nodes[c]);
     }
   } catch (e) {}
 })();
@@ -441,8 +542,10 @@ def _ball_row(nums: list[int], special: int | None = None, hits: set[int] | None
 def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
     if static_mode:
         home_href, review_href, history_href = "index.html", "review.html", "history.html"
+        assessment_href = "assessment.html"
     else:
         home_href, review_href, history_href = "/", "/review", "/history"
+        assessment_href = "/assessment"
     return f"""<!doctype html>
 <html lang=\"zh-HK\">
 <head>
@@ -473,6 +576,7 @@ def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
         <a href=\"{home_href}\">预测看板</a>
         <a href=\"{review_href}\">复盘总览</a>
         <a href=\"{history_href}\">历史开奖</a>
+        <a href=\"{assessment_href}\">评估报告</a>
       </nav>
     </header>
     <main id=\"main-content\">{body}</main>
@@ -480,6 +584,36 @@ def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
   </div>
 {_MOTION_JS}</body>
 </html>"""
+
+
+ASSESSMENT_TEMPLATE = Path(__file__).with_name("assessment.html")
+
+
+def render_assessment(*, static_mode: bool = False) -> str:
+    """Render the external-feature feasibility report as a site page.
+
+    The report is a static, self-contained HTML template (assessment.html)
+    that ships alongside this module. Navigation links use placeholders so
+    the same template works for the live server and the exported static site.
+    """
+    template = ASSESSMENT_TEMPLATE.read_text(encoding="utf-8")
+    if static_mode:
+        links = {
+            "__HOME_HREF__": "index.html",
+            "__REVIEW_HREF__": "review.html",
+            "__HISTORY_HREF__": "history.html",
+            "__ASSESSMENT_HREF__": "assessment.html",
+        }
+    else:
+        links = {
+            "__HOME_HREF__": "/",
+            "__REVIEW_HREF__": "/review",
+            "__HISTORY_HREF__": "/history",
+            "__ASSESSMENT_HREF__": "/assessment",
+        }
+    for placeholder, href in links.items():
+        template = template.replace(placeholder, href)
+    return template
 
 
 def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) -> str:
@@ -848,6 +982,14 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
         stats = get_review_stats(conn)
         recents = get_recent_reviews(conn, limit=30)
         significance = strategy_significance(conn)
+        mining_diag = mining_diagnostics(conn)
+        ens_diag = ensemble_integration_diagnostics(conn)
+        meta_diag = meta_ensemble_diagnostics(conn)
+        coh_diag = coherence_structure_diagnostics(conn)
+        cold_diag = cold_rebound_diagnostics(conn)
+        mom_diag = momentum_diagnostics(conn)
+        hot_diag = hot_diagnostics(conn)
+        vote_diag = vote_aggregation_diagnostics(conn)
         issues = get_draw_issues_desc(conn, limit=STATIC_ISSUE_LIMIT)
 
         stat_rows = "".join(
@@ -919,6 +1061,183 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
         + _kpi("可复盘期数", str(len(issues)), "已开奖期号", tone="")
         + "</div>"
     )
+    if mining_diag:
+        diag_row = (
+            "<tr>"
+            f"<td>{int(mining_diag.get('folds', 0) or 0)}</td>"
+            f"<td>{int(mining_diag.get('candidates', 0) or 0)}</td>"
+            f"<td>{html.escape(str(mining_diag.get('eval_issues', '--')))}</td>"
+            f"<td>{float(mining_diag.get('final_rate', 0) or 0) * 100:.2f}%</td>"
+            f"<td>{float(mining_diag.get('baseline_rate', 0) or 0) * 100:.2f}%</td>"
+            f"<td>{float(mining_diag.get('mean_oos_gain', 0) or 0):+.4f}</td>"
+            f"<td>{float(mining_diag.get('z', 0) or 0):+.2f}</td>"
+            f"<td>{html.escape(str(mining_diag.get('verdict', '--')))}</td>"
+            "</tr>"
+        )
+    else:
+        diag_row = "<tr><td colspan='8'>暂无挖掘记录</td></tr>"
+    diag_card = (
+        "<div class='card'><div class='card-head'><span class='card-title'>规律挖掘诊断</span>"
+        f"<span class='muted'>walk-forward 选参验证 · 需 z ≥ {MINED_SELECTION_Z:g}</span></div>"
+        "<div class='muted'>每次选参先在多折样本外区间验证；无显著增益时自动回退默认配置，避免采用噪声冠军。</div>"
+        "<div class='table-wrap'><table><thead><tr>"
+        "<th>折数</th><th>候选数</th><th>评估期数</th><th>选中命中率</th><th>默认命中率</th>"
+        "<th>样本外增益</th><th>z 值</th><th>判定</th>"
+        "</tr></thead><tbody>" + diag_row + "</tbody></table></div></div>"
+    )
+    if ens_diag:
+        ens_rows = "".join(
+            (
+                "<tr>"
+                f"<td>{html.escape(str(d['label']))}</td>"
+                f"<td>{int(d['count'])}</td>"
+                f"<td>{float(d['gain']):+.4f}</td>"
+                f"<td>{float(d['z']):+.2f}</td>"
+                f"<td>{html.escape(str(d['verdict']))}</td>"
+                "</tr>"
+            )
+            for d in ens_diag
+        )
+    else:
+        ens_rows = "<tr><td colspan='5'>暂无组合策略复盘数据</td></tr>"
+    ens_card = (
+        "<div class='card'><div class='card-head'><span class='card-title'>组合策略集成增益诊断</span>"
+        f"<span class='muted'>配对检验 · 需 |z| ≥ {SIGNIFICANCE_Z_THRESHOLD:g}</span></div>"
+        "<div class='muted'>逐期比较集成策略与成员专家均值的命中数；配对消除每期难度差异。"
+        "成员高度相关会稀释多样性，当前采用等权重投票——去相关加权在样本外未见显著增益，故不落地。</div>"
+        "<div class='table-wrap'><table><thead><tr>"
+        "<th>组合策略</th><th>期数</th><th>相对成员均值</th><th>z 值</th><th>判定</th>"
+        "</tr></thead><tbody>" + ens_rows + "</tbody></table></div></div>"
+    )
+    if meta_diag:
+        v3s = meta_diag["v3_vs_v2"]
+        ads = meta_diag["adaptive_vs_base"]
+        meta_rows = (
+            "<tr>"
+            f"<td>v3 vs v2（第 6 专家增益）</td><td>{int(v3s['n'])}</td>"
+            f"<td>{float(v3s['gain']):+.4f}</td><td>{float(v3s['z']):+.2f}</td>"
+            f"<td>{html.escape(str(meta_diag['v3_verdict']))}</td>"
+            "</tr>"
+            "<tr>"
+            f"<td>自适应专家 vs 基础 4 专家均值</td><td>{int(ads['n'])}</td>"
+            f"<td>{float(ads['gain']):+.4f}</td><td>{float(ads['z']):+.2f}</td>"
+            f"<td>{html.escape(str(meta_diag['adaptive_verdict']))}</td>"
+            "</tr>"
+        )
+    else:
+        meta_rows = "<tr><td colspan='5'>暂无元集成复盘数据</td></tr>"
+    meta_card = (
+        "<div class='card'><div class='card-head'><span class='card-title'>自适应元集成诊断</span>"
+        f"<span class='muted'>配对检验 · 需 |z| ≥ {SIGNIFICANCE_Z_THRESHOLD:g}</span></div>"
+        "<div class='muted'>ensemble_v3 在 5 专家集成之上加入 coherence_adaptive_v3 作为第 6 个投票者。"
+        "逐期配对比较 v3 与 v2 的命中数，并检验自适应专家相对其 4 个基础专家均值的增益。"
+        "完整 TRAIN/OOS 检验见 analyze_meta.py：第 6 专家增益 z=+0.15（OOS），未见显著增益，故维持当前结构。</div>"
+        "<div class='table-wrap'><table><thead><tr>"
+        "<th>比较</th><th>期数</th><th>增益</th><th>z 值</th><th>判定</th>"
+        "</tr></thead><tbody>" + meta_rows + "</tbody></table></div></div>"
+    )
+    if coh_diag:
+        coh_weights = coh_diag["weights"]
+        coh_rows = "".join(
+            "<tr>"
+            f"<td>{html.escape(STRATEGY_LABELS.get(s, s))}</td>"
+            f"<td>{float(coh_weights[s]) * 100:.1f}%</td>"
+            "</tr>"
+            for s in (
+                "balanced_v1", "hot_v1", "momentum_v1", "cold_rebound_v1"
+            )
+            if s in coh_weights
+        )
+        coh_detail = (
+            f"<div class='muted'>当期 {coh_diag['issues']} 期 · 方向 {html.escape(str(coh_diag['direction']))}（奖励从众专家）。"
+            f"结构检验（analyze_coherence.py）：{html.escape(str(coh_diag['verdict']))}</div>"
+        )
+    else:
+        coh_rows = "<tr><td colspan='2'>暂无一致性自适应复盘数据</td></tr>"
+        coh_detail = ""
+    coh_card = (
+        "<div class='card'><div class='card-head'><span class='card-title'>一致性自适应结构诊断</span>"
+        "<span class='muted'>当期 picks 重建 · 无前视</span></div>"
+        "<div class='muted'>展示当前从众 coherence 规则实际奖励哪些专家；权重方向与融合系数的样本外检验见 analyze_coherence.py，均未见显著增益，故维持当前结构。</div>"
+        + coh_detail
+        + "<div class='table-wrap'><table><thead><tr>"
+        "<th>专家</th><th>平均 coherence 权重</th>"
+        "</tr></thead><tbody>" + coh_rows + "</tbody></table></div></div>"
+    )
+    if cold_diag:
+        cold_detail = (
+            f"<div class='muted'>统计 {cold_diag['issues']} 期 · 中奖号平均遗漏排名 "
+            f"<b>{float(cold_diag['mean_rank']):.2f}</b>（随机期望 {cold_diag['null_rank']:.1f}）· "
+            f"z={float(cold_diag['z']):+.2f} · <b>{html.escape(str(cold_diag['verdict']))}</b></div>"
+        )
+    else:
+        cold_detail = "<div class='muted'>暂无足够开奖数据</div>"
+    cold_card = (
+        "<div class='card'><div class='card-head'><span class='card-title'>冷号回补假设诊断</span>"
+        "<span class='muted'>中奖号遗漏排名 · 无前视</span></div>"
+        "<div class='muted'>若「遗漏越久越易开出」成立，中奖号应显著偏冷（排名低于随机期望 24）。"
+        "完整配置网格样本外检验见 analyze_cold.py，未见回补信号，故维持当前算法。</div>"
+        + cold_detail
+        + "</div>"
+    )
+    if mom_diag:
+        mom_detail = (
+            f"<div class='muted'>统计 {mom_diag['issues']} 期 · 中奖号平均动量排名 "
+            f"<b>{float(mom_diag['mean_rank']):.2f}</b>（随机期望 {mom_diag['null_rank']:.1f}）· "
+            f"z={float(mom_diag['z']):+.2f} · <b>{html.escape(str(mom_diag['verdict']))}</b></div>"
+        )
+    else:
+        mom_detail = "<div class='muted'>暂无足够开奖数据</div>"
+    mom_card = (
+        "<div class='card'><div class='card-head'><span class='card-title'>近期动量假设诊断</span>"
+        "<span class='muted'>中奖号动量排名 · 无前视</span></div>"
+        "<div class='muted'>若「近期开出的号码更可能再开出」成立，中奖号应显著偏热（排名低于随机期望 24，0=最热）。"
+        "完整配置网格样本外检验见 analyze_momentum.py；核心假设与所有候选配置均未见显著动量信号，故维持当前算法。</div>"
+        + mom_detail
+        + "</div>"
+    )
+    if hot_diag:
+        hot_detail = (
+            f"<div class='muted'>统计 {hot_diag['issues']} 期 · 中奖号平均频率排名 "
+            f"<b>{float(hot_diag['mean_rank']):.2f}</b>（随机期望 {hot_diag['null_rank']:.1f}）· "
+            f"z={float(hot_diag['z']):+.2f} · <b>{html.escape(str(hot_diag['verdict']))}</b></div>"
+        )
+    else:
+        hot_detail = "<div class='muted'>暂无足够开奖数据</div>"
+    hot_card = (
+        "<div class='card'><div class='card-head'><span class='card-title'>热号假设诊断</span>"
+        "<span class='muted'>中奖号窗口频率排名 · 无前视</span></div>"
+        "<div class='muted'>若「窗口内出现越频繁越易再开出」成立，中奖号应显著偏热（排名低于随机期望 24，0=最热）。"
+        "与近期动量（时间衰减加权）不同，热号是窗口内等权计数。完整配置网格样本外检验见 analyze_hot.py；"
+        "核心假设与所有候选配置均未见显著热号信号（当前配置已是最优），故维持当前算法。</div>"
+        + hot_detail
+        + "</div>"
+    )
+    if vote_diag:
+        vote_rows = "".join(
+            (
+                "<tr>"
+                f"<td>{html.escape(str(d['label']))}</td>"
+                f"<td>{int(d['n'])}</td>"
+                f"<td>{float(d['gain']):+.4f}</td>"
+                f"<td>{float(d['z']):+.2f}</td>"
+                f"<td>{html.escape(str(d['verdict']))}</td>"
+                "</tr>"
+            )
+            for d in vote_diag
+        )
+    else:
+        vote_rows = "<tr><td colspan='5'>暂无足够开奖数据</td></tr>"
+    vote_card = (
+        "<div class='card'><div class='card-head'><span class='card-title'>集成投票聚合诊断</span>"
+        f"<span class='muted'>配对检验 · 需 |z| ≥ {SIGNIFICANCE_Z_THRESHOLD:g}</span></div>"
+        "<div class='muted'>当前采用 Borda 全排名（49-rank，含尾部陪跑票）等权重投票。"
+        "逐期配对比较 Top-K 截断、排名倒数、分数均值等聚合规则；成员去相关加权已由 analyze_ensemble.py 验证无增益。"
+        "完整 TRAIN/OOS 检验见 analyze_vote.py，TRAIN 选出的替代规则在 OOS 反转，故维持当前 Borda 全排名。</div>"
+        "<div class='table-wrap'><table><thead><tr>"
+        "<th>聚合规则</th><th>期数</th><th>相对当前</th><th>z 值</th><th>判定</th>"
+        "</tr></thead><tbody>" + vote_rows + "</tbody></table></div></div>"
+    )
     body = (
         review_kpi
         + picker_html
@@ -935,7 +1254,15 @@ def render_review(db_path: str, *, static_mode: bool = False) -> str:
         "</tr></thead><tbody>"
         + sig_rows
         + "</tbody></table></div></div>"
-        "<div class='card'><div class='card-title'>最近复盘</div><div class='table-wrap'><table><thead><tr>"
+        + diag_card
+        + ens_card
+        + meta_card
+        + coh_card
+        + cold_card
+        + mom_card
+        + hot_card
+        + vote_card
+        + "<div class='card'><div class='card-title'>最近复盘</div><div class='table-wrap'><table><thead><tr>"
         "<th>期号</th><th>策略</th><th>命中数</th><th>命中率</th><th>特别号</th>"
         "</tr></thead><tbody>"
         + recent_rows
@@ -1049,6 +1376,8 @@ def export_static_site(
                 render_history(db_path, page=page, sort_mode=sort_mode, static_mode=True),
             )
 
+    write("assessment.html", render_assessment(static_mode=True))
+
     (output / ".nojekyll").write_text("", encoding="utf-8")
     return written + 1
 
@@ -1093,6 +1422,9 @@ class Handler(BaseHTTPRequestHandler):
                 page = 1
             sort_mode = (query.get("sort") or ["rate"])[0]
             self._send_html(render_history(self.db_path, page=page, sort_mode=sort_mode))
+            return
+        if parsed.path == "/assessment":
+            self._send_html(render_assessment())
             return
         if parsed.path == "/healthz":
             if not Path(self.db_path).is_file():

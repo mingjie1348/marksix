@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import sqlite3
 import tempfile
 import threading
@@ -665,6 +666,30 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn('<main id="main-content">', html)
         self.assertIn('aria-label="主导航"', html)
 
+    def test_assessment_report_nav_and_links(self) -> None:
+        # All dashboard pages link to the assessment report, placed after history.
+        home = web_app.render_home(self.db_path)
+        self.assertIn("评估报告", home)
+        self.assertIn('href="/assessment"', home)
+        review = web_app.render_review(self.db_path)
+        self.assertIn('href="/assessment"', review)
+
+        # Report page itself is self-contained with a full site nav and no
+        # leftover placeholders in either mode.
+        for mode in (False, True):
+            report = web_app.render_assessment(static_mode=mode)
+            self.assertIn("引入外部特征的可行性评估", report)
+            for label in ("预测看板", "复盘总览", "历史开奖", "评估报告"):
+                self.assertIn(label, report)
+            for ph in ("__HOME_HREF__", "__REVIEW_HREF__", "__HISTORY_HREF__", "__ASSESSMENT_HREF__"):
+                self.assertNotIn(ph, report)
+        static_report = web_app.render_assessment(static_mode=True)
+        self.assertIn('href="assessment.html"', static_report)
+        self.assertIn('href="history.html"', static_report)
+        live_report = web_app.render_assessment()
+        self.assertIn('href="/assessment"', live_report)
+        self.assertIn('href="/history"', live_report)
+
     def test_home_picker_targets_issue_route(self) -> None:
         self.add_draws(1, 25)
         html = web_app.render_home(self.db_path)
@@ -699,6 +724,29 @@ class MarkSixLocalTests(unittest.TestCase):
         # Dedicated /issue route still opens a specific historical issue.
         specific = fetch("/issue?issue=26%2F003")
         self.assertIn("开奖期号 · 2026/003", specific)
+
+    def test_assessment_route_serves_report(self) -> None:
+        class QuietHandler(web_app.Handler):
+            db_path = self.db_path
+            auto_sync_enabled = False
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        server = web_app.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{server.server_port}/assessment", timeout=2) as response:
+                body = response.read().decode("utf-8")
+                self.assertEqual(response.status, 200)
+                self.assertIn("引入外部特征的可行性评估", body)
+                self.assertIn('href="/assessment"', body)
+                self.assertNotIn("__HOME_HREF__", body)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_health_endpoint_reports_database_status(self) -> None:
         class QuietHandler(web_app.Handler):
@@ -873,6 +921,7 @@ class MarkSixLocalTests(unittest.TestCase):
             "index.html",
             "review.html",
             "history.html",
+            "assessment.html",
             "history-number-2.html",
             "issue-26-055.html",
             "review-26-055.html",
@@ -892,6 +941,11 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("history-rate-2.html", history)
         self.assertNotIn("/history?page=", history)
         self.assertIn("@media (max-width: 768px)", index)
+        assessment = (output / "assessment.html").read_text(encoding="utf-8")
+        self.assertIn("引入外部特征的可行性评估", assessment)
+        self.assertIn('href="assessment.html"', assessment)
+        self.assertIn("评估报告", index)
+        self.assertNotIn("__HOME_HREF__", assessment)
 
     def test_backtest_creates_all_candidate_pool_sizes(self) -> None:
         self.add_draws(1, 22)
@@ -1084,7 +1138,7 @@ class MarkSixLocalTests(unittest.TestCase):
         self.add_draws(1, 160)
         rows = marksix._draws_ordered_asc(self.conn)
         expected = dict(marksix._default_mined_config(), window=120.0)
-        with patch.object(marksix, "mine_pattern_config_from_rows", return_value=expected) as mine:
+        with patch.object(marksix, "mine_pattern_result", return_value=(expected, {})) as mine:
             self.assertEqual(marksix.mined_config_for_history(rows), expected)
         mine.assert_called_once()
         self.assertEqual(len(mine.call_args.args[0]), 150)
@@ -1112,7 +1166,315 @@ class MarkSixLocalTests(unittest.TestCase):
         ):
             cfg = marksix.mine_pattern_config_from_rows(rows)
         fallback.assert_called_once()
-        self.assertEqual(cfg, candidates[0])
+        # Flat fallback scores give no out-of-sample gain: the gate must keep
+        # the default config instead of adopting an arbitrary noise champion.
+        self.assertEqual(cfg, marksix._default_mined_config())
+
+    def test_default_config_is_selectable_and_special_bonus_removed(self) -> None:
+        candidates = marksix._candidate_mined_configs()
+        default = marksix._default_mined_config()
+        self.assertEqual(candidates[-1], default)
+        self.assertEqual(float(default["special_bonus"]), 0.0)
+        self.assertTrue(all(float(c["special_bonus"]) == 0.0 for c in candidates))
+        self.assertGreater(len(candidates), 100)
+
+    def test_fold_scores_match_single_fold_and_python_reference(self) -> None:
+        self.add_draws(1, 130)
+        rows = marksix._draws_ordered_asc(self.conn)
+        candidates = marksix._candidate_mined_configs()[:12]
+        matrix_duck = marksix._duckdb_candidate_scores(rows, candidates, 20, 100, folds=3)
+        matrix_py = marksix._python_candidate_scores(rows, candidates, 20, 100, folds=3)
+        single = marksix._duckdb_candidate_scores(rows, candidates, 20, 100)
+        self.assertEqual(len(matrix_duck), len(candidates))
+        for duck, py, flat in zip(matrix_duck, matrix_py, single):
+            self.assertEqual(len(duck), 3)
+            for d, p in zip(duck, py):
+                self.assertAlmostEqual(d, p, places=12)
+            # Fold averages stay near the single overall average.
+            self.assertAlmostEqual(sum(duck) / 3, flat, delta=0.02)
+
+    def test_walk_forward_gate_rejects_noise_and_accepts_real_gain(self) -> None:
+        candidates = marksix._candidate_mined_configs()
+        base = len(candidates) - 1
+        scores = [[0.12] * 3 for _ in candidates]
+        scores[0] = [0.14, 0.11, 0.11]  # wins on fold 0, collapses afterwards
+        cfg, diag = marksix._select_mined_config(candidates, scores, 3, base)
+        self.assertEqual(cfg, marksix._default_mined_config())
+        self.assertFalse(diag["adopted"])
+        self.assertLess(float(diag["mean_oos_gain"]), 0)
+        self.assertIn("回退默认配置", str(diag["verdict"]))
+        self.assertIn("oos_gains", diag)
+
+        scores[7] = [0.15, 0.16, 0.17]  # consistent out-of-sample gain
+        cfg2, diag2 = marksix._select_mined_config(candidates, scores, 3, base)
+        self.assertTrue(diag2["adopted"])
+        self.assertEqual(cfg2, candidates[7])
+        self.assertGreater(float(diag2["z"]), marksix.MINED_SELECTION_Z)
+
+    def test_mining_diagnostics_are_cached_and_printed(self) -> None:
+        self.add_draws(1, 160)
+        cfg = marksix.ensure_mined_pattern_config(self.conn)
+        diag = marksix.mining_diagnostics(self.conn)
+        self.assertEqual(cfg, marksix._default_mined_config())
+        self.assertIn("adopted", diag)
+        self.assertIn("verdict", diag)
+        self.assertIn("folds", diag)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_dashboard(self.conn)
+        self.assertIn("规律挖掘诊断", output.getvalue())
+
+    def test_review_page_shows_mining_diagnostics(self) -> None:
+        self.add_draws(1, 160)
+        html = web_app.render_review(self.db_path)
+        self.assertIn("规律挖掘诊断", html)
+        self.assertIn("walk-forward 选参验证", html)
+        self.assertIn("暂无挖掘记录", html)
+        marksix.ensure_mined_pattern_config(self.conn)
+        html2 = web_app.render_review(self.db_path)
+        self.assertIn("无样本外证据，回退默认配置", html2)
+        self.assertIn("回退默认配置", html2)
+
+    def _add_reviewed_run(self, issue: str, strategy: str, hits: int) -> None:
+        now = marksix.utc_now()
+        rate = hits / 6.0
+        self.conn.execute(
+            """
+            INSERT INTO prediction_runs(
+                issue_no, strategy, status, hit_count, hit_rate,
+                hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+            )
+            VALUES (?, ?, 'REVIEWED', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (issue, strategy, hits, rate, hits, rate, hits, rate, hits, rate, now, now),
+        )
+
+    def test_ensemble_integration_diagnostics_paired_gain(self) -> None:
+        self.add_draws(1, 10)
+        strategies = list(marksix.ENSEMBLE_MEMBER_IDS) + [
+            "ensemble_v2", "ensemble_v3", "coherence_adaptive_v3",
+        ]
+        # 10 issues: members hit 2 each; ensemble_v2 always hits 3 (constant +1 gain).
+        for seq in range(1, 11):
+            for strategy in strategies:
+                hits = 3 if strategy == "ensemble_v2" else 2
+                self._add_reviewed_run(f"26/{seq:03d}", strategy, hits)
+        self.conn.commit()
+        diag = {str(d["strategy"]): d for d in marksix.ensemble_integration_diagnostics(self.conn)}
+        self.assertIn("ensemble_v2", diag)
+        self.assertAlmostEqual(float(diag["ensemble_v2"]["gain"]), 1.0 / 6.0, places=6)
+        self.assertGreater(float(diag["ensemble_v2"]["z"]), marksix.SIGNIFICANCE_Z_THRESHOLD)
+        self.assertEqual(diag["ensemble_v2"]["verdict"], "集成增益显著")
+        # ensemble_v3 equals member mean -> zero gain, no verdict
+        self.assertAlmostEqual(float(diag["ensemble_v3"]["gain"]), 0.0, places=6)
+        self.assertEqual(diag["ensemble_v3"]["verdict"], "与成员均值无异")
+
+    def test_ensemble_integration_diagnostics_requires_all_members(self) -> None:
+        self.add_draws(1, 1)
+        # Only one member present: cannot form a paired comparison -> no rows.
+        self._add_reviewed_run("26/001", "hot_v1", 3)
+        self._add_reviewed_run("26/001", "ensemble_v2", 4)
+        self.conn.commit()
+        self.assertEqual(marksix.ensemble_integration_diagnostics(self.conn), [])
+
+    def test_ensemble_diagnostics_in_cli_and_review_page(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_dashboard(self.conn)
+        self.assertIn("组合策略集成增益诊断", output.getvalue())
+        html = web_app.render_review(self.db_path)
+        self.assertIn("组合策略集成增益诊断", html)
+        self.assertIn("配对检验", html)
+        self.assertIn("暂无组合策略复盘数据", html)
+
+    def test_meta_ensemble_diagnostics_empty(self) -> None:
+        self.assertEqual(marksix.meta_ensemble_diagnostics(self.conn), {})
+
+    def test_meta_ensemble_diagnostics_paired_gain(self) -> None:
+        strategies = ["ensemble_v2", "ensemble_v3", "coherence_adaptive_v3"] + list(marksix.ADAPTIVE_EXPERT_IDS)
+        # 30 issues: v3 always hits one more than v2 (constant +1 gain).
+        for seq in range(1, 31):
+            issue = f"26/{seq:03d}"
+            for strategy in strategies:
+                hits = 3 if strategy == "ensemble_v3" else 2
+                self._add_reviewed_run(issue, strategy, hits)
+        self.conn.commit()
+        diag = marksix.meta_ensemble_diagnostics(self.conn)
+        self.assertIn("v3_vs_v2", diag)
+        self.assertAlmostEqual(float(diag["v3_vs_v2"]["gain"]), 1.0 / 6.0, places=6)
+        self.assertGreater(float(diag["v3_vs_v2"]["z"]), marksix.SIGNIFICANCE_Z_THRESHOLD)
+        self.assertEqual(diag["v3_verdict"], "增益显著")
+        # adaptive expert equals base mean -> zero gain
+        self.assertAlmostEqual(float(diag["adaptive_vs_base"]["gain"]), 0.0, places=6)
+        self.assertEqual(diag["adaptive_verdict"], "与参照无异")
+
+    def test_meta_diagnostics_in_cli_and_review_page(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_dashboard(self.conn)
+        self.assertIn("自适应元集成诊断", output.getvalue())
+        html = web_app.render_review(self.db_path)
+        self.assertIn("自适应元集成诊断", html)
+        self.assertIn("analyze_meta.py", html)
+
+    def _add_reviewed_run_with_picks(self, issue: str, strategy: str, hits: int) -> int:
+        now = marksix.utc_now()
+        rate = hits / 6.0
+        cursor = self.conn.execute(
+            """
+            INSERT INTO prediction_runs(
+                issue_no, strategy, status, hit_count, hit_rate,
+                hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+            )
+            VALUES (?, ?, 'REVIEWED', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (issue, strategy, hits, rate, hits, rate, hits, rate, hits, rate, now, now),
+        )
+        self.conn.executemany(
+            "INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason) "
+            "VALUES (?, 'MAIN', ?, ?, 0.0, 'test')",
+            [(cursor.lastrowid, number, rank) for rank, number in enumerate(range(1, 7), 1)],
+        )
+        return cursor.lastrowid
+
+    def test_coherence_structure_diagnostics(self) -> None:
+        self.add_draws(1, 2)
+        for issue in ("26/001", "26/002"):
+            for strategy in marksix.ADAPTIVE_EXPERT_IDS:
+                self._add_reviewed_run_with_picks(issue, strategy, 2)
+        self.conn.commit()
+        diag = marksix.coherence_structure_diagnostics(self.conn)
+        self.assertEqual(diag["issues"], 2)
+        self.assertEqual(diag["direction"], "conformist")
+        self.assertIn("维持当前结构", diag["verdict"])
+        self.assertEqual(set(diag["weights"]), set(marksix.ADAPTIVE_EXPERT_IDS))
+        self.assertAlmostEqual(sum(diag["weights"].values()), 1.0, places=6)
+        self.assertIn(diag["top_strategy"], marksix.ADAPTIVE_EXPERT_IDS)
+
+    def test_coherence_structure_diagnostics_empty(self) -> None:
+        self.assertEqual(marksix.coherence_structure_diagnostics(self.conn), {})
+
+    def test_coherence_diagnostics_in_cli_and_review_page(self) -> None:
+        self.add_draws(1, 1)
+        for strategy in marksix.ADAPTIVE_EXPERT_IDS:
+            self._add_reviewed_run_with_picks("26/001", strategy, 2)
+        self.conn.commit()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_dashboard(self.conn)
+        self.assertIn("一致性自适应结构诊断", output.getvalue())
+        self.assertIn("奖励从众", output.getvalue())
+        html = web_app.render_review(self.db_path)
+        self.assertIn("一致性自适应结构诊断", html)
+        self.assertIn("奖励从众", html)
+
+    def test_cold_rebound_diagnostics_empty(self) -> None:
+        self.assertEqual(marksix.cold_rebound_diagnostics(self.conn), {})
+
+    def test_cold_rebound_diagnostics_random(self) -> None:
+        self.add_draws(1, 200)
+        diag = marksix.cold_rebound_diagnostics(self.conn)
+        self.assertGreater(diag["issues"], 0)
+        self.assertEqual(diag["null_rank"], 24.0)
+        self.assertIn("verdict", diag)
+        self.assertLess(abs(float(diag["z"])), marksix.SIGNIFICANCE_Z_THRESHOLD)
+
+    def test_cold_diagnostics_in_cli_and_review_page(self) -> None:
+        self.add_draws(1, 120)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_dashboard(self.conn)
+        self.assertIn("冷号回补假设诊断", output.getvalue())
+        html = web_app.render_review(self.db_path)
+        self.assertIn("冷号回补假设诊断", html)
+        self.assertIn("analyze_cold.py", html)
+
+    def test_momentum_diagnostics_empty(self) -> None:
+        self.assertEqual(marksix.momentum_diagnostics(self.conn), {})
+
+    def test_momentum_diagnostics_random(self) -> None:
+        self.add_draws(1, 200)
+        diag = marksix.momentum_diagnostics(self.conn)
+        self.assertGreater(diag["issues"], 0)
+        self.assertEqual(diag["null_rank"], 24.0)
+        self.assertIn("verdict", diag)
+        self.assertLess(abs(float(diag["z"])), marksix.SIGNIFICANCE_Z_THRESHOLD)
+
+    def test_momentum_diagnostics_in_cli_and_review_page(self) -> None:
+        self.add_draws(1, 120)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_dashboard(self.conn)
+        self.assertIn("近期动量假设诊断", output.getvalue())
+        html = web_app.render_review(self.db_path)
+        self.assertIn("近期动量假设诊断", html)
+        self.assertIn("analyze_momentum.py", html)
+
+    def test_hot_diagnostics_empty(self) -> None:
+        self.assertEqual(marksix.hot_diagnostics(self.conn), {})
+
+    def test_hot_diagnostics_random(self) -> None:
+        self.add_draws(1, 200)
+        diag = marksix.hot_diagnostics(self.conn)
+        self.assertGreater(diag["issues"], 0)
+        self.assertEqual(diag["null_rank"], 24.0)
+        # Synthetic draws have a deterministic periodic pattern, so |z| here is
+        # not expected to be small — assert structural validity and that the
+        # verdict is consistent with the sign/magnitude of z instead.
+        z = float(diag["z"])
+        self.assertTrue(math.isfinite(z))
+        if z <= -marksix.SIGNIFICANCE_Z_THRESHOLD:
+            self.assertEqual(diag["verdict"], "热号信号显著")
+        elif z >= marksix.SIGNIFICANCE_Z_THRESHOLD:
+            self.assertEqual(diag["verdict"], "中奖号反而偏冷")
+        elif abs(z) >= 2.0:
+            self.assertEqual(diag["verdict"], "边缘（可能是噪声）")
+        else:
+            self.assertEqual(diag["verdict"], "热度与随机无异")
+
+    def test_hot_diagnostics_in_cli_and_review_page(self) -> None:
+        self.add_draws(1, 120)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_dashboard(self.conn)
+        self.assertIn("热号假设诊断", output.getvalue())
+        html = web_app.render_review(self.db_path)
+        self.assertIn("热号假设诊断", html)
+        self.assertIn("analyze_hot.py", html)
+
+    def test_vote_aggregation_diagnostics_empty(self) -> None:
+        self.assertEqual(marksix.vote_aggregation_diagnostics(self.conn), [])
+
+    def test_vote_aggregation_diagnostics_variants(self) -> None:
+        self.add_draws(1, 200)
+        diag = marksix.vote_aggregation_diagnostics(self.conn, limit=100)
+        self.assertEqual(len(diag), 5)
+        rules = {str(d["rule"]) for d in diag}
+        self.assertEqual(rules, {"top10", "top15", "top20", "reciprocal", "mean_score"})
+        for d in diag:
+            self.assertGreater(int(d["n"]), 0)
+            self.assertIn("verdict", d)
+            self.assertLess(abs(float(d["z"])), 1e9)
+
+    def test_vote_score_by_rule_borda_is_live_rule(self) -> None:
+        scores_a = {n: float(n) for n in marksix.ALL_NUMBERS}
+        scores_b = {n: float(49 - n) for n in marksix.ALL_NUMBERS}
+        live = marksix._rank_vote_score([scores_a, scores_b])
+        helper = marksix._vote_score_by_rule([scores_a, scores_b], "borda_full")
+        for n in marksix.ALL_NUMBERS:
+            self.assertAlmostEqual(live[n], helper[n], places=9)
+
+    def test_vote_diagnostics_in_cli_and_review_page(self) -> None:
+        self.add_draws(1, 120)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_dashboard(self.conn)
+        self.assertIn("集成投票聚合诊断", output.getvalue())
+        html = web_app.render_review(self.db_path)
+        self.assertIn("集成投票聚合诊断", html)
+        self.assertIn("analyze_vote.py", html)
 
     def test_schema_version_and_storage_indexes(self) -> None:
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)

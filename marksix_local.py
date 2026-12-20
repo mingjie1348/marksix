@@ -35,8 +35,12 @@ THIRD_PARTY_MAX_PAGES_DEFAULT = 60
 THIRD_PARTY_URLS_DEFAULT: List[str] = [
     "https://lottolyzer.com/history/hong-kong/mark-six/page/1/per-page/50/summary-view",
 ]
-MINED_CONFIG_KEY = "mined_strategy_config_v1"
+MINED_CONFIG_KEY = "mined_strategy_config_v2"
 MINED_CONFIG_REBUILD_INTERVAL = 50
+# Config selection is validated on consecutive out-of-sample folds before a
+# mined config is allowed to replace the default one.
+MINED_FOLDS = 3
+MINED_SELECTION_Z = 2.73  # same Bonferroni-aligned gate as strategy significance
 REFRESH_REQUIRED_KEY = "refresh_required_v1"
 SCHEMA_VERSION = 2
 ALL_NUMBERS = list(range(1, 50))
@@ -1742,7 +1746,7 @@ def _default_mined_config() -> Dict[str, float]:
         "w_mom": 0.20,
         "w_pair": 0.05,
         "w_zone": 0.05,
-        "special_bonus": 0.10,
+        "special_bonus": 0.0,
     }
 
 
@@ -1777,9 +1781,14 @@ def _candidate_mined_configs() -> List[Dict[str, float]]:
                         "w_mom": wm,
                         "w_pair": wp,
                         "w_zone": wz,
-                        "special_bonus": 0.10,
+                        # Special-number hits are 1/49 and unpredictable; rewarding
+                        # them during selection only rewards luck, so score main hits.
+                        "special_bonus": 0.0,
                     }
                 )
+    # The default config must be selectable: otherwise "do nothing" is not an
+    # option and the miner is forced to adopt a noise champion.
+    out.append(_default_mined_config())
     return out
 
 
@@ -1851,18 +1860,33 @@ def _feature_records_for_mining(
     return records
 
 
+def _finalize_fold_scores(accum: dict, folds: int):
+    """Flatten per-fold accumulators: 1-D for folds=1, otherwise a matrix."""
+    matrix = [
+        [cell[0] / cell[1] if cell[1] else -1.0 for cell in cells]
+        for cells in accum.values()
+    ]
+    if folds <= 1:
+        return [row[0] for row in matrix]
+    return matrix
+
+
 def _duckdb_candidate_scores(
     rows: Sequence[sqlite3.Row],
     candidates: List[Dict[str, float]],
     min_history: int = 20,
     eval_span: int = 500,
-) -> List[float]:
+    folds: int = 1,
+):
     """Vectorized candidate scoring via DuckDB.
 
     DuckDB computes the weighted score for every (issue, config, number) triple
     in one SQL pass; the sequential pick-top-six constraints are still applied
     in Python, but each config's score map is now a cheap table lookup instead
     of recomputing five feature maps from scratch.
+
+    ``folds=1`` returns one average score per candidate (legacy behaviour);
+    ``folds>1`` returns a candidate x fold matrix for walk-forward validation.
     """
     import duckdb
     import pandas as pd
@@ -1908,7 +1932,9 @@ def _duckdb_candidate_scores(
     finally:
         con.close()
 
-    accum: dict[int, list[float]] = {k: [0.0, 0] for k in range(len(candidates))}
+    n_folds = max(1, folds)
+    span = max(1, len(rows) - start)
+    accum = {k: [[0.0, 0] for _ in range(n_folds)] for k in range(len(candidates))}
     for (i, cid), group in df_scores.groupby(["i", "cid"], sort=False):
         score_map = {int(n): float(s) for n, s in zip(group["n"], group["score"])}
         picks = _pick_top_six(score_map, "规律挖掘")
@@ -1924,10 +1950,12 @@ def _duckdb_candidate_scores(
         special = special_candidates[0][0]
         hit_count = len([n for n in picked_main if n in set(parsed_main[i])])
         special_hit = 1 if int(special) == parsed_special[i] else 0
-        accum[cid][0] += hit_count / 6.0 + float(candidates[cid]["special_bonus"]) * special_hit
-        accum[cid][1] += 1
+        fold = min(n_folds - 1, (i - start) * n_folds // span)
+        cell = accum[cid][fold]
+        cell[0] += hit_count / 6.0 + float(candidates[cid].get("special_bonus", 0.0)) * special_hit
+        cell[1] += 1
 
-    return [a[0] / a[1] if a[1] else -1.0 for a in accum.values()]
+    return _finalize_fold_scores(accum, folds)
 
 
 def _python_candidate_scores(
@@ -1935,15 +1963,16 @@ def _python_candidate_scores(
     candidates: List[Dict[str, float]],
     min_history: int = 20,
     eval_span: int = 500,
-) -> List[float]:
+    folds: int = 1,
+):
     """Original Python loop, kept as a fallback and consistency reference."""
     start = max(min_history, len(rows) - eval_span)
     parsed_main = [json.loads(r["numbers_json"]) for r in rows]
     parsed_special = [int(r["special_number"]) for r in rows]
-    scores: List[float] = []
-    for cfg in candidates:
-        score_sum = 0.0
-        count = 0
+    n_folds = max(1, folds)
+    span = max(1, len(rows) - start)
+    accum = {k: [[0.0, 0] for _ in range(n_folds)] for k in range(len(candidates))}
+    for k, cfg in enumerate(candidates):
         for i in range(start, len(rows)):
             hist_start = max(0, i - int(cfg["window"]))
             history_desc = [parsed_main[j] for j in range(i - 1, hist_start - 1, -1)]
@@ -1954,40 +1983,106 @@ def _python_candidate_scores(
             win_main = set(parsed_main[i])
             hit_count = len([n for n in picked_main if n in win_main])
             special_hit = 1 if int(special) == parsed_special[i] else 0
-            score_sum += hit_count / 6.0 + float(cfg.get("special_bonus", 0.10)) * special_hit
-            count += 1
-        scores.append(score_sum / count if count else -1.0)
-    return scores
+            fold = min(n_folds - 1, (i - start) * n_folds // span)
+            cell = accum[k][fold]
+            cell[0] += hit_count / 6.0 + float(cfg.get("special_bonus", 0.0)) * special_hit
+            cell[1] += 1
+    return _finalize_fold_scores(accum, folds)
 
 
-def mine_pattern_config_from_rows(rows: Sequence[sqlite3.Row]) -> Dict[str, float]:
+def _select_mined_config(
+    candidates: List[Dict[str, float]],
+    fold_scores: Sequence[Sequence[float]],
+    folds: int,
+    baseline_idx: int,
+) -> Tuple[Dict[str, float], Dict[str, object]]:
+    """Validate the selection procedure itself out-of-sample before adopting.
+
+    For every validation fold f>0, pick the best candidate using only folds < f,
+    then measure its excess over the default config on fold f. A mined config is
+    adopted only when the mean out-of-sample gain is significantly positive;
+    otherwise the default config is kept. This avoids adopting a noise champion
+    selected by argmax over ~180 correlated candidates.
+    """
+    means = [sum(s) / len(s) for s in fold_scores]
+    final_pick = max(range(len(candidates)), key=lambda c: means[c]) if means else baseline_idx
+    gains: List[float] = []
+    chosen: List[int] = []
+    for f in range(1, folds):
+        train_means = [sum(s[:f]) / f for s in fold_scores]
+        pick = max(range(len(candidates)), key=lambda c: train_means[c])
+        chosen.append(pick)
+        gains.append(fold_scores[pick][f] - fold_scores[baseline_idx][f])
+    mean_gain = sum(gains) / len(gains) if gains else 0.0
+    if len(gains) >= 2:
+        var = sum((g - mean_gain) ** 2 for g in gains) / (len(gains) - 1)
+        se = math.sqrt(var / len(gains))
+        z = mean_gain / se if se > 0 else (math.copysign(99.0, mean_gain) if mean_gain else 0.0)
+    else:
+        z = 0.0
+    adopted = bool(mean_gain > 0 and z >= MINED_SELECTION_Z and folds >= 3)
+    cfg = candidates[final_pick] if adopted else _default_mined_config()
+    diag: Dict[str, object] = {
+        "folds": folds,
+        "candidates": len(candidates),
+        "baseline_index": baseline_idx,
+        "final_pick": final_pick,
+        "final_rate": means[final_pick] if means else 0.0,
+        "baseline_rate": means[baseline_idx] if means else 0.0,
+        "mean_oos_gain": mean_gain,
+        "z": z,
+        "threshold": MINED_SELECTION_Z,
+        "adopted": adopted,
+        "oos_gains": [round(g, 6) for g in gains],
+        "chosen_per_fold": chosen,
+        "verdict": "样本外显著，采用挖掘配置" if adopted else "无样本外证据，回退默认配置",
+    }
+    return cfg, diag
+
+
+def mine_pattern_result(rows: Sequence[sqlite3.Row]) -> Tuple[Dict[str, float], Dict[str, object]]:
+    """Mine a config together with its walk-forward validation diagnostics."""
     if len(rows) < 120:
-        return _default_mined_config()
+        return _default_mined_config(), {
+            "folds": 0, "adopted": False, "verdict": "历史不足，使用默认配置",
+        }
 
     candidates = _candidate_mined_configs()
+    baseline_idx = len(candidates) - 1  # default config is appended last
     min_history = 20
     eval_span = min(500, len(rows) - min_history)
+    folds = max(1, min(MINED_FOLDS, eval_span // 100))  # at least 100 issues per fold
 
     # DuckDB is optional: fall back to the original loop when unavailable.
     try:
-        scores = _duckdb_candidate_scores(rows, candidates, min_history, eval_span)
+        scores = _duckdb_candidate_scores(rows, candidates, min_history, eval_span, folds=folds)
     except (ImportError, ModuleNotFoundError):
-        scores = _python_candidate_scores(rows, candidates, min_history, eval_span)
+        scores = _python_candidate_scores(rows, candidates, min_history, eval_span, folds=folds)
 
-    best_cfg = _default_mined_config()
-    best_score = -1.0
-    for cfg, score in zip(candidates, scores):
-        if score > best_score:
-            best_score = score
-            best_cfg = cfg
-    return best_cfg
+    # Tolerate a 1-D return from patched/legacy scorers (single fold).
+    if scores and not isinstance(scores[0], (list, tuple)):
+        scores = [[float(s)] for s in scores]
+        folds = 1
+    cfg, diag = _select_mined_config(candidates, scores, folds, baseline_idx)
+    diag["eval_issues"] = eval_span
+    return cfg, diag
 
 
-def mined_config_for_history(rows: Sequence[sqlite3.Row]) -> Dict[str, float]:
+def mine_pattern_config_from_rows(rows: Sequence[sqlite3.Row]) -> Dict[str, float]:
+    """Compatibility wrapper returning only the selected config."""
+    return mine_pattern_result(rows)[0]
+
+
+def mined_config_for_history(rows: Sequence[sqlite3.Row], with_diagnostics: bool = False) -> object:
     refit_count = (len(rows) // MINED_CONFIG_REBUILD_INTERVAL) * MINED_CONFIG_REBUILD_INTERVAL
     if refit_count < 120:
-        return _default_mined_config()
-    return mine_pattern_config_from_rows(rows[:refit_count])
+        result: Tuple[Dict[str, float], Dict[str, object]] = (
+            _default_mined_config(),
+            {"folds": 0, "adopted": False, "verdict": "历史不足，使用默认配置"},
+        )
+    else:
+        result = mine_pattern_result(rows[:refit_count])
+    return result if with_diagnostics else result[0]
 
 
 def ensure_mined_pattern_config(conn: sqlite3.Connection, force: bool = False) -> Dict[str, float]:
@@ -2008,14 +2103,34 @@ def ensure_mined_pattern_config(conn: sqlite3.Connection, force: bool = False) -
                 pass
 
     rows = _draws_ordered_asc(conn)
-    cfg = mined_config_for_history(rows)
+    result = mined_config_for_history(rows, with_diagnostics=True)
+    if isinstance(result, tuple):
+        cfg, diag = result
+    else:  # patched/legacy shim returning only the config
+        cfg, diag = result, {}
     set_model_state(
         conn,
         MINED_CONFIG_KEY,
-        json.dumps({"through_issue": latest_issue, "config": cfg}, ensure_ascii=False),
+        json.dumps(
+            {"through_issue": latest_issue, "config": cfg, "diagnostics": diag},
+            ensure_ascii=False,
+        ),
     )
     conn.commit()
     return cfg
+
+
+def mining_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
+    """Cached walk-forward diagnostics from the last config mining run."""
+    cached = get_model_state(conn, MINED_CONFIG_KEY)
+    if not cached:
+        return {}
+    try:
+        obj = json.loads(cached)
+        diag = obj.get("diagnostics") if isinstance(obj, dict) else None
+        return diag if isinstance(diag, dict) else {}
+    except (TypeError, ValueError):
+        return {}
 
 
 def _rank_vote_score(score_maps: Sequence[Dict[int, float]]) -> Dict[int, float]:
@@ -2803,6 +2918,447 @@ def strategy_significance(conn: sqlite3.Connection) -> List[Dict[str, object]]:
     return result
 
 
+ENSEMBLE_MEMBER_IDS = (
+    "balanced_v1",
+    "hot_v1",
+    "cold_rebound_v1",
+    "momentum_v1",
+    "pattern_mined_v1",
+)
+
+
+def ensemble_integration_diagnostics(conn: sqlite3.Connection) -> List[Dict[str, object]]:
+    """Paired test: does each combination strategy beat the mean of its members?
+
+    For every reviewed issue, compare the ensemble's hit_count against the mean
+    hit_count of its member experts on that same issue. A paired test removes the
+    shared per-issue difficulty, so it is far more sensitive than comparing raw
+    hit rates. This is a retrospective diagnostic on existing results, not a
+    parameter search: it never selects weights from the same data it scores.
+    """
+    placeholders = ",".join("?" for _ in ENSEMBLE_MEMBER_IDS)
+    rows = conn.execute(
+        f"""
+        SELECT issue_no, strategy, hit_count
+        FROM prediction_runs
+        WHERE status='REVIEWED' AND strategy IN (
+            {placeholders}, 'ensemble_v2', 'ensemble_v3', '{ADAPTIVE_STRATEGY_ID}'
+        )
+        ORDER BY issue_no
+        """,
+        list(ENSEMBLE_MEMBER_IDS),
+    ).fetchall()
+    by_issue: Dict[str, Dict[str, float]] = {}
+    for row in rows:
+        by_issue.setdefault(str(row["issue_no"]), {})[str(row["strategy"])] = float(row["hit_count"])
+
+    ensembles = ("ensemble_v2", "ensemble_v3", ADAPTIVE_STRATEGY_ID)
+    result: List[Dict[str, object]] = []
+    for ens in ensembles:
+        diffs: List[float] = []
+        for issue, scores in by_issue.items():
+            if ens not in scores:
+                continue
+            members = [scores[s] for s in ENSEMBLE_MEMBER_IDS if s in scores]
+            if len(members) < len(ENSEMBLE_MEMBER_IDS):
+                continue
+            diffs.append(scores[ens] - sum(members) / len(members))
+        n = len(diffs)
+        if n < 2:
+            continue
+        mean_diff = sum(diffs) / n
+        var = sum((d - mean_diff) ** 2 for d in diffs) / (n - 1)
+        se = math.sqrt(var / n)
+        # Zero variance with a nonzero mean is a deterministic gain/loss.
+        z = mean_diff / se if se else (math.copysign(1e9, mean_diff) if mean_diff else 0.0)
+        if abs(z) >= SIGNIFICANCE_Z_THRESHOLD:
+            verdict = "集成增益显著" if z > 0 else "显著劣于成员均值"
+        elif abs(z) >= 2.0:
+            verdict = "边缘（可能是噪声）"
+        else:
+            verdict = "与成员均值无异"
+        result.append(
+            {
+                "strategy": ens,
+                "label": STRATEGY_LABELS.get(ens, ens),
+                "count": n,
+                "gain": mean_diff / 6.0,
+                "z": z,
+                "verdict": verdict,
+            }
+        )
+    return result
+
+
+def meta_ensemble_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
+    """Paired test of the adaptive meta-ensemble: does the 6th expert help?
+
+    ensemble_v3 adds coherence_adaptive_v3 as a 6th voter to the 5-expert
+    ensemble_v2. For each reviewed issue where both were scored, compare their
+    hit_count. A paired test removes per-issue difficulty. Also compares the
+    adaptive expert against the mean of its 4 base experts. Read-only on real
+    review history; the full TRAIN/OOS run lives in analyze_meta.py.
+    """
+    rows = conn.execute(
+        f"""
+        SELECT issue_no, strategy, hit_count
+        FROM prediction_runs
+        WHERE status='REVIEWED' AND strategy IN (
+            'ensemble_v2', '{ADAPTIVE_ENSEMBLE_STRATEGY_ID}', '{ADAPTIVE_STRATEGY_ID}',
+            {",".join("?" for _ in ADAPTIVE_EXPERT_IDS)}
+        )
+        ORDER BY issue_no
+        """,
+        list(ADAPTIVE_EXPERT_IDS),
+    ).fetchall()
+    by_issue: Dict[str, Dict[str, float]] = {}
+    for row in rows:
+        by_issue.setdefault(str(row["issue_no"]), {})[str(row["strategy"])] = float(row["hit_count"])
+
+    def pair_stats(pairs: List[Tuple[float, float]]) -> Dict[str, float]:
+        diffs = [alt - ref for ref, alt in pairs]
+        n = len(diffs)
+        mean = sum(diffs) / n
+        var = sum((d - mean) ** 2 for d in diffs) / (n - 1) if n > 1 else 0.0
+        se = math.sqrt(var / n)
+        # Zero variance with a nonzero mean is a deterministic gain/loss.
+        z = mean / se if se else (math.copysign(1e9, mean) if mean else 0.0)
+        return {"n": n, "gain": mean / 6.0, "z": z}
+
+    # v3 vs v2
+    v3_pairs = [
+        (s["ensemble_v2"], s[ADAPTIVE_ENSEMBLE_STRATEGY_ID])
+        for s in by_issue.values()
+        if "ensemble_v2" in s and ADAPTIVE_ENSEMBLE_STRATEGY_ID in s
+    ]
+    if not v3_pairs:
+        return {}
+    v3_stats = pair_stats(v3_pairs)
+
+    # adaptive expert vs mean of its 4 base experts
+    ad_pairs = [
+        (sum(s[e] for e in ADAPTIVE_EXPERT_IDS) / len(ADAPTIVE_EXPERT_IDS), s[ADAPTIVE_STRATEGY_ID])
+        for s in by_issue.values()
+        if ADAPTIVE_STRATEGY_ID in s and all(e in s for e in ADAPTIVE_EXPERT_IDS)
+    ]
+    ad_stats = pair_stats(ad_pairs) if ad_pairs else {"n": 0, "gain": 0.0, "z": 0.0}
+
+    def verdict(st: Dict[str, float]) -> str:
+        if st["n"] < 2:
+            return "样本不足"
+        if st["gain"] > 0 and st["z"] >= SIGNIFICANCE_Z_THRESHOLD:
+            return "增益显著"
+        if st["gain"] < 0 and st["z"] <= -SIGNIFICANCE_Z_THRESHOLD:
+            return "显著劣于参照"
+        if abs(st["z"]) >= 2.0:
+            return "边缘（可能是噪声）"
+        return "与参照无异"
+
+    return {
+        "v3_vs_v2": v3_stats,
+        "v3_verdict": verdict(v3_stats),
+        "adaptive_vs_base": ad_stats,
+        "adaptive_verdict": verdict(ad_stats),
+        "verdict": "无样本外证据支持改动，维持当前元集成结构",
+    }
+
+
+def coherence_structure_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
+    """Descriptive snapshot of the adaptive ensemble's coherence weights.
+
+    Reconstructs each expert's rank map from that issue's stored MAIN picks and
+    computes the coherence weights exactly as generate_adaptive_strategy does.
+    This is a no-look-ahead, read-only snapshot: it uses the picks saved FOR each
+    issue (which contain no information about that issue's draw). It reports WHO
+    the current conformist rule rewards; the out-of-sample direction/coefficient
+    tests live in analyze_coherence.py.
+    """
+    placeholders = ",".join("?" for _ in ADAPTIVE_EXPERT_IDS)
+    rows = conn.execute(
+        f"""
+        SELECT r.issue_no, r.strategy, p.number, p.rank
+        FROM prediction_runs r
+        JOIN prediction_picks p ON p.run_id = r.id AND p.pick_type='MAIN'
+        WHERE r.status='REVIEWED' AND r.strategy IN ({placeholders})
+        ORDER BY r.issue_no
+        """,
+        list(ADAPTIVE_EXPERT_IDS),
+    ).fetchall()
+    by_issue: Dict[str, Dict[str, Dict[int, float]]] = {}
+    for row in rows:
+        issue = str(row["issue_no"])
+        strategy = str(row["strategy"])
+        rmap = by_issue.setdefault(issue, {}).setdefault(strategy, {})
+        rmap[int(row["number"])] = 1.0 - (int(row["rank"]) - 1) / 6.0
+
+    weight_sums = {strategy: 0.0 for strategy in ADAPTIVE_EXPERT_IDS}
+    issues_used = 0
+    for maps in by_issue.values():
+        if len(maps) < len(ADAPTIVE_EXPERT_IDS):
+            continue
+        full = {
+            strategy: {n: maps[strategy].get(n, 0.0) for n in ALL_NUMBERS}
+            for strategy in ADAPTIVE_EXPERT_IDS
+        }
+        weights = _adaptive_coherence_weights(full)
+        for strategy in ADAPTIVE_EXPERT_IDS:
+            weight_sums[strategy] += weights[strategy]
+        issues_used += 1
+
+    if issues_used == 0:
+        return {}
+    avg = {strategy: weight_sums[strategy] / issues_used for strategy in ADAPTIVE_EXPERT_IDS}
+    top = max(avg, key=avg.get)
+    return {
+        "issues": issues_used,
+        "weights": avg,
+        "top_strategy": top,
+        "direction": "conformist",
+        "verdict": "无样本外证据支持改动，维持当前结构",
+    }
+
+
+def cold_rebound_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dict[str, object]:
+    """Test cold_rebound's core assumption: do winning numbers run cold?
+
+    For each issue t, omission is computed from the 80 draws strictly before t
+    (no look-ahead). Winning numbers are ranked 0=coldest .. 48=hottest by that
+    omission. Under the null (random draw) the mean rank is 24. A negative z
+    (winners colder than random) would support the rebound hypothesis. This is a
+    read-only diagnostic on draw data; the full config grid lives in
+    analyze_cold.py.
+    """
+    rows = conn.execute(
+        "SELECT numbers_json FROM draws ORDER BY draw_date ASC, issue_no ASC"
+    ).fetchall()
+    main = [json.loads(r["numbers_json"]) for r in rows]
+    if limit > 0:
+        main = main[-limit:]
+    if len(main) < 120:
+        return {}
+
+    ranks: List[float] = []
+    for t in range(80, len(main)):
+        history = main[t - 80:t]  # 80 draws strictly before t
+        om = _omission_map(history)
+        ranked = sorted(om.items(), key=lambda x: x[1], reverse=True)
+        win_set = set(main[t])
+        win_ranks = [rank for rank, (num, _) in enumerate(ranked) if num in win_set]
+        if win_ranks:
+            ranks.append(sum(win_ranks) / len(win_ranks))
+    if not ranks:
+        return {}
+    mean_rank = sum(ranks) / len(ranks)
+    se = math.sqrt((48.0 ** 2 / 12.0) / len(ranks))
+    z = (mean_rank - 24.0) / se
+    if z <= -SIGNIFICANCE_Z_THRESHOLD:
+        verdict = "冷号回补信号显著"
+    elif z >= SIGNIFICANCE_Z_THRESHOLD:
+        verdict = "中奖号反而偏热"
+    elif abs(z) >= 2.0:
+        verdict = "边缘（可能是噪声）"
+    else:
+        verdict = "冷度与随机无异"
+    return {"issues": len(ranks), "mean_rank": mean_rank, "null_rank": 24.0, "z": z, "verdict": verdict}
+
+
+def momentum_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dict[str, object]:
+    """Test momentum_v1's core assumption: do winning numbers run hot?
+
+    For each issue t, momentum is computed from the 80 draws strictly before t
+    (no look-ahead). Winning numbers are ranked 0=hottest .. 48=coldest by that
+    momentum. Under the null (random draw) the mean rank is 24. A negative z
+    (winners hotter than random) would support the momentum/hot-hand hypothesis.
+    This is the mirror image of cold_rebound_diagnostics. Read-only diagnostic on
+    draw data; the full config grid lives in analyze_momentum.py.
+    """
+    rows = conn.execute(
+        "SELECT numbers_json FROM draws ORDER BY draw_date ASC, issue_no ASC"
+    ).fetchall()
+    main = [json.loads(r["numbers_json"]) for r in rows]
+    if limit > 0:
+        main = main[-limit:]
+    if len(main) < 120:
+        return {}
+
+    ranks: List[float] = []
+    for t in range(80, len(main)):
+        history = main[t - 80:t]  # 80 draws strictly before t
+        mom = _momentum_map(history)
+        ranked = sorted(mom.items(), key=lambda x: x[1], reverse=True)
+        win_set = set(main[t])
+        win_ranks = [rank for rank, (num, _) in enumerate(ranked) if num in win_set]
+        if win_ranks:
+            ranks.append(sum(win_ranks) / len(win_ranks))
+    if not ranks:
+        return {}
+    mean_rank = sum(ranks) / len(ranks)
+    se = math.sqrt((48.0 ** 2 / 12.0) / len(ranks))
+    z = (mean_rank - 24.0) / se
+    if z <= -SIGNIFICANCE_Z_THRESHOLD:
+        verdict = "近期动量信号显著"
+    elif z >= SIGNIFICANCE_Z_THRESHOLD:
+        verdict = "中奖号反而偏冷"
+    elif abs(z) >= 2.0:
+        verdict = "边缘（可能是噪声）"
+    else:
+        verdict = "热度与随机无异"
+    return {"issues": len(ranks), "mean_rank": mean_rank, "null_rank": 24.0, "z": z, "verdict": verdict}
+
+
+def hot_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dict[str, object]:
+    """Test hot_v1's core assumption: do winning numbers run hot?
+
+    For each issue t, flat within-window frequency is computed from the 80 draws
+    strictly before t (no look-ahead). Winning numbers are ranked 0=hottest ..
+    48=coldest by that frequency. Under the null (random draw) the mean rank is
+    24. A negative z (winners hotter than random) would support the hot-number
+    hypothesis. Read-only diagnostic on draw data; full config grid lives in
+    analyze_hot.py. Distinct from momentum_diagnostics (time-decayed weights).
+    """
+    rows = conn.execute(
+        "SELECT numbers_json FROM draws ORDER BY draw_date ASC, issue_no ASC"
+    ).fetchall()
+    main = [json.loads(r["numbers_json"]) for r in rows]
+    if limit > 0:
+        main = main[-limit:]
+    if len(main) < 120:
+        return {}
+
+    ranks: List[float] = []
+    for t in range(80, len(main)):
+        history = main[t - 80:t]  # 80 draws strictly before t
+        freq = _freq_map(history)
+        ranked = sorted(freq.items(), key=lambda x: x[1], reverse=True)
+        win_set = set(main[t])
+        win_ranks = [rank for rank, (num, _) in enumerate(ranked) if num in win_set]
+        if win_ranks:
+            ranks.append(sum(win_ranks) / len(win_ranks))
+    if not ranks:
+        return {}
+    mean_rank = sum(ranks) / len(ranks)
+    se = math.sqrt((48.0 ** 2 / 12.0) / len(ranks))
+    z = (mean_rank - 24.0) / se
+    if z <= -SIGNIFICANCE_Z_THRESHOLD:
+        verdict = "热号信号显著"
+    elif z >= SIGNIFICANCE_Z_THRESHOLD:
+        verdict = "中奖号反而偏冷"
+    elif abs(z) >= 2.0:
+        verdict = "边缘（可能是噪声）"
+    else:
+        verdict = "热度与随机无异"
+    return {"issues": len(ranks), "mean_rank": mean_rank, "null_rank": 24.0, "z": z, "verdict": verdict}
+
+
+# Vote aggregation rules compared by vote_aggregation_diagnostics / analyze_vote.py.
+# borda_full is the current live rule (see _rank_vote_score); all others are
+# equal-member-weight alternatives that only change how a rank becomes a vote.
+VOTE_RULE_LABELS = {
+    "borda_full": "Borda 全排名（当前）",
+    "top10": "Top10 截断",
+    "top15": "Top15 截断",
+    "top20": "Top20 截断",
+    "reciprocal": "排名倒数",
+    "mean_score": "分数均值",
+}
+_VOTE_MEMBER_CONFIGS: Tuple[Dict[str, float], ...] = (
+    {"window": 80.0, "w_freq": 0.8, "w_omit": 0.0, "w_mom": 0.2},
+    {"window": 80.0, "w_freq": 0.0, "w_omit": 0.7, "w_mom": 0.3},
+    {"window": 80.0, "w_freq": 0.1, "w_omit": 0.0, "w_mom": 0.9},
+    {"window": 80.0, "w_freq": 0.4, "w_omit": 0.3, "w_mom": 0.2, "w_pair": 0.05, "w_zone": 0.05},
+    _default_mined_config(),
+)
+
+
+def _vote_score_by_rule(score_maps: Sequence[Dict[int, float]], rule: str) -> Dict[int, float]:
+    """Aggregate equal-weight member score maps into votes under `rule`.
+
+    This is a diagnostic helper only — the live ensemble still uses
+    _rank_vote_score (borda_full). It exists so diagnostics and analyze_vote.py
+    share one definition of each candidate rule.
+    """
+    votes = {n: 0.0 for n in ALL_NUMBERS}
+    for scores in score_maps:
+        if rule == "mean_score":
+            norm = _normalize(scores)
+            for n in ALL_NUMBERS:
+                votes[n] += norm[n]
+            continue
+        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        for rank, (n, _) in enumerate(ranked):
+            if rule == "borda_full":
+                votes[n] += float(49 - rank)
+            elif rule.startswith("top"):
+                k = int(rule[3:])
+                if rank < k:
+                    votes[n] += float(k - rank)
+            elif rule == "reciprocal":
+                votes[n] += 1.0 / (1.0 + rank)
+    return _normalize(votes)
+
+
+def vote_aggregation_diagnostics(conn: sqlite3.Connection, *, limit: int = 700) -> List[Dict[str, object]]:
+    """Paired test: do alternative vote-aggregation rules beat Borda full-rank?
+
+    For each issue t (no look-ahead), the five equal-weight member score maps
+    are rebuilt from the 80 draws strictly before t, then each rule aggregates
+    them into a 6-number pool. A paired test compares each alternative's hits
+    against the current Borda rule on the same issue. The full TRAIN/OOS search
+    lives in analyze_vote.py; this is a read-only snapshot on draw data.
+    """
+    rows = conn.execute(
+        "SELECT numbers_json FROM draws ORDER BY draw_date ASC, issue_no ASC"
+    ).fetchall()
+    main = [json.loads(r["numbers_json"]) for r in rows]
+    if len(main) < 120:
+        return []
+    start = max(80, len(main) - limit) if limit > 0 else 80
+    rules = tuple(VOTE_RULE_LABELS)
+    pairs: Dict[str, List[Tuple[int, int]]] = {r: [] for r in rules}
+    for t in range(start, len(main)):
+        history = [main[j] for j in range(t - 1, -1, -1)]
+        score_maps = [_apply_weight_config(history, cfg, "vote")[3] for cfg in _VOTE_MEMBER_CONFIGS]
+        cur_picks = {n for n, _, _, _ in _pick_top_six(_vote_score_by_rule(score_maps, "borda_full"), "vote")}
+        cur_hit = len(cur_picks & set(main[t]))
+        for r in rules:
+            voted = _vote_score_by_rule(score_maps, r)
+            alt_picks = {n for n, _, _, _ in _pick_top_six(voted, "vote")}
+            pairs[r].append((cur_hit, len(alt_picks & set(main[t]))))
+
+    result: List[Dict[str, object]] = []
+    for r in rules:
+        if r == "borda_full":
+            continue
+        diffs = [alt - cur for cur, alt in pairs[r]]
+        n = len(diffs)
+        if n < 2:
+            continue
+        mean = sum(diffs) / n
+        var = sum((x - mean) ** 2 for x in diffs) / (n - 1)
+        se = math.sqrt(var / n)
+        z = mean / se if se else 0.0
+        gain = mean / 6.0
+        if z >= SIGNIFICANCE_Z_THRESHOLD and gain > 0:
+            verdict = "显著优于当前"
+        elif z <= -SIGNIFICANCE_Z_THRESHOLD:
+            verdict = "显著劣于当前"
+        elif abs(z) >= 2.0:
+            verdict = "边缘（可能是噪声）"
+        else:
+            verdict = "与当前无异"
+        result.append(
+            {
+                "rule": r,
+                "label": VOTE_RULE_LABELS[r],
+                "n": n,
+                "gain": gain,
+                "z": z,
+                "verdict": verdict,
+            }
+        )
+    return result
+
+
 def get_recent_reviews(conn: sqlite3.Connection, limit: int = 20) -> List[sqlite3.Row]:
     return conn.execute(
         """
@@ -2983,6 +3539,105 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
             f"  - {label}: 命中={float(sig['avg_hit']):.3f} "
             f"超额={float(sig['excess']):+.3f} z={float(sig['z']):+.2f} {sig['verdict']}"
         )
+
+    diag = mining_diagnostics(conn)
+    print(f"\n规律挖掘诊断 (walk-forward 选参验证, 需 z >= {MINED_SELECTION_Z:g}):")
+    if not diag:
+        print("  暂无挖掘记录")
+    else:
+        print(
+            f"  折数={diag.get('folds', 0)} 候选={diag.get('candidates', '--')} "
+            f"评估期数={diag.get('eval_issues', '--')} "
+            f"| 选中命中率={float(diag.get('final_rate', 0) or 0) * 100:.2f}% "
+            f"默认={float(diag.get('baseline_rate', 0) or 0) * 100:.2f}%"
+        )
+        print(
+            f"  样本外平均增益={float(diag.get('mean_oos_gain', 0) or 0):+.4f} "
+            f"z={float(diag.get('z', 0) or 0):+.2f} | {diag.get('verdict', '--')}"
+        )
+
+    ens_diag = ensemble_integration_diagnostics(conn)
+    print(f"\n组合策略集成增益诊断 (配对检验, 需 |z| >= {SIGNIFICANCE_Z_THRESHOLD:g}):")
+    if not ens_diag:
+        print("  暂无组合策略复盘数据")
+    else:
+        for d in ens_diag:
+            print(
+                f"  - {d['label']}: 期数={d['count']} 相对成员均值={float(d['gain']):+.4f} "
+                f"z={float(d['z']):+.2f} {d['verdict']}"
+            )
+
+    meta_diag = meta_ensemble_diagnostics(conn)
+    print(f"\n自适应元集成诊断 (配对检验, 需 |z| >= {SIGNIFICANCE_Z_THRESHOLD:g}):")
+    if not meta_diag:
+        print("  暂无元集成复盘数据")
+    else:
+        v3s = meta_diag["v3_vs_v2"]
+        ads = meta_diag["adaptive_vs_base"]
+        print(
+            f"  - v3 vs v2 (第6专家增益): 期数={v3s['n']} 增益={float(v3s['gain']):+.4f} "
+            f"z={float(v3s['z']):+.2f} {meta_diag['v3_verdict']}"
+        )
+        print(
+            f"  - 自适应专家 vs 基础4专家均值: 期数={ads['n']} 增益={float(ads['gain']):+.4f} "
+            f"z={float(ads['z']):+.2f} {meta_diag['adaptive_verdict']}"
+        )
+
+    coh_diag = coherence_structure_diagnostics(conn)
+    print("\n一致性自适应结构诊断 (当期 picks 重建, 无前视):")
+    if not coh_diag:
+        print("  暂无一致性自适应复盘数据")
+    else:
+        weights = coh_diag["weights"]
+        detail = " ".join(
+            f"{STRATEGY_LABELS.get(s, s)}={float(weights[s]):.3f}" for s in ADAPTIVE_EXPERT_IDS
+        )
+        print(f"  期数={coh_diag['issues']} 方向={coh_diag['direction']} (奖励从众) | 平均权重: {detail}")
+        print(f"  结构检验(analyze_coherence.py): {coh_diag['verdict']}")
+
+    cold_diag = cold_rebound_diagnostics(conn)
+    print("\n冷号回补假设诊断 (中奖号遗漏排名, 0=最冷/48=最热, 无前视):")
+    if not cold_diag:
+        print("  暂无足够开奖数据")
+    else:
+        print(
+            f"  期数={cold_diag['issues']} 平均排名={float(cold_diag['mean_rank']):.2f} "
+            f"随机期望={cold_diag['null_rank']:.1f} z={float(cold_diag['z']):+.2f} "
+            f"| {cold_diag['verdict']}"
+        )
+
+    mom_diag = momentum_diagnostics(conn)
+    print("\n近期动量假设诊断 (中奖号动量排名, 0=最热/48=最冷, 无前视):")
+    if not mom_diag:
+        print("  暂无足够开奖数据")
+    else:
+        print(
+            f"  期数={mom_diag['issues']} 平均排名={float(mom_diag['mean_rank']):.2f} "
+            f"随机期望={mom_diag['null_rank']:.1f} z={float(mom_diag['z']):+.2f} "
+            f"| {mom_diag['verdict']}"
+        )
+
+    hot_diag = hot_diagnostics(conn)
+    print("\n热号假设诊断 (中奖号窗口频率排名, 0=最热/48=最冷, 无前视):")
+    if not hot_diag:
+        print("  暂无足够开奖数据")
+    else:
+        print(
+            f"  期数={hot_diag['issues']} 平均排名={float(hot_diag['mean_rank']):.2f} "
+            f"随机期望={hot_diag['null_rank']:.1f} z={float(hot_diag['z']):+.2f} "
+            f"| {hot_diag['verdict']}"
+        )
+
+    vote_diag = vote_aggregation_diagnostics(conn)
+    print(f"\n集成投票聚合诊断 (配对检验, 需 |z| >= {SIGNIFICANCE_Z_THRESHOLD:g}):")
+    if not vote_diag:
+        print("  暂无足够开奖数据")
+    else:
+        for d in vote_diag:
+            print(
+                f"  - {d['label']}: 期数={d['n']} 相对当前={float(d['gain']):+.4f} "
+                f"z={float(d['z']):+.2f} {d['verdict']}"
+            )
 
 
 def refresh_after_sync(
