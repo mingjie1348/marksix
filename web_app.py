@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 from marksix_local import (
     CSV_PATH_DEFAULT,
     DB_PATH_DEFAULT,
+    FRESHNESS_MAX_CHECK_AGE_SECONDS,
     LOTTERY_HK_URL_DEFAULT,
     MARKSIX6_URL_DEFAULT,
     MINED_SELECTION_Z,
@@ -26,6 +27,7 @@ from marksix_local import (
     SIGNIFICANCE_Z_THRESHOLD,
     STRATEGY_LABELS,
     THIRD_PARTY_MAX_PAGES_DEFAULT,
+    assess_freshness,
     build_parser,
     coherence_structure_diagnostics,
     cold_rebound_diagnostics,
@@ -42,6 +44,7 @@ from marksix_local import (
     get_reviewed_runs_for_issue,
     get_review_stats,
     get_sync_state,
+    record_freshness_state,
     recover_latest_issue,
     mining_diagnostics,
     momentum_diagnostics,
@@ -113,6 +116,95 @@ class AutoSyncManager:
 
 
 AUTO_SYNC = AutoSyncManager()
+
+# Background freshness detection runs without page visits, so an idle server
+# still notices lapsed syncs and stale draws.
+DEFAULT_FRESHNESS_INTERVAL = 600.0
+
+
+class FreshnessMonitor:
+    """Periodic local freshness checks with automatic stale-data recovery."""
+
+    def __init__(
+        self,
+        db_path: str,
+        interval: float,
+        auto_sync: AutoSyncManager,
+        sync_cooldown: float,
+        *,
+        sync_enabled: bool = True,
+    ) -> None:
+        self.db_path = db_path
+        self.interval = max(1.0, interval)
+        self.auto_sync = auto_sync
+        self.sync_cooldown = sync_cooldown
+        self.sync_enabled = sync_enabled
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._checks = 0
+        self._sync_triggered = 0
+        self._last_status = ""
+        self._last_report: dict = {}
+        self._last_error = ""
+
+    def check_once(self) -> dict:
+        if not Path(self.db_path).is_file():
+            return {"status": "unknown", "reasons": ["no_database"]}
+        with closing(connect_db(self.db_path)) as conn:
+            report = assess_freshness(conn)
+            record_freshness_state(conn, report)
+        status = str(report["status"])
+        with self._lock:
+            self._checks += 1
+            self._last_status = status
+            self._last_report = dict(report)
+            self._last_error = ""
+        if status == "stale" and self.sync_enabled:
+            self.auto_sync.maybe_sync(
+                self.db_path, build_sync_args(self.db_path), self.sync_cooldown
+            )
+            with self._lock:
+                self._sync_triggered += 1
+        return report
+
+    def _loop(self) -> None:
+        # Detect immediately on startup instead of waiting a whole interval.
+        while not self._stop.is_set():
+            try:
+                self.check_once()
+            except Exception as exc:  # monitor failures must not kill the server
+                with self._lock:
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                print(f"[freshness] check failed: {exc}", file=sys.stderr, flush=True)
+            if self._stop.wait(self.interval):
+                break
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="freshness-monitor", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "checks": self._checks,
+                "sync_triggered": self._sync_triggered,
+                "last_status": self._last_status,
+                "last_error": self._last_error,
+                "interval": self.interval,
+                "running": self._thread is not None and self._thread.is_alive(),
+            }
 
 
 def build_sync_args(db_path: str) -> argparse.Namespace:
@@ -763,9 +855,35 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
             + "</div>"
         )
 
-        freshness_html = ""
+        # Freshness is recomputed on every render, so the badge always reflects
+        # the real state even if no request-triggered sync has run recently.
+        freshness_report = assess_freshness(conn)
+        freshness_status = str(freshness_report["status"])
+        reason_labels = {
+            "draw_overdue": "开奖数据滞后",
+            "check_overdue": f"检测信号超过 {FRESHNESS_MAX_CHECK_AGE_SECONDS / 3600:.0f} 小时",
+            "no_check_signal": "尚无同步/检查记录",
+            "no_draws": "暂无开奖数据",
+            "invalid_draw_date": "开奖日期异常",
+        }
+        reasons = [str(r) for r in freshness_report["reasons"]]
+        if freshness_status == "fresh":
+            status_badge = "<span class='badge badge-teal'>数据新鲜</span>"
+            draw_age = freshness_report["draw_age_days"]
+            status_hint = (
+                f"距最近开奖 {draw_age:.1f} 天"
+                if isinstance(draw_age, (int, float))
+                else ""
+            )
+        elif freshness_status == "stale":
+            status_badge = "<span class='badge badge-amber'>待更新</span>"
+            status_hint = "、".join(reason_labels.get(r, r) for r in reasons)
+        else:
+            status_badge = "<span class='badge'>暂无数据</span>"
+            status_hint = "、".join(reason_labels.get(r, r) for r in reasons)
+
+        freshness_parts = []
         if sync_state:
-            freshness_parts = []
             if sync_state.get("last_sync_at"):
                 freshness_parts.append(
                     f"最近同步: {html.escape(sync_state['last_sync_at'])} "
@@ -785,12 +903,16 @@ def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) 
                     f"{html.escape(display_issue(sync_state.get('last_rollback_issue', '--')))}"
                     ")"
                 )
-            if freshness_parts:
-                freshness_html = (
-                    "<div class='muted' style='margin:-8px 0 14px'>数据更新："
-                    + " ｜ ".join(freshness_parts)
-                    + "</div>"
-                )
+        display_parts = ([status_hint] if status_hint else []) + freshness_parts
+        if not display_parts:
+            display_parts = ["暂无同步记录"]
+        freshness_html = (
+            "<div class='muted' style='margin:-8px 0 14px'>"
+            + status_badge
+            + " 数据更新："
+            + " ｜ ".join(display_parts)
+            + "</div>"
+        )
 
         picker_html = _issue_picker(
             issues,
@@ -1526,6 +1648,7 @@ class Handler(BaseHTTPRequestHandler):
     db_path = DB_PATH_DEFAULT
     auto_sync_enabled = True
     sync_cooldown = DEFAULT_SYNC_COOLDOWN
+    freshness_monitor: FreshnessMonitor | None = None
 
     def _maybe_auto_sync(self) -> None:
         if not self.auto_sync_enabled or not Path(self.db_path).is_file():
@@ -1565,6 +1688,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/assessment":
             self._send_html(render_assessment())
+            return
+        if parsed.path == "/api/freshness":
+            if not Path(self.db_path).is_file():
+                self._send_json(503, {"status": "error"})
+                return
+            try:
+                with closing(connect_db(self.db_path)) as conn:
+                    payload = assess_freshness(conn)
+            except sqlite3.Error:
+                self._send_json(503, {"status": "error"})
+                return
+            monitor = self.freshness_monitor
+            if monitor is not None:
+                payload["monitor"] = monitor.snapshot()
+            self._send_json(200, payload)
             return
         if parsed.path == "/healthz":
             if not Path(self.db_path).is_file():
@@ -1619,6 +1757,17 @@ def main() -> None:
         default=DEFAULT_SYNC_COOLDOWN,
         help=f"Minimum seconds between visit-triggered syncs (default: {DEFAULT_SYNC_COOLDOWN:g})",
     )
+    parser.add_argument(
+        "--freshness-interval",
+        type=float,
+        default=DEFAULT_FRESHNESS_INTERVAL,
+        help=f"Seconds between background freshness checks (default: {DEFAULT_FRESHNESS_INTERVAL:g})",
+    )
+    parser.add_argument(
+        "--no-freshness-monitor",
+        action="store_true",
+        help="Disable background freshness detection (page status badge still works)",
+    )
     args = parser.parse_args()
 
     if args.export:
@@ -1629,14 +1778,29 @@ def main() -> None:
     Handler.db_path = args.db
     Handler.auto_sync_enabled = not args.no_auto_sync
     Handler.sync_cooldown = max(0.0, args.sync_cooldown)
+    monitor = FreshnessMonitor(
+        args.db,
+        args.freshness_interval,
+        AUTO_SYNC,
+        Handler.sync_cooldown,
+        sync_enabled=Handler.auto_sync_enabled,
+    )
+    Handler.freshness_monitor = monitor
+    if not args.no_freshness_monitor:
+        monitor.start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     sync_note = "on" if Handler.auto_sync_enabled else "off"
-    print(f"Web running: http://{args.host}:{args.port} (auto-sync: {sync_note})")
+    freshness_note = "off" if args.no_freshness_monitor else f"{monitor.interval:g}s"
+    print(
+        f"Web running: http://{args.host}:{args.port} "
+        f"(auto-sync: {sync_note}, freshness: {freshness_note})"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        monitor.stop()
         server.server_close()
 
 

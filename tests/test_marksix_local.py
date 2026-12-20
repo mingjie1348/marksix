@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stdout
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -728,6 +728,157 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("最近同步", html)
         self.assertIn("最近检查", html)
         self.assertIn("marksix6_api", html)
+
+    def test_assess_freshness_reports_fresh_with_recent_check(self) -> None:
+        self.add_draws(1, 25)
+        marksix.record_sync_state(self.conn, "marksix6_api", "marksix6-url", "26/025")
+        report = marksix.assess_freshness(
+            self.conn, now=datetime(2026, 1, 26, tzinfo=timezone.utc)
+        )
+        self.assertEqual(report["status"], "fresh")
+        self.assertEqual(report["reasons"], [])
+        self.assertEqual(report["latest_issue"], "26/025")
+        self.assertEqual(report["latest_draw_date"], "2026-01-25")
+        self.assertAlmostEqual(float(report["draw_age_days"]), 1.0)
+        self.assertEqual(report["next_issue"], "26/026")
+        self.assertEqual(report["checked_at"], marksix.get_sync_state(self.conn)["last_sync_at"])
+
+    def test_assess_freshness_flags_overdue_draw_and_check(self) -> None:
+        self.add_draws(1, 25)
+        marksix.set_model_state(self.conn, "last_sync_at", "2026-01-25T00:00:00+00:00")
+        self.conn.commit()
+        report = marksix.assess_freshness(
+            self.conn, now=datetime(2026, 2, 25, tzinfo=timezone.utc)
+        )
+        self.assertEqual(report["status"], "stale")
+        self.assertIn("draw_overdue", report["reasons"])
+        self.assertIn("check_overdue", report["reasons"])
+        self.assertGreater(float(report["draw_age_days"]), 4.0)
+        self.assertGreater(float(report["check_age_seconds"]), 24 * 3600.0)
+
+    def test_assess_freshness_unknown_without_draws(self) -> None:
+        report = marksix.assess_freshness(self.conn)
+        self.assertEqual(report["status"], "unknown")
+        self.assertIn("no_draws", report["reasons"])
+        self.assertIn("no_check_signal", report["reasons"])
+        self.assertEqual(report["latest_issue"], "")
+        self.assertIsNone(report["draw_age_days"])
+
+    def test_assess_freshness_stale_without_check_signal(self) -> None:
+        self.add_draws(1, 25)
+        report = marksix.assess_freshness(
+            self.conn, now=datetime(2026, 1, 26, tzinfo=timezone.utc)
+        )
+        self.assertEqual(report["status"], "stale")
+        self.assertEqual(report["reasons"], ["no_check_signal"])
+        self.assertEqual(report["checked_at"], "")
+
+    def test_record_freshness_state_persists_verdict(self) -> None:
+        self.add_draws(1, 25)
+        report = marksix.assess_freshness(
+            self.conn, now=datetime(2026, 2, 25, tzinfo=timezone.utc)
+        )
+        marksix.record_freshness_state(self.conn, report)
+        state = marksix.get_freshness_state(self.conn)
+        self.assertEqual(state["freshness_status"], "stale")
+        self.assertIn("draw_overdue", state["freshness_reason"])
+        self.assertEqual(state["freshness_latest_issue"], "26/025")
+        self.assertTrue(state["freshness_checked_at"])
+
+    def test_home_render_shows_freshness_status_badge(self) -> None:
+        self.add_draws(1, 25)
+        marksix.record_sync_state(self.conn, "marksix6_api", "marksix6-url", "26/025")
+        stale_html = web_app.render_home(self.db_path)
+        self.assertIn("badge badge-amber", stale_html)
+        self.assertIn("待更新", stale_html)
+        self.assertIn("开奖数据滞后", stale_html)
+
+        today = date.today().isoformat()
+        marksix.sync_from_records(
+            self.conn, [self.make_draw("26/026", today)], source="test"
+        )
+        fresh_html = web_app.render_home(self.db_path)
+        self.assertIn("badge badge-teal", fresh_html)
+        self.assertIn("数据新鲜", fresh_html)
+        self.assertIn("距最近开奖", fresh_html)
+        self.assertNotIn("待更新", fresh_html)
+
+    def test_freshness_monitor_records_and_triggers_sync_when_stale(self) -> None:
+        self.add_draws(1, 25)
+        marksix.record_sync_state(self.conn, "marksix6_api", "marksix6-url", "26/025")
+        self._reset_auto_sync()
+        monitor = web_app.FreshnessMonitor(
+            self.db_path, 600.0, web_app.AUTO_SYNC, 300.0, sync_enabled=True
+        )
+        calls = []
+        with patch.object(web_app, "sync_latest_once", side_effect=lambda conn, args: calls.append(1)):
+            report = monitor.check_once()
+        self.assertEqual(report["status"], "stale")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(monitor.snapshot()["last_status"], "stale")
+        self.assertEqual(monitor.snapshot()["sync_triggered"], 1)
+        self.assertEqual(marksix.get_freshness_state(self.conn)["freshness_status"], "stale")
+
+    def test_freshness_monitor_respects_disabled_sync(self) -> None:
+        self.add_draws(1, 25)
+        self._reset_auto_sync()
+        monitor = web_app.FreshnessMonitor(
+            self.db_path, 600.0, web_app.AUTO_SYNC, 300.0, sync_enabled=False
+        )
+        with patch.object(web_app, "sync_latest_once") as sync:
+            monitor.check_once()
+        sync.assert_not_called()
+        self.assertEqual(monitor.snapshot()["sync_triggered"], 0)
+
+    def test_freshness_endpoint_reports_status_and_monitor(self) -> None:
+        self.add_draws(1, 25)
+        marksix.record_sync_state(self.conn, "marksix6_api", "marksix6-url", "26/025")
+        monitor = web_app.FreshnessMonitor(
+            self.db_path, 600.0, web_app.AUTO_SYNC, 300.0, sync_enabled=False
+        )
+        monitor.check_once()
+
+        class QuietHandler(web_app.Handler):
+            db_path = self.db_path
+            freshness_monitor = monitor
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        server = web_app.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/freshness", timeout=3) as response:
+                self.assertEqual(response.status, 200)
+                payload = json.loads(response.read())
+            self.assertEqual(payload["status"], "stale")
+            self.assertEqual(payload["latest_issue"], "26/025")
+            self.assertEqual(payload["monitor"]["checks"], 1)
+            self.assertIn("max_draw_age_days", payload)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_parser_supports_freshness_command(self) -> None:
+        parser = marksix.build_parser()
+        args = parser.parse_args(["freshness", "--strict", "--no-record"])
+        self.assertEqual(args.command, "freshness")
+        self.assertTrue(args.strict)
+        self.assertTrue(args.no_record)
+        self.assertEqual(args.func, marksix.cmd_freshness)
+
+    def test_freshness_cli_strict_fails_on_missing_data(self) -> None:
+        empty_path = str(Path(self.temp_dir.name) / "empty.db")
+        conn = marksix.connect_db(empty_path)
+        marksix.init_db(conn)
+        conn.close()
+        args = SimpleNamespace(db=empty_path, strict=True, no_record=True)
+        with redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(RuntimeError):
+                marksix.cmd_freshness(args)
+        self.assertIn('"status": "unknown"', output.getvalue())
 
     def test_parser_supports_latest_and_watch(self) -> None:
         parser = marksix.build_parser()

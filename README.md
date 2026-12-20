@@ -128,12 +128,17 @@ python3 web_app.py --host 127.0.0.1 --port 8081
 - `http://127.0.0.1:8081/review?issue=26/022`（按期查看预测与准确率）
 - `http://127.0.0.1:8081/history`（历史开奖分页与特别号统计）
 - `http://127.0.0.1:8081/assessment`（外部特征可行性评估报告，位于导航"历史开奖"之后）
+- `http://127.0.0.1:8081/api/freshness`（数据新鲜度 JSON：状态、判定理由、期号年龄与后台监控快照）
 
 **访问时自动同步（默认开启）**：浏览器打开预测/复盘/历史页面时，Web 服务会先尝试按 `latest` 模式拉取最新开奖、复盘并生成下一期预测，然后渲染页面；因此刷新页面即可看到最新数据，无需手动执行 `sync`。为避免频繁刷新反复打网络，同步默认有 300 秒冷却期，且有并发锁保证同时只进行一次同步。数据源暂时不可达时，同步失败只会写入服务日志，页面仍正常展示库中已有数据（降级只读）。首页会显示最近同步与最近检查时间。
 
 **同步失败自动回滚（默认开启）**：任何在线同步失败（`sync --source latest`、`watch`、访问触发的自动同步）都会先执行 `recover_latest_issue`，以打包 `Mark_Six.csv` 与数据库中较新的一期为准：若数据库落后则从 CSV 补齐并重算下期预测，之后才向外抛出失败。因此首页默认期号不会因为一次网络故障而倒退。CI 的 Pages 构建在同步失败分支还会幂等执行一次 `rollback --csv Mark_Six.csv` 作为第二道保险。回滚会写入 `last_rollback_at/issue/source/reason` 状态，首页「数据更新」行会显示最近回滚的期号与来源；也可手动执行 `python3 marksix_local.py rollback --csv Mark_Six.csv`。
 
-如需关闭自动同步或调整冷却时间：
+**数据新鲜度检测（默认开启）**：`assess_freshness()` 是纯读判定，每次首页渲染与后台检测都会重算，不依赖缓存状态。两个独立信号——最新开奖距今超过 4 天（`draw_overdue`）、上次同步/检查距今超过 24 小时（`check_overdue` 或 `no_check_signal`）——任一命中即判 `stale`；无开奖数据为 `unknown`，否则 `fresh`。首页「数据更新」行会显示状态徽标（数据新鲜 / 待更新 / 暂无数据）与判定理由、距最近开奖天数。
+
+Web 服务另有一个后台守护线程，启动即检测一次、之后每 600 秒检测一次，**不依赖页面访问**：判定为 `stale` 时会触发一次受冷却期约束的在线同步（与访问触发共用同一并发锁），因此长时间无人访问也能保持数据新鲜。检测结果写入 `freshness_status/checked_at/reason/latest_issue` 状态，可通过 `/api/freshness` 只读端点（含监控线程 `checks`、`sync_triggered`、`running` 快照）或 `python3 marksix_local.py --db marksix_local.db freshness --strict` 供外部监控使用；`--strict` 在 `stale`/`unknown` 时返回非零。静态导出同样按当时数据渲染状态徽标。
+
+如需关闭自动同步、调整冷却时间或调整检测周期：
 
 ```bash
 # 关闭访问时同步（恢复纯只读；数据更新靠 sync / watch）
@@ -141,7 +146,15 @@ python3 web_app.py --no-auto-sync
 
 # 自定义冷却时间（秒）
 python3 web_app.py --sync-cooldown 60
+
+# 关闭后台检测（首页状态徽标仍按每次渲染实时判定）
+python3 web_app.py --no-freshness-monitor
+
+# 自定义后台检测周期（秒）
+python3 web_app.py --freshness-interval 300
 ```
+
+`--no-auto-sync` 时后台线程仍做本地检测，但不会发起网络同步。
 
 页面本身不提供写操作，预测/复盘只在自动同步成功时由同步流程生成。静态导出（`--export`）不受此开关影响，始终为静态快照。
 
@@ -198,7 +211,7 @@ curl --fail http://127.0.0.1:8081/healthz
 - 默认只绑定 `127.0.0.1:8081`；需要直接对外监听时设置 `MARKSIX_WEB_BIND=0.0.0.0`
 - SQLite 保存在名为 `marksix-data` 的 Docker 卷中，镜像升级不会覆盖历史数据
 - 容器以非 root 用户运行，启用只读根文件系统、丢弃 Linux capabilities 和 `no-new-privileges`
-- `/healthz` 会检查数据库文件与连接，正常返回 `200 {"status":"ok"}`，异常返回 `503`
+- `/healthz` 会检查数据库文件与连接，正常返回 `200 {"status":"ok"}`，异常返回 `503`；`/api/freshness` 返回当前新鲜度判定，即使 `stale` 也是 200（属状态信息而非健康故障）
 
 GitHub Actions 工作流：
 

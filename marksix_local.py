@@ -43,6 +43,18 @@ MINED_FOLDS = 3
 MINED_SELECTION_Z = 2.73  # same Bonferroni-aligned gate as strategy significance
 REFRESH_REQUIRED_KEY = "refresh_required_v1"
 SCHEMA_VERSION = 2
+# Freshness detection: Mark Six draws happen roughly every 2-3 days, so a
+# newest draw older than 4 days means the dataset has fallen behind (the
+# GitHub dataset fallback can lag by up to a day). A missing/lapsed check
+# signal means the automatic sync loop is no longer running.
+FRESHNESS_MAX_DRAW_AGE_DAYS = 4.0
+FRESHNESS_MAX_CHECK_AGE_SECONDS = 24 * 3600.0
+FRESHNESS_STATE_KEYS = (
+    "freshness_status",
+    "freshness_checked_at",
+    "freshness_reason",
+    "freshness_latest_issue",
+)
 ALL_NUMBERS = list(range(1, 50))
 ADAPTIVE_STRATEGY_ID = "coherence_adaptive_v3"
 ADAPTIVE_ENSEMBLE_STRATEGY_ID = "ensemble_v3"
@@ -737,6 +749,138 @@ def get_sync_state(conn: sqlite3.Connection) -> Dict[str, str]:
     ] + list(ROLLBACK_STATE_KEYS)
     return {key: value for key in keys if (value := get_model_state(conn, key)) is not None}
 
+
+
+def _parse_state_time(value: object) -> Optional[datetime]:
+    """Parse an ISO-8601 state timestamp into an aware UTC datetime."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def assess_freshness(
+    conn: sqlite3.Connection,
+    *,
+    now: Optional[datetime] = None,
+    max_draw_age_days: float = FRESHNESS_MAX_DRAW_AGE_DAYS,
+    max_check_age_seconds: float = FRESHNESS_MAX_CHECK_AGE_SECONDS,
+) -> Dict[str, object]:
+    """Evaluate whether local draws and the sync loop are still fresh.
+
+    Pure read: never mutates the database, so every page render and monitor
+    tick sees the real current state. Two independent signals are checked:
+      * newest draw older than ``max_draw_age_days`` -> data is behind;
+      * last sync/check older than ``max_check_age_seconds`` -> the automatic
+        freshness loop is no longer running.
+    """
+    reference = now or datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    reference = reference.astimezone(timezone.utc)
+    state = get_sync_state(conn)
+    latest = get_latest_draw(conn)
+    reasons: List[str] = []
+    status = "fresh"
+
+    latest_issue = str(latest["issue_no"]) if latest else ""
+    latest_draw_date = str(latest["draw_date"]) if latest else ""
+    draw_dt: Optional[datetime] = None
+    draw_age_days: Optional[float] = None
+    if latest_draw_date:
+        normalized = _parse_date(latest_draw_date)
+        if normalized:
+            draw_dt = datetime.strptime(normalized, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    if latest is None:
+        status = "unknown"
+        reasons.append("no_draws")
+    elif draw_dt is None:
+        status = "unknown"
+        reasons.append("invalid_draw_date")
+    else:
+        draw_age_days = max(0.0, (reference - draw_dt).total_seconds() / 86400.0)
+        if draw_age_days > max_draw_age_days:
+            status = "stale"
+            reasons.append("draw_overdue")
+
+    checked_at = ""
+    check_age_seconds: Optional[float] = None
+    candidates = [state.get(k) for k in ("last_sync_at", "last_check_at")]
+    usable = [
+        (str(text), dt)
+        for text in candidates
+        if str(text or "").strip()
+        if (dt := _parse_state_time(text)) is not None
+    ]
+    if usable:
+        checked_at, checked_dt = max(usable, key=lambda item: item[1])
+        check_age_seconds = max(0.0, (reference - checked_dt).total_seconds())
+        if check_age_seconds > max_check_age_seconds:
+            status = "stale"
+            reasons.append("check_overdue")
+    else:
+        if status != "unknown":
+            status = "stale"
+        reasons.append("no_check_signal")
+
+    return {
+        "status": status,
+        "reasons": reasons,
+        "latest_issue": latest_issue,
+        "latest_draw_date": latest_draw_date,
+        "draw_age_days": draw_age_days,
+        "checked_at": checked_at,
+        "check_age_seconds": check_age_seconds,
+        "sync_at": str(state.get("last_sync_at") or ""),
+        "rollback_at": str(state.get("last_rollback_at") or ""),
+        "next_issue": next_issue(latest_issue, latest_draw_date) if latest_issue else "",
+        "max_draw_age_days": max_draw_age_days,
+        "max_check_age_seconds": max_check_age_seconds,
+    }
+
+
+def record_freshness_state(conn: sqlite3.Connection, report: Dict[str, object]) -> None:
+    """Persist the latest freshness verdict for external monitors and logs."""
+    reasons = report.get("reasons") or []
+    values = (
+        str(report.get("status") or "unknown"),
+        utc_now(),
+        ",".join(str(r) for r in reasons),
+        str(report.get("latest_issue") or ""),
+    )
+    for key, value in zip(FRESHNESS_STATE_KEYS, values):
+        set_model_state(conn, key, value)
+    conn.commit()
+
+
+def get_freshness_state(conn: sqlite3.Connection) -> Dict[str, str]:
+    return {
+        key: value
+        for key in FRESHNESS_STATE_KEYS
+        if (value := get_model_state(conn, key)) is not None
+    }
+
+
+def cmd_freshness(args: argparse.Namespace) -> None:
+    if not Path(args.db).exists():
+        raise FileNotFoundError(f"Database not found: {args.db}")
+    conn = connect_db(args.db)
+    try:
+        report = assess_freshness(conn)
+        if not args.no_record:
+            record_freshness_state(conn, report)
+    finally:
+        conn.close()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.strict and report["status"] != "fresh":
+        detail = ",".join(str(r) for r in report["reasons"])
+        raise RuntimeError(f"Data freshness check failed: {report['status']} ({detail})")
 
 
 def _pick(row: Dict[str, str], keys: Sequence[str]) -> str:
@@ -4423,6 +4567,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_restore.add_argument("--input", required=True, help="Backup file path")
     p_restore.add_argument("--force", action="store_true", help="Overwrite an existing target database")
     p_restore.set_defaults(func=cmd_restore)
+
+    p_freshness = sub.add_parser("freshness", help="Report data freshness (newest draw age and sync/check liveness)")
+    p_freshness.add_argument("--strict", action="store_true", help="Exit non-zero when data is stale or unknown")
+    p_freshness.add_argument("--no-record", action="store_true", help="Do not persist the verdict to model_state")
+    p_freshness.set_defaults(func=cmd_freshness)
 
     p_check = sub.add_parser("check", help="Check integrity, foreign keys, and record invariants")
     p_check.set_defaults(func=cmd_check)
