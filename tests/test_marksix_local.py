@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import math
+import os
 import re
 import sqlite3
 import tempfile
@@ -302,6 +303,53 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0].issue_no, "26/133")
         self.assertEqual(records[0].special_number, 43)
+
+    def _github_dataset_payload(self) -> bytes:
+        csv_text = (
+            "issue,date,n1,n2,n3,n4,n5,n6,special\n"
+            "2026133,2026-12-17,44,9,42,37,46,35,43\n"
+        )
+        payload = {
+            "content": base64.b64encode(csv_text.encode("utf-8")).decode("ascii"),
+            "encoding": "base64",
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    def test_fetch_github_dataset_records_uses_actions_token(self) -> None:
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "ci-token", "GH_TOKEN": ""}):
+            with patch.object(marksix, "urlopen") as fake_urlopen:
+                resp = fake_urlopen.return_value.__enter__.return_value
+                resp.read.return_value = self._github_dataset_payload()
+                marksix.fetch_github_dataset_records("https://api.github.test/dataset")
+        req = fake_urlopen.call_args.args[0]
+        self.assertEqual(req.get_header("Authorization"), "Bearer ci-token")
+
+    def test_fetch_github_dataset_records_works_without_token(self) -> None:
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "", "GH_TOKEN": ""}):
+            with patch.object(marksix, "urlopen") as fake_urlopen:
+                resp = fake_urlopen.return_value.__enter__.return_value
+                resp.read.return_value = self._github_dataset_payload()
+                records = marksix.fetch_github_dataset_records("https://api.github.test/dataset")
+        req = fake_urlopen.call_args.args[0]
+        self.assertNotIn("Authorization", req.headers)
+        self.assertEqual(records[0].issue_no, "26/133")
+
+    def test_bundled_csv_reaches_newest_issue(self) -> None:
+        records = marksix.parse_draw_csv(str(Path(marksix.SCRIPT_DIR) / "Mark_Six.csv"))
+        self.assertEqual(len({r.issue_no for r in records}), len(records))
+        newest = max(records, key=lambda r: marksix.issue_sort_key(r.issue_no) or -1)
+        self.assertGreaterEqual(
+            marksix.issue_sort_key(newest.issue_no) or -1,
+            marksix.issue_sort_key("26/133") or -1,
+        )
+        self.assertEqual(len(newest.numbers), 6)
+        self.assertTrue(1 <= newest.special_number <= 49)
+
+    def test_pages_workflow_supplies_token_for_latest_sync(self) -> None:
+        text = (Path(marksix.SCRIPT_DIR) / ".github/workflows/pages.yml").read_text(encoding="utf-8")
+        step = text.split("- name: Build database and full backtest", 1)[1].split("- name:", 1)[0]
+        self.assertIn('GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"', step)
+        self.assertIn("sync --source latest", step)
 
     def test_latest_source_uses_github_dataset_when_others_fail(self) -> None:
         self.add_draws(1, 25)

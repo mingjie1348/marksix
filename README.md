@@ -92,6 +92,7 @@ GitHub 公开数据集默认地址（境内网络可用）：
 - `latest`：优先检查 Marksix6 与官方最新数据；若最新源存在断档，自动回退到 Lottery.hk 最近一年历史，再回退自定义第三方源，最后通过 GitHub 公开数据集兜底，适合持续更新
 - 境内网络若无法直连 Marksix6 / 赛马会 / Lottery.hk（TLS 阻断），`latest` 会自动落到 GitHub 数据集；该数据集每日更新，开奖后最多延迟约 1 天入库
 - 可用 `--github-dataset-url` 覆盖数据集地址，传空字符串 `--github-dataset-url ""` 可关闭该兜底源
+- GitHub API 匿名请求限流为 60 次/小时且 CI 共享出口 IP，容易返回 403；设置 `GITHUB_TOKEN`（或 `GH_TOKEN`）环境变量后会自动带 `Authorization` 请求头（Pages 工作流已内置该令牌），限流提高到 5000 次/小时。同步失败时构建回退到随仓库打包的 `Mark_Six.csv`，该文件已跟进到数据集当期最新期号，保证首页默认显示最新一期
 - `watch`：固定使用 `latest` 模式定时轮询，默认每 300 秒检查一次；没有新期时不会重复生成预测
 - 默认开启连续性检查：发现期号断档会直接失败并提示缺失期号样例（避免静默漏数据）
 - 如你确认数据源不完整但仍想继续更新，可加 `--no-require-continuity`

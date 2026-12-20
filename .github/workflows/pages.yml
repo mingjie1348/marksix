@@ -52,6 +52,10 @@ jobs:
 
       - name: Build database and full backtest
         shell: bash
+        env:
+          # The GitHub dataset fallback is anonymous-rate-limited to 60/h;
+          # the Actions token raises it to 5000/h so CI can reach the newest draw.
+          GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
         run: |
           set -euo pipefail
           if [ -f /tmp/marksix-pages.db ]; then

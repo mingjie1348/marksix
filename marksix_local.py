@@ -1121,13 +1121,17 @@ def fetch_github_dataset_records(api_url: str) -> List[DrawRecord]:
     ``api.github.com`` stays reachable from mainland China when the live result
     sites are TLS-blocked. The API returns file content as base64.
     """
-    req = Request(
-        api_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; marksix-local/1.0)",
-            "Accept": "application/vnd.github+json,application/json",
-        },
-    )
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; marksix-local/1.0)",
+        "Accept": "application/vnd.github+json,application/json",
+    }
+    # Anonymous api.github.com requests are limited to 60/hour per IP, and CI
+    # runners share addresses, so the fallback used to fail with HTTP 403.
+    # GITHUB_TOKEN (provided by Actions) raises that ceiling to 5000/hour.
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = Request(api_url, headers=headers)
     with urlopen(req, timeout=25) as resp:
         payload = json.loads(resp.read().decode("utf-8-sig"))
     if not isinstance(payload, dict) or "content" not in payload:
