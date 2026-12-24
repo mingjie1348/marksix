@@ -128,8 +128,9 @@ jobs:
           except Exception:
               pass
           fresh=a is not None and (b is None or a>b)
-          not_behind_live=live is None or (a is not None and a>live)
-          print(("true" if fresh and not_behind_live else "false"), ("true" if not_behind_live else "false"))' "$BEFORE_KEY" "$AFTER_KEY")"
+          data_ok=live is None or (a is not None and a>=live)
+          ahead_of_live=live is None or (a is not None and a>live)
+          print(("true" if fresh and ahead_of_live else "false"), ("true" if data_ok else "false"))' "$BEFORE_KEY" "$AFTER_KEY")"
           read -r HAS_NEW DATA_OK <<< "$HAS_NEW_OUT"
           echo "Issue check: before=${BEFORE_KEY:-none} after=${AFTER_KEY} has_new=${HAS_NEW} data_ok=${DATA_OK}"
           echo "has_new=${HAS_NEW}" >> "$GITHUB_OUTPUT"
