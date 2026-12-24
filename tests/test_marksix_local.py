@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -2417,6 +2418,546 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("12.24%", html)
         self.assertIn("z 值", html)
         self.assertIn("与随机无异", html)
+
+    def test_mc_null_diagnostics_empty(self) -> None:
+        report = marksix.mc_null_diagnostics(self.conn, runs=200, seed=7)
+        self.assertEqual(report["strategies"], [])
+        self.assertEqual(report["runs"], 200)
+        self.assertEqual(report["seed"], 7)
+
+    def test_mc_null_diagnostics_exact_variance_and_reproducibility(self) -> None:
+        self.add_draws(1, 20)
+        now = marksix.utc_now()
+        for seq in range(1, 21):
+            hit = 2 if seq <= 15 else 0
+            self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, ?, 'REVIEWED', ?, ?, 1, ?, 1, ?, 1, ?, 0, ?, ?)
+                """,
+                (
+                    f"26/{seq:03d}",
+                    "hot_v1" if seq <= 20 else "cold_rebound_v1",
+                    hit,
+                    hit / 6,
+                    1 / 6,
+                    1 / 6,
+                    1 / 6,
+                    now,
+                    now,
+                ),
+            )
+        self.conn.commit()
+        report = marksix.mc_null_diagnostics(self.conn, runs=1000, seed=42)
+        repeat = marksix.mc_null_diagnostics(self.conn, runs=1000, seed=42)
+        self.assertEqual(report["engine"], "numpy")
+        self.assertAlmostEqual(float(report["null_mean"]), 36.0 / 49.0, places=9)
+        self.assertAlmostEqual(
+            float(report["null_variance"]),
+            6.0 * (6.0 / 49.0) * (43.0 / 49.0) * (43.0 / 48.0),
+            places=9,
+        )
+        self.assertLess(float(report["null_variance"]), float(report["legacy_variance"]))
+        self.assertAlmostEqual(float(report["z_inflation"]), (48.0 / 43.0) ** 0.5, places=6)
+        self.assertEqual(report["strategies"], repeat["strategies"])
+        sig = {str(s["strategy"]): s for s in report["strategies"]}["hot_v1"]
+        self.assertEqual(sig["count"], 20)
+        self.assertAlmostEqual(float(sig["avg_hit"]), 1.5, places=6)
+        self.assertGreater(float(sig["z_exact"]), float(sig["z_legacy"]))
+        self.assertLess(float(sig["p_one_sided"]), 0.01)
+        self.assertLess(float(sig["p_fwer"]), 0.05)
+        self.assertIn("显著优于随机", str(sig["verdict"]))
+
+    def test_mc_null_diagnostics_fwer_threshold_matches_multiplicity(self) -> None:
+        now = marksix.utc_now()
+        for idx, strategy in enumerate(marksix.STRATEGY_IDS):
+            for seq in range(1, 21):
+                self.conn.execute(
+                    """
+                    INSERT INTO prediction_runs(
+                        issue_no, strategy, status, hit_count, hit_rate,
+                        hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                        hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                    ) VALUES (?, ?, 'REVIEWED', ?, ?, 1, ?, 1, ?, 1, ?, 0, ?, ?)
+                    """,
+                    (
+                        f"26/{seq:03d}",
+                        strategy,
+                        (seq + idx) % 3,
+                        ((seq + idx) % 3) / 6,
+                        1 / 6,
+                        1 / 6,
+                        1 / 6,
+                        now,
+                        now,
+                    ),
+                )
+        self.conn.commit()
+        report = marksix.mc_null_diagnostics(self.conn, runs=1000, seed=11)
+        thresholds = [float(s["p_fwer"]) for s in report["strategies"]]
+        self.assertTrue(all(p > 0.05 for p in thresholds))
+        self.assertTrue(
+            all("与随机无异" in str(s["verdict"]) for s in report["strategies"])
+        )
+        self.assertGreater(float(report["fwer_z_threshold"]), 2.0)
+        self.assertLess(float(report["fwer_z_threshold"]), 3.2)
+
+    def test_mc_null_diagnostics_analytic_fallback_and_cli(self) -> None:
+        self.add_draws(1, 10)
+        now = marksix.utc_now()
+        for seq in range(1, 11):
+            self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, 'hot_v1', 'REVIEWED', 1, ?, 1, ?, 1, ?, 1, ?, 0, ?, ?)
+                """,
+                (f"26/{seq:03d}", 1 / 6, 1 / 6, 1 / 6, 1 / 6, now, now),
+            )
+        self.conn.commit()
+        with patch.dict(sys.modules, {"numpy": None}):
+            report = marksix.mc_null_diagnostics(self.conn, runs=200, seed=3)
+        self.assertEqual(report["engine"], "analytic")
+        self.assertEqual(float(report["fwer_z_threshold"]), marksix.SIGNIFICANCE_Z_THRESHOLD)
+        self.assertEqual(len(report["strategies"]), 1)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.cmd_mc(SimpleNamespace(db=self.db_path, runs=200, seed=3))
+            marksix.cmd_show(
+                SimpleNamespace(
+                    db=self.db_path, mc=True, mc_runs=200, mc_seed=3
+                )
+            )
+        text = output.getvalue()
+        self.assertIn("精确零假设蒙特卡洛诊断", text)
+        self.assertIn("Max-T 经验门槛", text)
+        self.assertEqual(text.count("精确零假设蒙特卡洛诊断"), 2)
+        parser = marksix.build_parser()
+        args = parser.parse_args(["mc", "--runs", "500", "--seed", "9"])
+        self.assertEqual(args.runs, 500)
+        self.assertEqual(args.seed, 9)
+
+    def test_mc_pool_diagnostics_empty_and_exact_moments(self) -> None:
+        report = marksix.mc_pool_diagnostics(self.conn, runs=200, seed=5)
+        self.assertEqual(report["pools"], [])
+        self.assertEqual(report["runs"], 200)
+        mean6, var6 = marksix._pool_null_moments(6)
+        self.assertAlmostEqual(mean6, 36.0 / 49.0, places=9)
+        self.assertAlmostEqual(var6, 0.5775718450645564, places=9)
+        mean20, var20 = marksix._pool_null_moments(20)
+        self.assertAlmostEqual(mean20, 120.0 / 49.0, places=9)
+        self.assertGreater(var20, var6)
+        self.assertAlmostEqual(
+            marksix._pool_tail_probability(6, 1),
+            1.0 - math.comb(43, 6) / math.comb(49, 6),
+            places=9,
+        )
+
+    def test_mc_pool_diagnostics_matches_exact_null(self) -> None:
+        self.add_draws(1, 10)
+        now = marksix.utc_now()
+        for seq in range(1, 11):
+            self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, 'hot_v1', 'REVIEWED', 1, ?, 2, ?, 3, ?, 4, ?, 0, ?, ?)
+                """,
+                (f"26/{seq:03d}", 1 / 6, 2 / 6, 3 / 6, 4 / 6, now, now),
+            )
+        self.conn.commit()
+        report = marksix.mc_pool_diagnostics(self.conn, runs=1000, seed=42)
+        self.assertEqual(report["engine"], "numpy")
+        self.assertEqual(report["count"], 10)
+        self.assertEqual([int(p["pool_size"]) for p in report["pools"]], [6, 10, 14, 20])
+        self.assertAlmostEqual(float(report["pools"][1]["obs_mean"]), 2.0, places=6)
+        self.assertAlmostEqual(float(report["pools"][1]["null_mean"]), 60.0 / 49.0, places=6)
+        self.assertAlmostEqual(float(report["special"]["obs_rate"]), 0.0, places=6)
+        self.assertLess(float(report["pools"][1]["z"]), 3.0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_mc_pool_diagnostics(report)
+        self.assertIn("候选池覆盖 MC 诊断", output.getvalue())
+        self.assertIn("20 码池", output.getvalue())
+
+        with patch.dict(sys.modules, {"numpy": None}):
+            analytic = marksix.mc_pool_diagnostics(self.conn, runs=200, seed=1)
+        self.assertEqual(analytic["engine"], "analytic")
+        self.assertEqual(len(analytic["pools"]), 4)
+        self.assertAlmostEqual(
+            float(analytic["pools"][0]["mc_mean"]), 36.0 / 49.0, places=9
+        )
+
+    def test_mc_bankroll_diagnostics_exact_moments_and_replay(self) -> None:
+        self.add_draws(1, 30)
+        now = marksix.utc_now()
+        for seq in range(1, 31):
+            cur = self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, 'hot_v1', 'REVIEWED', 1, ?, 2, ?, 3, ?, 4, ?, 0, ?, ?)
+                """,
+                (f"26/{seq:03d}", 1 / 6, 2 / 6, 3 / 6, 4 / 6, now, now),
+            )
+            run_id = int(cur.lastrowid)
+            for rank, num in enumerate(range(1, 7), start=1):
+                self.conn.execute(
+                    "INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason) VALUES (?, 'MAIN', ?, ?, 1.0, 'test')",
+                    (run_id, num, rank),
+                )
+            self.conn.execute(
+                "INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason) VALUES (?, 'SPECIAL', 7, 1, 1.0, 'test')",
+                (run_id,),
+            )
+        self.conn.commit()
+        self.assertEqual(marksix._prize_for_hits(6, False, 8_000_000.0), 8_000_000.0)
+        self.assertEqual(marksix._prize_for_hits(3, False, 8_000_000.0), 40.0)
+        self.assertEqual(marksix._prize_for_hits(3, True, 8_000_000.0), 320.0)
+        self.assertEqual(marksix._prize_for_hits(2, True, 8_000_000.0), 0.0)
+        reg_mean, reg_var = marksix._exact_prize_moments(0.0)
+        full_mean, full_var = marksix._exact_prize_moments(8_000_000.0)
+        self.assertGreater(full_mean, reg_mean)
+        self.assertGreater((full_var - reg_var) / full_var, 0.99)
+
+        report = marksix.mc_bankroll_diagnostics(
+            self.conn, runs=500, seed=42, season_draws=100
+        )
+        self.assertEqual(report["engine"], "numpy")
+        self.assertAlmostEqual(
+            float(report["roi_mean"]), float(full_mean) / 10.0 - 1.0, places=6
+        )
+        self.assertAlmostEqual(
+            float(report["mc_roi_mean"]), float(report["reg_roi_mean"]), delta=0.20
+        )
+        self.assertGreater(float(report["loss_prob"]), 0.9)
+        self.assertEqual(report["replay"]["draws"], 30)
+        strategy_report = marksix.mc_bankroll_diagnostics(
+            self.conn, runs=200, seed=7, season_draws=50, strategy="hot_v1"
+        )
+        self.assertEqual(strategy_report["replay"]["draws"], 30)
+        self.assertIn("roi", strategy_report["replay"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_mc_bankroll_diagnostics(strategy_report)
+        self.assertIn("单注资金方差 MC 诊断", output.getvalue())
+        self.assertIn("头奖分层", output.getvalue())
+
+        with patch.dict(sys.modules, {"numpy": None}):
+            analytic = marksix.mc_bankroll_diagnostics(
+                self.conn, runs=200, seed=7, season_draws=50
+            )
+        self.assertEqual(analytic["engine"], "analytic")
+        self.assertAlmostEqual(
+            float(analytic["roi_mean"]), float(full_mean) / 10.0 - 1.0, places=6
+        )
+
+    def test_mc_cli_selectors_and_parser(self) -> None:
+        self.add_draws(1, 10)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.cmd_mc(
+                SimpleNamespace(db=self.db_path, runs=200, seed=3, only="pools")
+            )
+            marksix.cmd_mc(
+                SimpleNamespace(
+                    db=self.db_path,
+                    runs=200,
+                    seed=3,
+                    only="bankroll",
+                    season_draws=50,
+                    jackpot=8_000_000.0,
+                    stake=10.0,
+                    strategy="hot_v1",
+                )
+            )
+        text = output.getvalue()
+        self.assertIn("候选池覆盖 MC 诊断", text)
+        self.assertIn("单注资金方差 MC 诊断", text)
+        self.assertNotIn("精确零假设蒙特卡洛诊断", text)
+        parser = marksix.build_parser()
+        args = parser.parse_args(
+            ["mc", "--only", "bankroll", "--season-draws", "100", "--jackpot", "9000000"]
+        )
+        self.assertEqual(args.only, "bankroll")
+        self.assertEqual(args.season_draws, 100)
+        self.assertEqual(args.jackpot, 9_000_000.0)
+
+
+class BayesDiagnosticsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.temp_dir.name) / "bayes.db")
+        self.conn = marksix.connect_db(self.db_path)
+        marksix.init_db(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        web_app.PAGE_DIAGNOSTICS_CACHE.pop(self.db_path, None)
+        self.temp_dir.cleanup()
+
+    def add_biased_draws(self, count: int, start: int = 1) -> None:
+        now = marksix.utc_now()
+        for seq in range(start, start + count):
+            self.conn.execute(
+                "INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (f"26/{seq:03d}", "2026-01-01", json.dumps([1, 2, 3, 4, 5, 6]), 7, now, now),
+            )
+        self.conn.commit()
+
+    def add_reviewed_runs(self, count: int, avg_hit: float, strategy: str = "hot_v1") -> None:
+        now = marksix.utc_now()
+        for seq in range(1, count + 1):
+            self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, ?, 'REVIEWED', ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?)
+                """,
+                (f"26/{seq:03d}", strategy, avg_hit, avg_hit / 6.0, now, now),
+            )
+        self.conn.commit()
+
+    def test_uniformity_empty_and_log_bf_closed_form(self) -> None:
+        empty = marksix.bayes_uniformity_diagnostics(self.conn)
+        self.assertEqual(empty["draws"], 0)
+        self.assertEqual(empty["main"]["log_bf"], 0.0)
+        self.assertEqual(empty["special"]["posterior_prob_biased"], 0.5)
+
+        uniform = marksix._dirichlet_multinomial_log_bf([10] * 49, alpha=1.0)
+        self.assertLess(float(uniform["log_bf"]), 0.0)
+        self.assertAlmostEqual(sum(uniform["posterior_probs"]), 1.0, places=12)
+        self.assertAlmostEqual(
+            float(uniform["posterior_prob_biased"]),
+            marksix._logistic(float(uniform["log_bf"])),
+            places=12,
+        )
+
+        biased = marksix._dirichlet_multinomial_log_bf([490] + [0] * 48, alpha=1.0)
+        self.assertGreater(float(biased["log_bf"]), 0.0)
+        self.assertEqual(biased["top_number"], 1)
+        self.assertGreater(float(biased["posterior_prob_biased"]), 0.999)
+        with self.assertRaises(ValueError):
+            marksix._dirichlet_multinomial_log_bf([1] * 49, alpha=0.0)
+
+    def test_uniformity_on_biased_draws_and_print(self) -> None:
+        self.add_biased_draws(30)
+        report = marksix.bayes_uniformity_diagnostics(self.conn, alpha=1.0)
+        self.assertEqual(report["draws"], 30)
+        self.assertEqual(report["main"]["total"], 180)
+        self.assertEqual(report["special"]["total"], 30)
+        self.assertGreater(float(report["main"]["log_bf"]), 0.0)
+        self.assertEqual(report["verdict"], "存在有偏证据")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_bayes_uniformity_diagnostics(report)
+        self.assertIn("贝叶斯均匀性模型比较", output.getvalue())
+        self.assertIn("log BF=", output.getvalue())
+
+    def test_strategy_shrinkage_conjugacy_and_prior_sensitivity(self) -> None:
+        empty = marksix.bayes_strategy_shrinkage(self.conn)
+        self.assertEqual(empty["strategies"], [])
+
+        self.add_reviewed_runs(100, avg_hit=1.0)
+        report = marksix.bayes_strategy_shrinkage(self.conn, prior_sd=0.02)
+        item = report["strategies"][0]
+        obs_excess = 1.0 - marksix.RANDOM_MAIN_HITS
+        se = math.sqrt(marksix.NULL_HIT_VARIANCE / 100)
+        prior_var = 0.02 ** 2
+        expected_post_var = 1.0 / (1.0 / prior_var + 1.0 / (se ** 2))
+        expected_mean = obs_excess * expected_post_var / (se ** 2)
+        self.assertAlmostEqual(float(item["posterior_mean"]), expected_mean, places=10)
+        self.assertAlmostEqual(float(item["posterior_sd"]), math.sqrt(expected_post_var), places=10)
+        # A strong sceptical prior (sd=0.02) shrinks even a z=3.49 observation
+        # into a 95% CrI that still covers zero.
+        self.assertLess(float(item["cri_low"]), 0.0)
+        self.assertGreater(float(item["cri_high"]), 0.0)
+        self.assertGreater(float(item["p_positive"]), 0.8)
+        self.assertLess(float(item["bf01"]), 1.0)
+        loose = marksix.bayes_strategy_shrinkage(self.conn, prior_sd=0.2)
+        self.assertGreater(float(loose["strategies"][0]["cri_low"]), 0.0)
+        self.assertLess(float(loose["strategies"][0]["bf01"]), 0.1)
+        self.assertAlmostEqual(
+            float(item["bf01"]),
+            math.exp(
+                math.log(0.02 / math.sqrt(expected_post_var))
+                - 0.5 * expected_mean ** 2 / expected_post_var
+            ),
+            places=8,
+        )
+        self.assertAlmostEqual(float(report["family_p_positive_bound"]), 1.0 - float(item["p_positive"]), places=10)
+
+        now = marksix.utc_now()
+        for seq in range(1, 101):
+            hits = 1 if seq <= 75 else 0  # avg 0.75, excess +0.0153
+            self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, 'cold_rebound_v1', 'REVIEWED', ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?)
+                """,
+                (f"26/{seq:03d}", hits, hits / 6.0, now, now),
+            )
+        self.conn.commit()
+        mixed = marksix.bayes_strategy_shrinkage(self.conn, prior_sd=0.02)
+        cold = next(i for i in mixed["strategies"] if i["strategy"] == "cold_rebound_v1")
+        self.assertLess(float(cold["cri_low"]), 0.0)
+        self.assertGreater(float(cold["cri_high"]), 0.0)
+        self.assertGreater(float(cold["bf01"]), 1.0)
+        self.assertEqual(cold["verdict"], "后验与零超额相容")
+
+        weak = marksix.bayes_strategy_shrinkage(self.conn, prior_sd=10.0)
+        self.assertAlmostEqual(float(weak["strategies"][0]["posterior_mean"]), obs_excess, places=4)
+        with self.assertRaises(ValueError):
+            marksix.bayes_strategy_shrinkage(self.conn, prior_sd=0.0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_bayes_strategy_shrinkage(report)
+        self.assertIn("贝叶斯策略超额命中收缩", output.getvalue())
+        self.assertIn("Bonferroni 上界", output.getvalue())
+
+    def test_decision_expected_utility_and_break_even(self) -> None:
+        report = marksix.bayes_decision_diagnostics(
+            self.conn, jackpot=8_000_000.0, stake=10.0, risk_aversion=1e-5
+        )
+        mean_payout, var_payout = marksix._exact_prize_moments(8_000_000.0)
+        self.assertAlmostEqual(float(report["net_mean"]), mean_payout - 10.0, places=9)
+        self.assertAlmostEqual(float(report["sd_payout"]), math.sqrt(var_payout), places=8)
+        self.assertAlmostEqual(
+            float(report["ce_by_gamma"]["0"]), mean_payout - 10.0, places=9
+        )
+        self.assertAlmostEqual(
+            float(report["ce_by_gamma"]["1e-05"]),
+            mean_payout - 10.0 - 1e-5 * var_payout / 2.0,
+            places=8,
+        )
+        self.assertEqual(report["optimal_tickets"], 0)
+        self.assertIn("不投注", report["verdict"])
+        be_mean, _ = marksix._exact_prize_moments(float(report["break_even_jackpot"]))
+        self.assertAlmostEqual(be_mean, 10.0, places=6)
+
+        with self.assertRaises(ValueError):
+            marksix.bayes_decision_diagnostics(self.conn, stake=0.0)
+        with self.assertRaises(ValueError):
+            marksix.bayes_decision_diagnostics(self.conn, risk_aversion=-1.0)
+
+        self.add_biased_draws(5)
+        replayed = marksix.bayes_decision_diagnostics(
+            self.conn, strategy="hot_v1", risk_aversion=1e-5
+        )
+        self.assertEqual(replayed["replay"]["draws"], 0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.print_bayes_decision_diagnostics(report)
+        self.assertIn("贝叶斯决策论效用分析", output.getvalue())
+        self.assertIn("确定性等价", output.getvalue())
+
+    def test_bayes_cli_selectors_and_parser(self) -> None:
+        self.add_biased_draws(10)
+        self.add_reviewed_runs(10, avg_hit=1.0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            marksix.cmd_bayes(
+                SimpleNamespace(db=self.db_path, only="uniformity", alpha=1.0)
+            )
+            marksix.cmd_bayes(
+                SimpleNamespace(db=self.db_path, only="shrinkage", prior_sd=0.02)
+            )
+            marksix.cmd_bayes(
+                SimpleNamespace(
+                    db=self.db_path,
+                    only="decision",
+                    jackpot=8_000_000.0,
+                    stake=10.0,
+                    risk_aversion=1e-5,
+                    strategy=None,
+                )
+            )
+        text = output.getvalue()
+        self.assertIn("贝叶斯均匀性模型比较", text)
+        self.assertIn("贝叶斯策略超额命中收缩", text)
+        self.assertIn("贝叶斯决策论效用分析", text)
+        parser = marksix.build_parser()
+        args = parser.parse_args(
+            ["bayes", "--only", "shrinkage", "--prior-sd", "0.05", "--risk-aversion", "2e-5"]
+        )
+        self.assertEqual(args.only, "shrinkage")
+        self.assertEqual(args.prior_sd, 0.05)
+        self.assertEqual(args.risk_aversion, 2e-5)
+        show_args = parser.parse_args(["show", "--bayes"])
+        self.assertTrue(show_args.bayes)
+
+    def _add_reviewed_with_pools(self, count: int) -> None:
+        now = marksix.utc_now()
+        for seq in range(1, count + 1):
+            self.conn.execute(
+                "INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (f"26/{seq:03d}", "2026-01-01", json.dumps([1, 2, 3, 4, 5, 6]), 7, now, now),
+            )
+            hit = 1 if seq <= 8 else 0
+            self.conn.execute(
+                """
+                INSERT INTO prediction_runs(
+                    issue_no, strategy, status, hit_count, hit_rate,
+                    hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+                    hit_count_20, hit_rate_20, special_hit, created_at, reviewed_at
+                ) VALUES (?, 'hot_v1', 'REVIEWED', ?, ?, 1, ?, 1, ?, 1, ?, 0, ?, ?)
+                """,
+                (f"26/{seq:03d}", hit, hit / 6, 1 / 6, 1 / 6, 1 / 6, now, now),
+            )
+        self.conn.commit()
+
+    def test_review_page_includes_mc_and_bayes_cards(self) -> None:
+        self._add_reviewed_with_pools(20)
+        with patch.object(web_app, "PAGE_MC_RUNS", 200):
+            html = web_app.render_review(self.db_path)
+            html2 = web_app.render_review(self.db_path)
+        self.assertEqual(html, html2)
+        for kw in (
+            "精确零假设与多重比较 MC 诊断",
+            "贝叶斯模型比较与策略收缩",
+            "候选池覆盖、资金方差与决策论",
+            "p FWER",
+            "95% 可信区间",
+            "log BF=",
+            "确定性等价",
+            "最优投注数=0",
+        ):
+            self.assertIn(kw, html)
+        self.assertIn(self.db_path, web_app.PAGE_DIAGNOSTICS_CACHE)
+
+    def test_review_diagnostics_cache_invalidates_on_write(self) -> None:
+        self._add_reviewed_with_pools(20)
+        with patch.object(web_app, "PAGE_MC_RUNS", 200):
+            web_app.render_review(self.db_path)
+            first = web_app.PAGE_DIAGNOSTICS_CACHE[self.db_path][1]
+            self.add_biased_draws(10, start=21)
+            web_app.render_review(self.db_path)
+            second = web_app.PAGE_DIAGNOSTICS_CACHE[self.db_path][1]
+        self.assertIsNot(first, second)
+        self.assertEqual(first["bayes_uniformity"]["draws"], 20)
+        self.assertEqual(second["bayes_uniformity"]["draws"], 30)
+
+    def test_review_page_mc_bayes_empty_db(self) -> None:
+        with patch.object(web_app, "PAGE_MC_RUNS", 200):
+            html = web_app.render_review(self.db_path)
+        self.assertIn("精确零假设与多重比较 MC 诊断", html)
+        self.assertIn("贝叶斯模型比较与策略收缩", html)
+        self.assertIn("候选池覆盖、资金方差与决策论", html)
+        self.assertGreaterEqual(html.count("暂无复盘数据"), 2)
 
 
 if __name__ == "__main__":
