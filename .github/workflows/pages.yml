@@ -11,6 +11,9 @@ on:
       - .github/workflows/pages.yml
   workflow_dispatch:
   schedule:
+    # Check every 15 minutes after HK draw results (Tue/Thu/Sat 22:00-23:45 HKT = 14:00-15:45 UTC)
+    - cron: "*/15 14-15 * * 2,4,6"
+    # Daily fallback (09:00 HKT = 01:00 UTC)
     - cron: "0 1 * * *"
 
 permissions:
@@ -26,6 +29,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    outputs:
+      has_new: ${{ steps.build_db.outputs.has_new }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -51,6 +56,7 @@ jobs:
           key: marksix-pages-db-v2-${{ hashFiles('Mark_Six.csv', 'marksix_local.py', 'web_app.py', 'requirements.txt', 'tests/**') }}
 
       - name: Build database and full backtest
+        id: build_db
         shell: bash
         env:
           # The GitHub dataset fallback is anonymous-rate-limited to 60/h;
@@ -58,6 +64,7 @@ jobs:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
         run: |
           set -euo pipefail
+          BEFORE_ISSUE="$(python3 -c "import os,sqlite3; p='/tmp/marksix-pages.db'; print(sqlite3.connect(p).execute('select max(issue_no) from draws').fetchone()[0] if os.path.exists(p) else '')")"
           if [ -f /tmp/marksix-pages.db ]; then
             echo "Using cached database; only new issues will be backtested."
           else
@@ -71,11 +78,21 @@ jobs:
           fi
           python3 marksix_local.py --db /tmp/marksix-pages.db backtest --min-history 20 --progress-every 0
           python3 marksix_local.py --db /tmp/marksix-pages.db check
+          AFTER_ISSUE="$(python3 -c "import sqlite3; print(sqlite3.connect('/tmp/marksix-pages.db').execute('select max(issue_no) from draws').fetchone()[0])")"
+          if [ "$AFTER_ISSUE" != "$BEFORE_ISSUE" ]; then
+            echo "New draw detected: $BEFORE_ISSUE -> $AFTER_ISSUE"
+            echo "has_new=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No new draw ($AFTER_ISSUE); skipping export/deploy on schedule."
+            echo "has_new=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Export static site
+        if: steps.build_db.outputs.has_new == 'true' || github.event_name != 'schedule'
         run: python3 web_app.py --db /tmp/marksix-pages.db --export public
 
       - name: Validate static export
+        if: steps.build_db.outputs.has_new == 'true' || github.event_name != 'schedule'
         shell: bash
         run: |
           set -euo pipefail
@@ -94,11 +111,13 @@ jobs:
           echo "Static export validated: $count HTML files"
 
       - name: Configure Pages
+        if: steps.build_db.outputs.has_new == 'true' || github.event_name != 'schedule'
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b
         with:
           enablement: true
 
       - name: Upload Pages artifact
+        if: steps.build_db.outputs.has_new == 'true' || github.event_name != 'schedule'
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
         with:
           path: public
@@ -106,6 +125,7 @@ jobs:
 
   deploy:
     needs: build
+    if: needs.build.outputs.has_new == 'true' || github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
