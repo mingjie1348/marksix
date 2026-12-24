@@ -95,8 +95,13 @@ jobs:
             sleep 20
           done
           if [ "$SYNC_OK" != "1" ]; then
+            if [ -z "$BEFORE_KEY" ]; then
+              python3 marksix_local.py --db /tmp/marksix-pages.db rollback --csv Mark_Six.csv
+              echo "::warning::Latest data sync failed; rolled back to newest bundled issue."
+            else
+              echo "::warning::Latest data sync failed; keeping cached database (no rollback)."
+            fi
             if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-              echo "::warning::Latest data sync failed; keeping existing database and skipping deploy."
               echo "has_new=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
