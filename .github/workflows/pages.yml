@@ -70,7 +70,9 @@ jobs:
           else
             python3 marksix_local.py --db /tmp/marksix-pages.db bootstrap --csv Mark_Six.csv
           fi
-          if ! python3 marksix_local.py --db /tmp/marksix-pages.db sync --source latest; then
+          # marksix6 API can lag by one draw and short-circuit fallback sources;
+          # disable it so official/GitHub dataset supplies the newest draw.
+          if ! python3 marksix_local.py --db /tmp/marksix-pages.db sync --source latest --marksix6-url ""; then
             # cmd_sync already rolls back on failure; this explicit call is an
             # idempotent second guard for failures outside that path.
             python3 marksix_local.py --db /tmp/marksix-pages.db rollback --csv Mark_Six.csv
