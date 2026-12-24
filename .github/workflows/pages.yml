@@ -57,7 +57,11 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: /tmp/marksix-pages.db
-          key: marksix-pages-db-v2-${{ hashFiles('Mark_Six.csv', 'marksix_local.py', 'web_app.py', 'requirements.txt', 'tests/**') }}
+          # Unique key per run so the saved DB is never frozen on an old immutable
+          # cache entry; restore-keys picks up the most recent previous DB.
+          key: marksix-pages-db-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            marksix-pages-db-v3-
 
       - name: Build database and full backtest
         id: build_db
@@ -68,30 +72,60 @@ jobs:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
         run: |
           set -euo pipefail
-          BEFORE_ISSUE="$(python3 -c "import os,sqlite3; p='/tmp/marksix-pages.db'; print(sqlite3.connect(p).execute('select max(issue_no) from draws').fetchone()[0] if os.path.exists(p) else '')")"
+          BEFORE_KEY=""
           if [ -f /tmp/marksix-pages.db ]; then
             echo "Using cached database; only new issues will be backtested."
+            BEFORE_KEY="$(python3 -c 'import sqlite3; print(sqlite3.connect("/tmp/marksix-pages.db").execute("select max(issue_no) from draws").fetchone()[0])')"
           else
             python3 marksix_local.py --db /tmp/marksix-pages.db bootstrap --csv Mark_Six.csv
           fi
           # marksix6 API can lag by one draw and short-circuit fallback sources;
-          # disable it so official/GitHub dataset supplies the newest draw.
-          if ! python3 marksix_local.py --db /tmp/marksix-pages.db sync --source latest --marksix6-url ""; then
-            # cmd_sync already rolls back on failure; this explicit call is an
-            # idempotent second guard for failures outside that path.
-            python3 marksix_local.py --db /tmp/marksix-pages.db rollback --csv Mark_Six.csv
-            echo "::warning::Latest data sync failed; rolled back to newest bundled issue."
+          # disable it so lottery.hk / GitHub dataset supply the newest draw.
+          # lottery.hk gets a cache-busting query each attempt; transient runner
+          # network failures are retried instead of falling back to stale snapshots.
+          SYNC_OK=0
+          for attempt in 1 2 3 4; do
+            echo "Sync attempt ${attempt}"
+            if python3 marksix_local.py --db /tmp/marksix-pages.db sync --source latest \
+                --marksix6-url "" \
+                --lottery-hk-url "https://lottery.hk/en/mark-six/results/?_ts=$(date +%s)"; then
+              SYNC_OK=1
+              break
+            fi
+            sleep 20
+          done
+          if [ "$SYNC_OK" != "1" ]; then
+            if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+              echo "::warning::Latest data sync failed; keeping existing database and skipping deploy."
+              echo "has_new=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Latest data sync failed during ${{ github.event_name }}; refusing to deploy stale data."
+            exit 1
           fi
           python3 marksix_local.py --db /tmp/marksix-pages.db backtest --min-history 20 --progress-every 0
           python3 marksix_local.py --db /tmp/marksix-pages.db check
-          AFTER_ISSUE="$(python3 -c "import sqlite3; print(sqlite3.connect('/tmp/marksix-pages.db').execute('select max(issue_no) from draws').fetchone()[0])")"
-          if [ "$AFTER_ISSUE" != "$BEFORE_ISSUE" ]; then
-            echo "New draw detected: $BEFORE_ISSUE -> $AFTER_ISSUE"
-            echo "has_new=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No new draw ($AFTER_ISSUE); skipping export/deploy on schedule."
-            echo "has_new=false" >> "$GITHUB_OUTPUT"
-          fi
+          AFTER_KEY="$(python3 -c 'import sqlite3; print(sqlite3.connect("/tmp/marksix-pages.db").execute("select max(issue_no) from draws").fetchone()[0])')"
+          HAS_NEW="$(python3 -c 'import sys, re, urllib.request
+          def k(s):
+              s=(s or "").strip()
+              if not s: return None
+              y,_,n=s.partition("/")
+              return (int(y), int(n))
+          b,a=k(sys.argv[1]),k(sys.argv[2])
+          live=None
+          try:
+              html=urllib.request.urlopen("https://mingjie1348.github.io/marksix/?t=live", timeout=10).read().decode("utf-8","replace")
+              m=re.search(r"最新开奖期号</div><div[^>]*>(\d{4})/(\d{3})</div>", html)
+              if m:
+                  live=(int(m.group(1))%100, int(m.group(2)))
+          except Exception:
+              pass
+          fresh=a is not None and (b is None or a>b)
+          not_behind_live=live is None or (a is not None and a>live)
+          print("true" if fresh and not_behind_live else "false")' "$BEFORE_KEY" "$AFTER_KEY")"
+          echo "Issue check: before=${BEFORE_KEY:-none} after=${AFTER_KEY} has_new=${HAS_NEW}"
+          echo "has_new=${HAS_NEW}" >> "$GITHUB_OUTPUT"
 
       - name: Export static site
         if: steps.build_db.outputs.has_new == 'true' || (github.event_name != 'schedule' && github.event_name != 'repository_dispatch')
