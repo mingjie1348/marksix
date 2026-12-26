@@ -5,6 +5,7 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+parquet_data/
 tests/
 public/
 .DS_Store

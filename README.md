@@ -1,14 +1,14 @@
-# 本地 Python 版（核心零依赖，规律挖掘可选加速）
+# 本地 Python 版（DuckDB + 版本化 Parquet 存储）
 
 脚本：`marksix_local.py`
 
-> 已合并旧版 Next.js 应用的数据、Marksix6 数据源和历史统计页面；当前仅保留 Python + SQLite 单套系统。
+> 已合并旧版 Next.js 应用的数据、Marksix6 数据源和历史统计页面；当前仅保留 Python + DuckDB + 版本化 Parquet 单套系统。
 
 ## 环境
 - Python 3.10+
-- SQLite 3.38+（需启用 JSON1，用于数据库级号码与候选池校验）
-- 核心功能不需要 `pip install`
-- 可选：`pip install -r requirements.txt` 安装 DuckDB + pandas，用于加速规律挖掘（全量回测约 4× 提速）。未安装时自动回退到纯 Python 实现，结果完全一致。
+- `pip install -r requirements.txt` 安装 DuckDB（主存储与查询引擎）和 pandas（旧 SQLite 备份导入与规律挖掘加速）
+- 规则挖掘在 DuckDB 可用时自动向量化加速（全量回测约 4× 提速）
+- 旧版 SQLite 数据库（`marksix_local.db`）可通过 `parquet_store.py export` 一次性迁移为版本化 Parquet 快照
 
 ## 快速开始
 在项目根目录执行：
@@ -69,8 +69,8 @@ python3 marksix_local.py mine
 python3 marksix_local.py predict [--issue 26/023]
 python3 marksix_local.py review [--issue 26/022]
 python3 marksix_local.py show
-python3 marksix_local.py backup --output ./backups/marksix.db
-python3 marksix_local.py restore --input ./backups/marksix.db --force
+python3 marksix_local.py backup --output ./backups/marksix-parquet.zip
+python3 marksix_local.py restore --input ./backups/marksix-parquet.zip --force
 python3 marksix_local.py check
 python3 marksix_local.py maintain [--vacuum]
 ```
@@ -136,7 +136,7 @@ python3 web_app.py --host 127.0.0.1 --port 8081
 
 **数据新鲜度检测（默认开启）**：`assess_freshness()` 是纯读判定，每次首页渲染与后台检测都会重算，不依赖缓存状态。两个独立信号——最新开奖距今超过 4 天（`draw_overdue`）、上次同步/检查距今超过 24 小时（`check_overdue` 或 `no_check_signal`）——任一命中即判 `stale`；无开奖数据为 `unknown`，否则 `fresh`。首页「数据更新」行会显示状态徽标（数据新鲜 / 待更新 / 暂无数据）与判定理由、距最近开奖天数。
 
-Web 服务另有一个后台守护线程，启动即检测一次、之后每 600 秒检测一次，**不依赖页面访问**：判定为 `stale` 时会触发一次受冷却期约束的在线同步（与访问触发共用同一并发锁），因此长时间无人访问也能保持数据新鲜。检测结果写入 `freshness_status/checked_at/reason/latest_issue` 状态，可通过 `/api/freshness` 只读端点（含监控线程 `checks`、`sync_triggered`、`running` 快照）或 `python3 marksix_local.py --db marksix_local.db freshness --strict` 供外部监控使用；`--strict` 在 `stale`/`unknown` 时返回非零。静态导出同样按当时数据渲染状态徽标。
+Web 服务另有一个后台守护线程，启动即检测一次、之后每 600 秒检测一次，**不依赖页面访问**：判定为 `stale` 时会触发一次受冷却期约束的在线同步（与访问触发共用同一并发锁），因此长时间无人访问也能保持数据新鲜。检测结果写入 `freshness_status/checked_at/reason/latest_issue` 状态，可通过 `/api/freshness` 只读端点（含监控线程 `checks`、`sync_triggered`、`running` 快照）或 `python3 marksix_local.py --db parquet_data freshness --strict` 供外部监控使用；`--strict` 在 `stale`/`unknown` 时返回非零。静态导出同样按当时数据渲染状态徽标。
 
 如需关闭自动同步、调整冷却时间或调整检测周期：
 
@@ -174,7 +174,12 @@ python3 web_app.py --freshness-interval 300
 
 ## GitHub Pages 静态看板
 
-仓库推送（CSV、Python 源码、测试或工作流变更）、每日定时（UTC 01:00 / 北京时间 09:00）或手动触发时，`.github/workflows/pages.yml` 会先编译校验并运行全部测试，再用 `Mark_Six.csv` 构建临时数据库，尝试同步最新开奖，**回测全部期数**，导出静态看板并校验产物（关键页面、`.nojekyll`、相对链接）后发布到 GitHub Pages；同步失败时使用仓库内 CSV 数据继续发布。构建数据库会按 CSV 与源码哈希缓存，命中缓存时只回测新增期号，日常更新明显更快。首次冷构建的全量回测约需十余分钟（DuckDB 加速），job 超时已放宽到 90 分钟。
+仓库推送（CSV、Python 源码、测试或工作流变更）、每日定时（UTC 01:00 / 北京时间 09:00）、开奖时段每 15 分钟轮询、`repository_dispatch(poll-draw)`（本地轮询器发现新期时触发）或手动触发时，`.github/workflows/pages.yml` 会先编译校验并运行全部测试，再在 `/tmp/marksix-parquet` 恢复或新建版本化 Parquet 数据集，尝试同步最新开奖，**回测全部期数**，导出静态看板并校验产物（关键页面、`.nojekyll`、相对链接）后发布到 GitHub Pages。
+
+- Pages 缓存路径为 Parquet 数据目录 `/tmp/marksix-parquet`（每次运行使用唯一缓存 key 保存最新快照，下次运行恢复最近一份）；首次冷启动用 `Mark_Six.csv` bootstrap，命中缓存时只同步并回测新增期号
+- 只有发现新期（`has_new`）或 push/手动触发且线上数据不比最新期旧（`data_ok`）时才导出并部署；定时/轮询任务同步失败时不发布陈旧数据，push/手动触发遇到同步失败会直接报错
+- 同步失败且没有可用缓存（首次引导）时，会幂等执行 `rollback --csv Mark_Six.csv` 回退到仓库 CSV 最新期
+- 首次冷构建的全量回测约需十余分钟（DuckDB 加速），job 超时已放宽到 90 分钟
 
 站点地址：`https://mingjie1348.github.io/marksix/`
 
@@ -183,7 +188,7 @@ python3 web_app.py --freshness-interval 300
 本地也可以生成同样的静态站点：
 
 ```bash
-python3 web_app.py --db ./marksix_local.db --export ./public
+python3 web_app.py --db ./parquet_data --export ./public
 ```
 
 导出文件包含预测、复盘和历史页面，全部使用相对链接，并带有 `.nojekyll`，可直接部署到任意静态托管。GitHub Pages 首次发布时，工作流会尝试自动启用 Pages；如仓库策略禁止自动启用，请在仓库 `Settings > Pages` 中将来源设为 `GitHub Actions`。
@@ -200,7 +205,7 @@ docker run --rm --name marksix-local \
   marksix-local
 ```
 
-首次启动会把 `Mark_Six.csv` 导入持久卷 `/app/data/marksix_local.db`，随后启动只读 Web 看板。
+首次启动会把 `Mark_Six.csv` 导入持久卷中的版本化 Parquet 数据目录 `/app/data/parquet_data`，随后启动只读 Web 看板。
 需要同时运行 Web 与每 5 分钟自动更新的 `watch` 时，使用 Compose：
 
 ```bash
@@ -209,7 +214,7 @@ curl --fail http://127.0.0.1:8081/healthz
 ```
 
 - 默认只绑定 `127.0.0.1:8081`；需要直接对外监听时设置 `MARKSIX_WEB_BIND=0.0.0.0`
-- SQLite 保存在名为 `marksix-data` 的 Docker 卷中，镜像升级不会覆盖历史数据
+- 版本化 Parquet 数据目录保存在名为 `marksix-data` 的 Docker 卷中（`/app/data/parquet_data`），镜像升级不会覆盖历史数据；若卷中仍是旧版 `marksix_local.db`，需手动用 `parquet_store.py export` 迁移一次
 - 容器以非 root 用户运行，启用只读根文件系统、丢弃 Linux capabilities 和 `no-new-privileges`
 - `/healthz` 会检查数据库文件与连接，正常返回 `200 {"status":"ok"}`，异常返回 `503`；`/api/freshness` 返回当前新鲜度判定，即使 `stale` 也是 200（属状态信息而非健康故障）
 
@@ -241,52 +246,74 @@ GitHub Actions 工作流：
 | --- | --- |
 | `MARKSIX_PLATFORMS` | Docker 构建平台，默认 `linux/amd64`；需要多架构时设为 `linux/amd64,linux/arm64`（会启用 QEMU，构建明显变慢） |
 
-本地数据库、WAL/SHM、缓存和环境变量文件已加入 `.gitignore`，不会随代码推送。
+本地 Parquet 数据目录（`parquet_data/`）、旧 SQLite 文件（`*.db` 及其 `-wal` / `-shm`）、缓存和环境变量文件已加入 `.gitignore`，不会随代码推送。
 
 ## 数据库
-- 默认数据库文件：`marksix_local.db`（脚本所在目录）
+- 默认数据目录：`parquet_data/`（脚本所在目录，可在 `.gitignore` 中忽略）
 - 默认 CSV：`Mark_Six.csv`（脚本所在目录）
-- 可通过 `--db`、`--csv` 自定义路径
-- Schema 版本：`v2`，首次打开旧库时会在单个事务中迁移并设置 `PRAGMA user_version`
-- 旧库升级会保留已有预测记录；缺少新增指标、特别号或候选池的遗留记录不会阻断迁移，但会被 `check` 报告，可执行 `backtest --rebuild` 重建修复
-- 数据库级约束会校验期号、日期、号码 JSON、号码范围、预测状态、命中率、候选池、排名唯一性和每个预测最多一个特别号
-- `check` 会要求当前 schema 版本，并额外检查每期预测是否完整包含 6 个主号、1 个特别号以及 `6/10/14/20` 四档候选池
+- 可通过 `--db`、`--csv` 自定义路径；`--db` 指向 **Parquet 数据目录**（不是 `.db` 文件）
+- Schema 版本：`v2`（记录在快照 manifest 的 `schema_version` 中）
+- 仍兼容旧版 SQLite 数据：用 `parquet_store.py export` 一次性导入为快照；`--db` 若指向 SQLite 文件会明确报错并提示迁移命令
 
 例如：
 ```bash
-python3 marksix_local.py --db ./data/local.db show
+python3 marksix_local.py --db ./parquet_data show
 ```
+
+### 版本化 Parquet 快照（唯一主存储）
+- 目录结构：`parquet_data/current.json`（当前快照 manifest）→ `parquet_data/versions/<版本>/{draws.parquet, runs.parquet, state.json}`
+- 每次写事务提交都会生成一个新的不可变版本：修改先在内存 DuckDB（`ParquetDatabase`）中完成，提交时执行审计 → 写入 staging 目录 → `os.replace` 原子替换版本目录 → 原子切换 `current.json`；旧版本按 `keep_versions`（默认 8）自动清理
+- 提交审计（宽松模式）允许合法中间态（如 PENDING 尚无 pick、REVIEWED 暂未写 picks、暂无候选池），但所有已写入的字段必须合法：期号/号码范围与唯一性、特别号不与主号重复、pick 不成为孤儿、每个 run 最多 6 个主号 + 1 个特别号、候选池长度与去重正确；`check` 执行严格审计（每个 run 恰好 6 主号 + 1 特别号 + 6/10/14/20 四档候选池）
+- 并发写入采用乐观并发控制：连接启动时锁定 manifest 版本，提交时若磁盘版本已变化（或拿到写锁的是旧版本）会抛出 `ParquetVersionConflictError` 并回滚；跨连接之间为快照隔离
+- `draws.parquet`、`runs.parquet` 使用 ZSTD 压缩；`runs.parquet` 为嵌套结构（主号/特别号数组与分值理由、6/10/14/20 候选池）；`state.json` 保存 `model_state` 键值
+- Python 写层：`from parquet_db import ParquetDatabase`；`ParquetDatabase(data_dir)` 兼容 `sqlite3.Connection` 的 `execute / executemany / executescript / commit / rollback / close`、上下文管理器以及 `lastrowid / rowcount`，并保留 `PRAGMA user_version / journal_mode / foreign_keys / table_info / integrity_check / foreign_key_check` 等兼容语义（`journal_mode` 返回 `parquet`）
+
+### 从旧 SQLite 迁移与只读查询
+```bash
+# 把旧 marksix_local.db 导出为版本化 Parquet 快照（一次性）
+python3 parquet_store.py export --db marksix_local.db --data-dir parquet_data
+
+# 查看当前快照清单（版本、父版本、行数、文件大小、压缩格式）
+python3 parquet_store.py info --data-dir parquet_data
+
+# 只读 SQL 查询（自动提供兼容旧表视图：draws / prediction_runs / prediction_picks / prediction_pools / model_state）
+python3 parquet_store.py query --data-dir parquet_data \
+  --sql "SELECT strategy, COUNT(*) AS n, AVG(hit_rate) AS avg_rate FROM prediction_runs WHERE status='REVIEWED' GROUP BY strategy ORDER BY avg_rate DESC"
+```
+- 导出在 DuckDB 内构造嵌套表并先执行严格审计（期号/号码/候选池/预测指标不变量），通过后才写入 staging 并原子切换 manifest；失败不会发布
+- 旧 SQLite 快照缺少 v2 列（如 `pick_type` 或特别号/候选池指标）时会先补齐列结构，但严格审计仍会拒绝不完整记录并提示重建
+- `ParquetStore` 只接受 `SELECT/WITH/DESCRIBE/EXPLAIN/SHOW/SUMMARIZE`，拒绝写语句；`store.execute(sql, params)` 返回兼容 `sqlite3.Row` 的行对象
 
 ## 备份、恢复与维护
 ```bash
-# 一致性在线备份（包含 WAL 中尚未 checkpoint 的数据）
-python3 marksix_local.py backup --output ./backups/marksix-2026-11-30.db
+# 备份当前快照（zip：current.json + 当前版本的全部文件）
+python3 marksix_local.py backup --output ./backups/marksix-parquet.zip
 
-# 校验完整性、外键、schema 版本和业务记录不变量
+# 校验快照完整性、schema 版本和严格业务记录不变量
 python3 marksix_local.py check
 
-# 更新查询统计信息；可选压缩数据库文件
+# 校验并提交（无改动时为空操作）；--vacuum 强制重新发布一个压缩快照版本
 python3 marksix_local.py maintain
 python3 marksix_local.py maintain --vacuum
 
-# 恢复前必须先停止 web_app.py 和 watch，避免旧连接继续写入
-python3 marksix_local.py restore --input ./backups/marksix-2026-11-30.db --force
+# 恢复：校验备份后作为新版本发布并原子切换 manifest（默认拒绝覆盖已有数据目录）
+python3 marksix_local.py restore --input ./backups/marksix-parquet.zip --force
 ```
 
-- 备份和恢复都会先写临时文件并执行 `integrity_check` 与 `foreign_key_check`；当前 schema 还会校验 schema 对象和记录，成功后才替换目标
-- 恢复 pre-v2 备份时会先在临时副本上迁移到当前 schema，再执行严格记录校验；若遗留预测不完整则拒绝恢复，避免把不合规数据写入正式库
-- 默认拒绝覆盖已有备份或数据库；确认需要覆盖时才使用 `--force`
-- `restore` 会拒绝恢复高于当前程序支持的 schema 版本
-- 替换数据库文件前会清理目标遗留的 `-wal` / `-shm` 侧文件，避免旧 WAL 污染新数据库
-- `maintain` 默认执行 `ANALYZE` 和 `PRAGMA optimize`；`--vacuum` 会额外重建数据库文件，执行期间需要足够磁盘空间和独占写入窗口
+- 备份只读取 `current.json` 指向的当前版本，写入临时 zip 后原子改名；不允许把备份输出到数据目录内部
+- `restore` 支持两类输入：Parquet 快照 zip 备份，或旧版 SQLite 备份（自动走 `parquet_store.py export` 的严格审计导入）
+- 恢复 zip 时先解压到临时目录、防路径穿越并执行严格审计，校验失败不会触碰现有快照；成功后复制为 `versions/restore-<时间戳>/` 新版本并原子切换 `current.json`（默认保留最近 5 个版本）
+- 默认拒绝覆盖已有备份或已有数据目录；确认覆盖时才使用 `--force`
+- `maintain --vacuum` 等价于按当前数据重新发布一个压缩快照（替代旧版 `VACUUM` 重建数据库文件）；`check` 会报告 `storage: "parquet"` 与当前快照信息
 
 ## 回测与数据安全
 - `backtest --rebuild` 使用单事务原子重建；中断或失败会保留旧回测结果。
 - 不带 `--rebuild` 的回测每 50 期提交一次，可从已完成进度继续。
-- SQLite 默认启用外键与 WAL，预测号码不会成为孤儿记录。
-- 写入连接使用 30 秒 busy timeout 与 `synchronous=NORMAL`，在 WAL 下平衡安全性和写入性能。
+- 每次提交生成不可变新版本并原子切换 manifest；审计失败或进程中断都不会发布半成品快照。
+- 提交审计拒绝孤儿 picks/pools（无对应预测记录）、非法号码、重复选号、指标不一致等数据。
+- 写入采用乐观并发：同一数据目录上基于旧快照的提交会被拒绝并回滚，避免覆盖他人写入。
 - `watch` 每轮失败后会回滚该轮未完成事务，避免半成品数据进入后续轮次。
-- 对当前 schema 的数据库，`show` 和 Web 页面为只读操作，不会在查看时补写预测或特别号。
+- `show` 和 Web 页面为只读操作，不会在查看时补写预测或特别号。
 - 导入数据会校验期号、日期、六个主号唯一性、号码范围及特别号不重复。
 - 期号跨年以实际开奖日期为准：当年最后一期在 12 月 28–31 日开奖时，下一期自动进入下一年 `001` 期；连续性检查允许上一年最后一期直接衔接下一年 `001`，不再按 366 期推算。
 - 生成历史期预测时只使用该期之前的数据，避免未来数据泄漏。

@@ -3,9 +3,9 @@ name: marksix
 services:
   init:
     image: ${MARKSIX_IMAGE:?MARKSIX_IMAGE is required}
-    command: ["python", "marksix_local.py", "--db", "/app/data/marksix_local.db", "maintain"]
+    command: ["python", "marksix_local.py", "--db", "/app/data/parquet_data", "maintain"]
     environment:
-      MARKSIX_DB: /app/data/marksix_local.db
+      MARKSIX_DB: /app/data/parquet_data
     volumes:
       - marksix-data:/app/data
     restart: "no"
@@ -19,9 +19,9 @@ services:
 
   web:
     image: ${MARKSIX_IMAGE:?MARKSIX_IMAGE is required}
-    command: ["python", "web_app.py", "--host", "0.0.0.0", "--port", "8081", "--db", "/app/data/marksix_local.db"]
+    command: ["python", "web_app.py", "--host", "0.0.0.0", "--port", "8081", "--db", "/app/data/parquet_data"]
     environment:
-      MARKSIX_DB: /app/data/marksix_local.db
+      MARKSIX_DB: /app/data/parquet_data
     ports:
       - "${MARKSIX_WEB_BIND:-127.0.0.1}:8081:8081"
     depends_on:
@@ -39,9 +39,9 @@ services:
 
   watch:
     image: ${MARKSIX_IMAGE:?MARKSIX_IMAGE is required}
-    command: ["python", "marksix_local.py", "--db", "/app/data/marksix_local.db", "watch", "--interval", "300", "--with-backtest"]
+    command: ["python", "marksix_local.py", "--db", "/app/data/parquet_data", "watch", "--interval", "300", "--with-backtest"]
     environment:
-      MARKSIX_DB: /app/data/marksix_local.db
+      MARKSIX_DB: /app/data/parquet_data
     depends_on:
       init:
         condition: service_completed_successfully

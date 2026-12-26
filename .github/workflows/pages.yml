@@ -7,6 +7,9 @@ on:
       - Mark_Six.csv
       - marksix_local.py
       - web_app.py
+      - parquet_store.py
+      - parquet_db.py
+      - requirements.txt
       - tests/**
       - .github/workflows/pages.yml
   workflow_dispatch:
@@ -51,18 +54,18 @@ jobs:
       - name: Validate sources
         run: |
           set -euo pipefail
-          python3 -m py_compile marksix_local.py web_app.py
+          python3 -m py_compile marksix_local.py web_app.py parquet_store.py parquet_db.py
           python3 -m unittest discover -s tests
 
-      - name: Restore cached database
+      - name: Restore cached Parquet dataset
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: /tmp/marksix-pages.db
-          # Unique key per run so the saved DB is never frozen on an old immutable
-          # cache entry; restore-keys picks up the most recent previous DB.
-          key: marksix-pages-db-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/marksix-parquet
+          # Unique key per run so the saved dataset is never frozen on an old
+          # immutable cache entry; restore-keys picks up the most recent snapshot.
+          key: marksix-parquet-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            marksix-pages-db-v3-
+            marksix-parquet-v1-
 
       - name: Build database and full backtest
         id: build_db
@@ -73,12 +76,16 @@ jobs:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
         run: |
           set -euo pipefail
+          DATA_DIR=/tmp/marksix-parquet
+          max_issue() {
+            python3 -c 'import sys; from parquet_store import ParquetStore; row = ParquetStore(sys.argv[1]).execute("SELECT MAX(issue_no) FROM draws").fetchone(); print(str(row[0]).strip() if row and row[0] is not None else "")' "$DATA_DIR"
+          }
           BEFORE_KEY=""
-          if [ -f /tmp/marksix-pages.db ]; then
-            echo "Using cached database; only new issues will be backtested."
-            BEFORE_KEY="$(python3 -c 'import sqlite3; print(sqlite3.connect("/tmp/marksix-pages.db").execute("select max(issue_no) from draws").fetchone()[0])')"
+          if [ -f "$DATA_DIR/current.json" ]; then
+            echo "Using cached Parquet dataset; only new issues will be backtested."
+            BEFORE_KEY="$(max_issue)"
           else
-            python3 marksix_local.py --db /tmp/marksix-pages.db bootstrap --csv Mark_Six.csv
+            python3 marksix_local.py --db "$DATA_DIR" bootstrap --csv Mark_Six.csv
           fi
           # marksix6 API can lag by one draw and short-circuit fallback sources;
           # disable it so lottery.hk / GitHub dataset supply the newest draw.
@@ -87,7 +94,7 @@ jobs:
           SYNC_OK=0
           for attempt in 1 2 3 4; do
             echo "Sync attempt ${attempt}"
-            if python3 marksix_local.py --db /tmp/marksix-pages.db sync --source latest \
+            if python3 marksix_local.py --db "$DATA_DIR" sync --source latest \
                 --marksix6-url "" \
                 --lottery-hk-url "https://lottery.hk/en/mark-six/results/?_ts=$(date +%s)"; then
               SYNC_OK=1
@@ -97,10 +104,10 @@ jobs:
           done
           if [ "$SYNC_OK" != "1" ]; then
             if [ -z "$BEFORE_KEY" ]; then
-              python3 marksix_local.py --db /tmp/marksix-pages.db rollback --csv Mark_Six.csv
+              python3 marksix_local.py --db "$DATA_DIR" rollback --csv Mark_Six.csv
               echo "::warning::Latest data sync failed; rolled back to newest bundled issue."
             else
-              echo "::warning::Latest data sync failed; keeping cached database (no rollback)."
+              echo "::warning::Latest data sync failed; keeping cached dataset (no rollback)."
             fi
             if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
               echo "has_new=false" >> "$GITHUB_OUTPUT"
@@ -109,9 +116,9 @@ jobs:
             echo "::error::Latest data sync failed during ${{ github.event_name }}; refusing to deploy stale data."
             exit 1
           fi
-          python3 marksix_local.py --db /tmp/marksix-pages.db backtest --min-history 20 --progress-every 0
-          python3 marksix_local.py --db /tmp/marksix-pages.db check
-          AFTER_KEY="$(python3 -c 'import sqlite3; print(sqlite3.connect("/tmp/marksix-pages.db").execute("select max(issue_no) from draws").fetchone()[0])')"
+          python3 marksix_local.py --db "$DATA_DIR" backtest --min-history 20 --progress-every 0
+          python3 marksix_local.py --db "$DATA_DIR" check
+          AFTER_KEY="$(max_issue)"
           HAS_NEW_OUT="$(python3 -c 'import sys, re, urllib.request
           def k(s):
               s=(s or "").strip()
@@ -138,7 +145,7 @@ jobs:
 
       - name: Export static site
         if: steps.build_db.outputs.has_new == 'true' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.build_db.outputs.data_ok == 'true')
-        run: python3 web_app.py --db /tmp/marksix-pages.db --export public
+        run: python3 web_app.py --db /tmp/marksix-parquet --export public
 
       - name: Validate static export
         if: steps.build_db.outputs.has_new == 'true' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.build_db.outputs.data_ok == 'true')
@@ -186,4 +193,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03

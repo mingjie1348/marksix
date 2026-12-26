@@ -8,3 +8,4 @@ __pycache__/
 backups/
 public/
 .DS_Store
+parquet_data/

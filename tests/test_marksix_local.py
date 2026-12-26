@@ -95,6 +95,20 @@ class MarkSixLocalTests(unittest.TestCase):
             snapshot[row["strategy"]] = (row["status"], tuple(pick["number"] for pick in picks))
         return snapshot
 
+    def fresh_conn(self):
+        """A new connection sees the latest committed snapshot (snapshot isolation)."""
+        return marksix.connect_db(self.db_path)
+
+    def _delete_runs(self, where_sql: str, params: tuple = ()) -> None:
+        for child in ("prediction_picks", "prediction_pools"):
+            self.conn.execute(
+                f"DELETE FROM {child} WHERE run_id IN "
+                f"(SELECT id FROM prediction_runs WHERE {where_sql})",
+                params,
+            )
+        self.conn.execute(f"DELETE FROM prediction_runs WHERE {where_sql}", params)
+        self.conn.commit()
+
     def create_legacy_database(
         self, filename: str = "legacy.db", with_incomplete_run: bool = False
     ) -> str:
@@ -584,10 +598,14 @@ class MarkSixLocalTests(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 marksix.cmd_sync(args)
-        self.assertEqual(marksix.get_latest_draw(self.conn)["issue_no"], "26/026")
-        state = marksix.get_sync_state(self.conn)
-        self.assertEqual(state["last_rollback_issue"], "26/026")
-        self.assertIn("latest sync failed", state["last_rollback_reason"])
+        fresh = self.fresh_conn()
+        try:
+            self.assertEqual(marksix.get_latest_draw(fresh)["issue_no"], "26/026")
+            state = marksix.get_sync_state(fresh)
+            self.assertEqual(state["last_rollback_issue"], "26/026")
+            self.assertIn("latest sync failed", state["last_rollback_reason"])
+        finally:
+            fresh.close()
 
     def test_rollback_cli_is_idempotent(self) -> None:
         self.add_draws(1, 25)
@@ -818,7 +836,11 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(monitor.snapshot()["last_status"], "stale")
         self.assertEqual(monitor.snapshot()["sync_triggered"], 1)
-        self.assertEqual(marksix.get_freshness_state(self.conn)["freshness_status"], "stale")
+        fresh = self.fresh_conn()
+        try:
+            self.assertEqual(marksix.get_freshness_state(fresh)["freshness_status"], "stale")
+        finally:
+            fresh.close()
 
     def test_freshness_monitor_respects_disabled_sync(self) -> None:
         self.add_draws(1, 25)
@@ -892,16 +914,15 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertTrue(watch_args.with_backtest)
         self.assertTrue(update_args.with_backtest)
 
-    def test_sqlite_foreign_keys_and_wal_are_enabled(self) -> None:
+    def test_parquet_snapshot_is_primary_storage(self) -> None:
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-        self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute(
-                """
-                INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
-                VALUES (999, 'MAIN', 1, 1, 0.0, 'orphan')
-                """
-            )
+        self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "parquet")
+        manifest = json.loads((Path(self.db_path) / "current.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["format"], "marksix-parquet-snapshot/v1")
+        self.assertEqual(manifest["schema_version"], marksix.SCHEMA_VERSION)
+        for rel in manifest["files"].values():
+            self.assertTrue((Path(self.db_path) / rel).is_file(), rel)
+        self.assertFalse((Path(self.db_path) / "marksix_local.db").exists())
 
     def test_historical_prediction_uses_only_prior_draws(self) -> None:
         self.add_draws(1, 30)
@@ -910,8 +931,7 @@ class MarkSixLocalTests(unittest.TestCase):
         before = self.prediction_snapshot(target_issue)
 
         self.add_draws(31, 20, high_numbers=True)
-        self.conn.execute("DELETE FROM prediction_runs WHERE issue_no = ?", (target_issue,))
-        self.conn.commit()
+        self._delete_runs("issue_no = ?", (target_issue,))
         marksix.generate_predictions(self.conn, target_issue)
         after = self.prediction_snapshot(target_issue)
 
@@ -1394,9 +1414,13 @@ class MarkSixLocalTests(unittest.TestCase):
 
         self.assertIn("network down", web_app.AUTO_SYNC.snapshot()["last_error"])
         self.assertEqual(web_app.AUTO_SYNC.snapshot()["last_success"], 0)
-        state = marksix.get_sync_state(self.conn)
-        self.assertEqual(state["last_rollback_issue"], "26/025")
-        self.assertEqual(state["last_rollback_source"], "database")
+        fresh = self.fresh_conn()
+        try:
+            state = marksix.get_sync_state(fresh)
+            self.assertEqual(state["last_rollback_issue"], "26/025")
+            self.assertEqual(state["last_rollback_source"], "database")
+        finally:
+            fresh.close()
 
     def test_visit_skips_sync_when_disabled(self) -> None:
         self.add_draws(1, 25)
@@ -1606,11 +1630,7 @@ class MarkSixLocalTests(unittest.TestCase):
             rebuild=True,
             progress_every=0,
         )
-        self.conn.execute(
-            "DELETE FROM prediction_runs WHERE strategy = ?",
-            (marksix.ADAPTIVE_ENSEMBLE_STRATEGY_ID,),
-        )
-        self.conn.commit()
+        self._delete_runs("strategy = ?", (marksix.ADAPTIVE_ENSEMBLE_STRATEGY_ID,))
         issues, runs = marksix.run_historical_backtest(
             self.conn,
             min_history=20,
@@ -1670,11 +1690,7 @@ class MarkSixLocalTests(unittest.TestCase):
             rebuild=True,
             progress_every=0,
         )
-        self.conn.execute(
-            "DELETE FROM prediction_runs WHERE strategy = ?",
-            (marksix.ADAPTIVE_STRATEGY_ID,),
-        )
-        self.conn.commit()
+        self._delete_runs("strategy = ?", (marksix.ADAPTIVE_STRATEGY_ID,))
 
         issues, runs = marksix.run_historical_backtest(
             self.conn,
@@ -2041,78 +2057,110 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("集成投票聚合诊断", html)
         self.assertIn("analyze_vote.py", html)
 
-    def test_schema_version_and_storage_indexes(self) -> None:
+    def test_schema_version_and_parquet_tables(self) -> None:
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
-        indexes = {
-            row[0]
-            for row in self.conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
-            )
-        }
-        self.assertTrue(
-            {
-                "idx_prediction_runs_strategy_status_issue",
-                "idx_prediction_picks_run_type_rank",
-                "idx_prediction_picks_one_special",
-                "idx_prediction_pools_size_run",
-            }.issubset(indexes)
-        )
+        for table in ("draws", "prediction_runs", "prediction_picks", "prediction_pools", "model_state"):
+            self.assertTrue(marksix._table_exists(self.conn, table), table)
+        self.assertEqual(marksix.validate_schema_objects(self.conn), [])
         self.assertEqual(marksix.validate_database_records(self.conn), [])
 
-    def test_schema_object_validation_reports_missing_trigger_and_index(self) -> None:
-        self.conn.execute("DROP TRIGGER trg_draws_insert_validate")
-        self.conn.execute("DROP INDEX idx_prediction_pools_size_run")
-        self.conn.commit()
+    def test_schema_object_validation_reports_missing_table(self) -> None:
+        self.conn._con.execute("DROP TABLE model_state")
         issues = marksix.validate_schema_objects(self.conn)
-        self.assertIn("schema object missing: trigger trg_draws_insert_validate", issues)
-        self.assertIn("schema object missing: index idx_prediction_pools_size_run", issues)
-        marksix.init_db(self.conn)
+        self.assertIn("schema object missing: table model_state", issues)
+        self.conn.rollback()
         self.assertEqual(marksix.validate_schema_objects(self.conn), [])
 
-    def test_storage_triggers_reject_invalid_draws_and_pools(self) -> None:
+    def test_commit_audit_rejects_invalid_draw_without_publishing(self) -> None:
+        self.add_draws(1, 2)
+        version_before = self.conn.version
         now = marksix.utc_now()
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute(
-                """
-                INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at)
-                VALUES ('26/001', '2026-01-01', '[1,2,3,4,5,5]', 6, ?, ?)
-                """,
-                (now, now),
-            )
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute(
-                """
-                INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at)
-                VALUES ('26/001', '2026-02-30', '[1,2,3,4,5,6]', 7, ?, ?)
-                """,
-                (now, now),
-            )
+        self.conn.execute(
+            """
+            INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at)
+            VALUES ('26/003', '2026-01-01', '[1,2,3,4,5,5]', 6, ?, ?)
+            """,
+            (now, now),
+        )
+        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+            self.conn.commit()
+        self.assertIn("invalid issue/date/numbers", str(ctx.exception))
+        manifest = json.loads((Path(self.db_path) / "current.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], version_before)
+        self.assertEqual(int(self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0]), 2)
 
-        cursor = self.conn.execute(
+        now = marksix.utc_now()
+        self.conn.execute(
+            """
+            INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at)
+            VALUES ('26/004', '2026-02-30', '[1,2,3,4,5,6]', 7, ?, ?)
+            """,
+            (now, now),
+        )
+        with self.assertRaises(marksix.ParquetAuditError):
+            self.conn.commit()
+        fresh = self.fresh_conn()
+        try:
+            self.assertEqual(int(fresh.execute("SELECT COUNT(*) FROM draws").fetchone()[0]), 2)
+        finally:
+            fresh.close()
+
+    def test_commit_audit_rejects_invalid_pools_and_orphan_picks(self) -> None:
+        self.add_draws(1, 2)
+        now = marksix.utc_now()
+        cur = self.conn.execute(
             "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) VALUES ('26/002', 'test', 'PENDING', ?)",
             (now,),
         )
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute(
-                """
-                INSERT INTO prediction_pools(run_id, pool_size, numbers_json, created_at)
-                VALUES (?, 6, '[1,2,3,4,5]', ?)
-                """,
-                (cursor.lastrowid, now),
-            )
+        run_id = cur.lastrowid
+        self.conn.execute(
+            """
+            INSERT INTO prediction_pools(run_id, pool_size, numbers_json, created_at)
+            VALUES (?, 6, '[1,2,3,4,5]', ?)
+            """,
+            (run_id, now),
+        )
+        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+            self.conn.commit()
+        self.assertIn("invalid size/numbers", str(ctx.exception))
 
-    def test_storage_triggers_reject_invalid_runs_and_extra_picks(self) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO prediction_pools(run_id, pool_size, numbers_json, created_at)
+            VALUES (?, 10, '[1,2,3,4,5,6,7,8,9,10]', ?)
+            """,
+            (run_id, now),
+        )
+        self.conn.execute(
+            "DELETE FROM prediction_runs WHERE id = ?",
+            (run_id,),
+        )
+        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+            self.conn.commit()
+        self.assertIn("orphan run_id", str(ctx.exception))
+        fresh = self.fresh_conn()
+        try:
+            self.assertEqual(int(fresh.execute("SELECT COUNT(*) FROM prediction_pools").fetchone()[0]), 0)
+            self.assertEqual(int(fresh.execute("SELECT COUNT(*) FROM prediction_runs").fetchone()[0]), 0)
+        finally:
+            fresh.close()
+
+    def test_commit_audit_rejects_invalid_runs_and_extra_picks(self) -> None:
+        self.add_draws(1, 2)
         now = marksix.utc_now()
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute(
-                "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) VALUES ('26/001', 'test', 'DONE', ?)",
-                (now,),
-            )
-        cursor = self.conn.execute(
-            "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) VALUES ('26/001', 'test', 'PENDING', ?)",
+        self.conn.execute(
+            "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) VALUES ('26/002', 'test', 'DONE', ?)",
             (now,),
         )
-        run_id = cursor.lastrowid
+        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+            self.conn.commit()
+        self.assertIn("invalid issue/strategy/status", str(ctx.exception))
+
+        cur = self.conn.execute(
+            "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) VALUES ('26/002', 'test', 'PENDING', ?)",
+            (now,),
+        )
+        run_id = cur.lastrowid
         self.conn.executemany(
             """
             INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
@@ -2120,128 +2168,31 @@ class MarkSixLocalTests(unittest.TestCase):
             """,
             [(run_id, number, rank) for rank, number in enumerate(range(1, 7), 1)],
         )
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute(
-                """
-                INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
-                VALUES (?, 'MAIN', 7, 7, 0.0, 'test')
-                """,
-                (run_id,),
-            )
         self.conn.execute(
             """
             INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
-            VALUES (?, 'SPECIAL', 7, 1, 0.0, 'test')
+            VALUES (?, 'MAIN', 7, 7, 0.0, 'test')
             """,
             (run_id,),
         )
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute(
-                """
-                INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
-                VALUES (?, 'SPECIAL', 8, 1, 0.0, 'test')
-                """,
-                (run_id,),
-            )
+        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+            self.conn.commit()
+        self.assertIn("too many picks", str(ctx.exception))
+        fresh = self.fresh_conn()
+        try:
+            self.assertEqual(int(fresh.execute("SELECT COUNT(*) FROM prediction_picks").fetchone()[0]), 0)
+        finally:
+            fresh.close()
 
-    def test_legacy_database_migrates_to_current_schema(self) -> None:
+    def test_connect_db_rejects_legacy_sqlite_file(self) -> None:
         legacy_path = self.create_legacy_database()
-        migrated = marksix.connect_db(legacy_path)
-        try:
-            marksix.init_db(migrated)
-            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
-            self.assertTrue(marksix._column_exists(migrated, "prediction_picks", "pick_type"))
-            for column in ("special_hit", "hit_count_10", "hit_rate_10", "hit_count_14", "hit_rate_14", "hit_count_20", "hit_rate_20"):
-                self.assertTrue(marksix._column_exists(migrated, "prediction_runs", column))
-            self.assertEqual(marksix.validate_database_records(migrated), [])
-        finally:
-            migrated.close()
-
-    def test_legacy_migration_preserves_incomplete_prediction_records(self) -> None:
-        legacy_path = self.create_legacy_database(with_incomplete_run=True)
-        migrated = marksix.connect_db(legacy_path)
-        try:
-            marksix.init_db(migrated)
-            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
-            issues = marksix.validate_database_records(migrated)
-            self.assertTrue(any("expected 6 MAIN and 1 SPECIAL" in issue for issue in issues))
-            self.assertTrue(any("expected candidate pools" in issue for issue in issues))
-        finally:
-            migrated.close()
-
-    def test_migration_rejects_existing_foreign_key_violations(self) -> None:
-        legacy_path = str(Path(self.temp_dir.name) / "orphan-legacy.db")
-        legacy = marksix.connect_db(legacy_path)
-        marksix.init_db(legacy)
-        trigger_names = [
-            row[0]
-            for row in legacy.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
-        ]
-        for name in trigger_names:
-            legacy.execute(f"DROP TRIGGER {name}")
-        legacy.commit()
-        legacy.execute("PRAGMA foreign_keys = OFF")
-        legacy.execute(
-            """
-            INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
-            VALUES (999, 'MAIN', 1, 1, 0.0, 'orphan')
-            """
-        )
-        legacy.execute("PRAGMA user_version = 0")
-        legacy.commit()
-        legacy.close()
-
-        migrated = marksix.connect_db(legacy_path)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "foreign key"):
-                marksix.init_db(migrated)
-            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 0)
-            self.assertEqual(
-                migrated.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'").fetchone()[0],
-                0,
-            )
-        finally:
-            migrated.close()
-
-    def test_failed_migration_rolls_back_schema_changes(self) -> None:
-        legacy_path = str(Path(self.temp_dir.name) / "invalid-legacy.db")
-        legacy = marksix.connect_db(legacy_path)
-        marksix.init_db(legacy)
-        trigger_names = [
-            row[0]
-            for row in legacy.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
-        ]
-        for name in trigger_names:
-            legacy.execute(f"DROP TRIGGER {name}")
-        now = marksix.utc_now()
-        legacy.execute(
-            """
-            INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at)
-            VALUES ('26/001', '2026-01-01', '[1,2,3,4,5,5]', 6, ?, ?)
-            """,
-            (now, now),
-        )
-        legacy.execute("PRAGMA user_version = 0")
-        legacy.commit()
-        legacy.close()
-
-        migrated = marksix.connect_db(legacy_path)
-        try:
-            with self.assertRaises(RuntimeError):
-                marksix.init_db(migrated)
-            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 0)
-            self.assertEqual(
-                migrated.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'").fetchone()[0],
-                0,
-            )
-            self.assertEqual(migrated.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 1)
-        finally:
-            migrated.close()
+        with self.assertRaisesRegex(ValueError, "legacy SQLite database"):
+            marksix.connect_db(legacy_path)
 
     def test_backup_and_restore_round_trip(self) -> None:
         self.add_draws(1, 25)
         marksix.generate_predictions(self.conn)
-        backup_path = str(Path(self.temp_dir.name) / "backup.db")
+        backup_path = str(Path(self.temp_dir.name) / "backup.zip")
         with redirect_stdout(io.StringIO()):
             marksix.cmd_backup(SimpleNamespace(db=self.db_path, output=backup_path, force=False))
             self.add_draws(26, 1)
@@ -2249,28 +2200,31 @@ class MarkSixLocalTests(unittest.TestCase):
                 marksix.cmd_restore(SimpleNamespace(db=self.db_path, input=backup_path, force=False))
             marksix.cmd_restore(SimpleNamespace(db=self.db_path, input=backup_path, force=True))
 
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 25)
-        backup = marksix.connect_db(backup_path)
+        fresh = self.fresh_conn()
         try:
-            self.assertEqual(backup.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
-            self.assertEqual(marksix.validate_database_records(backup), [])
+            self.assertEqual(int(fresh.execute("SELECT COUNT(*) FROM draws").fetchone()[0]), 25)
+            self.assertEqual(marksix.validate_database_records(fresh), [])
+            self.assertTrue(fresh.version.startswith("restore-"))
         finally:
-            backup.close()
-
-    def test_restore_migrates_legacy_backup_and_removes_stale_sidecars(self) -> None:
-        legacy_path = self.create_legacy_database(filename="legacy-backup.db")
-        target_path = Path(self.temp_dir.name) / "restored.db"
-        Path(str(target_path) + "-wal").write_bytes(b"stale")
-        Path(str(target_path) + "-shm").write_bytes(b"stale")
+            fresh.close()
+        again = self.fresh_conn()
+        try:
+            self.assertEqual(marksix.validate_database_records(again), [])
+        finally:
+            again.close()
+    def test_restore_imports_legacy_sqlite_backup(self) -> None:
+        legacy_path = self.create_legacy_database()
+        target_path = Path(self.temp_dir.name) / "restored_data"
         with redirect_stdout(io.StringIO()):
             marksix.cmd_restore(
                 SimpleNamespace(db=str(target_path), input=legacy_path, force=False)
             )
         restored = marksix.connect_db(str(target_path))
         try:
-            self.assertEqual(restored.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
-            self.assertEqual(restored.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 1)
+            self.assertEqual(restored.execute("PRAGMA journal_mode").fetchone()[0], "parquet")
+            self.assertEqual(int(restored.execute("SELECT COUNT(*) FROM draws").fetchone()[0]), 1)
             self.assertEqual(marksix.validate_database_records(restored), [])
+            self.assertTrue((target_path / "current.json").is_file())
         finally:
             restored.close()
         self.assertFalse(Path(str(target_path) + "-wal").exists())
@@ -2280,13 +2234,13 @@ class MarkSixLocalTests(unittest.TestCase):
         legacy_path = self.create_legacy_database(
             filename="incomplete-legacy-backup.db", with_incomplete_run=True
         )
-        target_path = Path(self.temp_dir.name) / "rejected-restore.db"
+        target_path = Path(self.temp_dir.name) / "rejected-restore"
         with redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "record validation"):
+            with self.assertRaisesRegex(RuntimeError, "audit failed"):
                 marksix.cmd_restore(
                     SimpleNamespace(db=str(target_path), input=legacy_path, force=False)
                 )
-        self.assertFalse(target_path.exists())
+        self.assertFalse((target_path / "current.json").exists())
 
     def test_check_and_maintain_report_healthy_database(self) -> None:
         self.add_draws(1, 25)
@@ -2295,6 +2249,7 @@ class MarkSixLocalTests(unittest.TestCase):
         with redirect_stdout(check_output):
             marksix.cmd_check(SimpleNamespace(db=self.db_path))
         self.assertIn('"schema_version": 2', check_output.getvalue())
+        self.assertIn('"storage": "parquet"', check_output.getvalue())
 
         maintain_output = io.StringIO()
         with redirect_stdout(maintain_output):
@@ -2302,14 +2257,11 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn('"integrity_check"', maintain_output.getvalue())
         self.assertIn('"ok"', maintain_output.getvalue())
 
-    def test_check_reports_outdated_schema_without_crashing(self) -> None:
-        empty_path = str(Path(self.temp_dir.name) / "empty.db")
-        sqlite3.connect(empty_path).close()
-        output = io.StringIO()
-        with redirect_stdout(output):
-            with self.assertRaises(RuntimeError):
-                marksix.cmd_check(SimpleNamespace(db=empty_path))
-        self.assertIn("schema: missing", output.getvalue())
+    def test_check_reports_missing_snapshot(self) -> None:
+        empty_path = Path(self.temp_dir.name) / "empty_data"
+        empty_path.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            marksix.cmd_check(SimpleNamespace(db=str(empty_path)))
 
     def test_watch_rolls_back_failed_poll(self) -> None:
         args = SimpleNamespace(db=self.db_path, interval=1.0, once=False, max_polls=1)

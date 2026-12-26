@@ -7,15 +7,15 @@ import json
 import math
 import os
 import re
-import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from parquet_db import ParquetAuditError, ParquetDatabase, ParquetVersionConflictError
 from marksix_local import (
     BAYES_DEFAULT_PRIOR_ALPHA,
     BAYES_DEFAULT_PRIOR_SD,
@@ -81,6 +81,24 @@ _PAGE_DIAGNOSTICS_LOCK = threading.Lock()
 # the network on every page refresh. A failed attempt is also throttled so a
 # temporarily unreachable source cannot stall every request.
 DEFAULT_SYNC_COOLDOWN = 300.0
+
+
+def database_exists(db_path: str) -> bool:
+    """A Parquet data directory is usable once it has a current manifest."""
+    return (Path(db_path) / "current.json").is_file()
+
+
+@contextmanager
+def _open_db(db_path: str, shared: ParquetDatabase | None = None):
+    """Yield a short-lived connection, or reuse one supplied by the caller."""
+    if shared is not None:
+        yield shared
+        return
+    conn = connect_db(db_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 class AutoSyncManager:
@@ -169,7 +187,7 @@ class FreshnessMonitor:
         self._last_error = ""
 
     def check_once(self) -> dict:
-        if not Path(self.db_path).is_file():
+        if not database_exists(self.db_path):
             return {"status": "unknown", "reasons": ["no_database"]}
         with closing(connect_db(self.db_path)) as conn:
             report = assess_freshness(conn)
@@ -817,8 +835,14 @@ def render_assessment(*, static_mode: bool = False) -> str:
     return template.replace("__DESIGN_TOKENS_CSS__", _DESIGN_TOKENS_CSS)
 
 
-def render_home(db_path: str, issue_no: str = "", *, static_mode: bool = False) -> str:
-    with closing(connect_db(db_path)) as conn:
+def render_home(
+    db_path: str,
+    issue_no: str = "",
+    *,
+    static_mode: bool = False,
+    _conn: ParquetDatabase | None = None,
+) -> str:
+    with _open_db(db_path, _conn) as conn:
         latest = get_latest_draw(conn)
         sync_state = get_sync_state(conn)
         issues = get_draw_issues_desc(conn, limit=400)
@@ -1147,8 +1171,9 @@ def render_history(
     sort_mode: str = "rate",
     *,
     static_mode: bool = False,
+    _conn: ParquetDatabase | None = None,
 ) -> str:
-    with closing(connect_db(db_path)) as conn:
+    with _open_db(db_path, _conn) as conn:
         page_size = 50
         total = int(conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0])
         total_pages = max(1, (total + page_size - 1) // page_size)
@@ -1259,28 +1284,28 @@ def render_history(
     return _layout("历史开奖", body, static_mode=static_mode)
 
 
-def _page_diagnostics(conn: sqlite3.Connection, db_path: str) -> dict[str, object]:
+def _page_diagnostics(conn: ParquetDatabase, db_path: str) -> dict[str, object]:
     """Cached MC + Bayesian diagnostics shown on the review page.
 
-    The cache key covers both the main database file and its WAL sidecar, so any
-    sync/backtest write invalidates it automatically. Page-level MC uses 1000
-    replicates for a ~1-2s cold render; full-precision runs are available via
-    `marksix_local.py mc` / `bayes`.
+    The cache key is the immutable snapshot version plus content signatures, so
+    each committed snapshot invalidates it automatically while read-only page
+    views stay warm. Page-level MC uses 1000 replicates for a ~1-2s cold render;
+    full-precision runs are available via `marksix_local.py mc` / `bayes`.
     """
-    # Use a content fingerprint rather than WAL sidecar mtime/size, which can
-    # change on a plain read connection and defeat the cache.
-    try:
-        st = os.stat(db_path)
-        file_sig = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        file_sig = (0, 0)
+    version = getattr(conn, "version", None)
+    if version is None:
+        try:
+            manifest = json.loads((Path(db_path) / "current.json").read_text(encoding="utf-8"))
+            version = manifest.get("version")
+        except (OSError, ValueError):
+            version = None
     draw_sig = conn.execute(
         "SELECT COUNT(*), COALESCE(MAX(issue_no), '') FROM draws"
     ).fetchone()
     run_sig = conn.execute(
         "SELECT COUNT(*), COALESCE(MAX(reviewed_at), '') FROM prediction_runs WHERE status='REVIEWED'"
     ).fetchone()
-    key = (file_sig, tuple(draw_sig), tuple(run_sig))
+    key = (version, tuple(draw_sig), tuple(run_sig))
     with _PAGE_DIAGNOSTICS_LOCK:
         cached = PAGE_DIAGNOSTICS_CACHE.get(db_path)
         if cached is not None and cached[0] == key:
@@ -1438,8 +1463,13 @@ def _mc_bayes_cards(diag: dict[str, object]) -> str:
     return null_card + bayes_card + pool_card
 
 
-def render_review(db_path: str, *, static_mode: bool = False) -> str:
-    with closing(connect_db(db_path)) as conn:
+def render_review(
+    db_path: str,
+    *,
+    static_mode: bool = False,
+    _conn: ParquetDatabase | None = None,
+) -> str:
+    with _open_db(db_path, _conn) as conn:
         stats = get_review_stats(conn)
         recents = get_recent_reviews(conn, limit=30)
         significance = strategy_significance(conn)
@@ -1739,8 +1769,9 @@ def render_issue_review(
     issue_no: str,
     *,
     static_mode: bool = False,
+    _conn: ParquetDatabase | None = None,
 ) -> str:
-    with closing(connect_db(db_path)) as conn:
+    with _open_db(db_path, _conn) as conn:
 
         issues = get_draw_issues_desc(conn, limit=STATIC_ISSUE_LIMIT)
         selected_issue = issue_no if issue_no in issues else (issues[0] if issues else "")
@@ -1806,10 +1837,6 @@ def export_static_site(
 ) -> int:
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    with closing(connect_db(db_path)) as conn:
-        issues = get_draw_issues_desc(conn, limit=issue_limit)
-        total_draws = int(conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0])
-
     written = 0
 
     def write(name: str, content: str) -> None:
@@ -1817,27 +1844,41 @@ def export_static_site(
         (output / name).write_text(content, encoding="utf-8")
         written += 1
 
-    latest_issue = issues[0] if issues else ""
-    latest_home = render_home(db_path, latest_issue, static_mode=True)
-    write("index.html", latest_home)
-    for issue in issues:
-        write(f"issue-{_issue_slug(issue)}.html", render_home(db_path, issue, static_mode=True))
+    # One in-memory DuckDB connection serves every page: opening the snapshot
+    # is the expensive part, rendering each page from memory is milliseconds.
+    with closing(connect_db(db_path)) as conn:
+        issues = get_draw_issues_desc(conn, limit=issue_limit)
+        total_draws = int(conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0])
 
-    write("review.html", render_review(db_path, static_mode=True))
-    for issue in issues:
-        write(
-            f"review-{_issue_slug(issue)}.html",
-            render_issue_review(db_path, issue, static_mode=True),
-        )
-
-    total_pages = max(1, (total_draws + 49) // 50)
-    write("history.html", render_history(db_path, page=1, sort_mode="rate", static_mode=True))
-    for page in range(1, total_pages + 1):
-        for sort_mode in ("rate", "number"):
+        latest_issue = issues[0] if issues else ""
+        latest_home = render_home(db_path, latest_issue, static_mode=True, _conn=conn)
+        write("index.html", latest_home)
+        for issue in issues:
             write(
-                f"history-{sort_mode}-{page}.html",
-                render_history(db_path, page=page, sort_mode=sort_mode, static_mode=True),
+                f"issue-{_issue_slug(issue)}.html",
+                render_home(db_path, issue, static_mode=True, _conn=conn),
             )
+
+        write("review.html", render_review(db_path, static_mode=True, _conn=conn))
+        for issue in issues:
+            write(
+                f"review-{_issue_slug(issue)}.html",
+                render_issue_review(db_path, issue, static_mode=True, _conn=conn),
+            )
+
+        total_pages = max(1, (total_draws + 49) // 50)
+        write(
+            "history.html",
+            render_history(db_path, page=1, sort_mode="rate", static_mode=True, _conn=conn),
+        )
+        for page in range(1, total_pages + 1):
+            for sort_mode in ("rate", "number"):
+                write(
+                    f"history-{sort_mode}-{page}.html",
+                    render_history(
+                        db_path, page=page, sort_mode=sort_mode, static_mode=True, _conn=conn
+                    ),
+                )
 
     write("assessment.html", render_assessment(static_mode=True))
 
@@ -1852,7 +1893,7 @@ class Handler(BaseHTTPRequestHandler):
     freshness_monitor: FreshnessMonitor | None = None
 
     def _maybe_auto_sync(self) -> None:
-        if not self.auto_sync_enabled or not Path(self.db_path).is_file():
+        if not self.auto_sync_enabled or not database_exists(self.db_path):
             return
         AUTO_SYNC.maybe_sync(self.db_path, build_sync_args(self.db_path), self.sync_cooldown)
 
@@ -1891,13 +1932,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_html(render_assessment())
             return
         if parsed.path == "/api/freshness":
-            if not Path(self.db_path).is_file():
+            if not database_exists(self.db_path):
                 self._send_json(503, {"status": "error"})
                 return
             try:
                 with closing(connect_db(self.db_path)) as conn:
                     payload = assess_freshness(conn)
-            except sqlite3.Error:
+            except Exception:
                 self._send_json(503, {"status": "error"})
                 return
             monitor = self.freshness_monitor
@@ -1906,13 +1947,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, payload)
             return
         if parsed.path == "/healthz":
-            if not Path(self.db_path).is_file():
+            if not database_exists(self.db_path):
                 self._send_json(503, {"status": "error"})
                 return
             try:
                 with closing(connect_db(self.db_path)) as conn:
                     conn.execute("SELECT 1").fetchone()
-            except sqlite3.Error:
+            except Exception:
                 self._send_json(503, {"status": "error"})
             else:
                 self._send_json(200, {"status": "ok"})
@@ -1945,7 +1986,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Local Mark Six dashboard web server")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=8081, help="Bind port")
-    parser.add_argument("--db", default=DB_PATH_DEFAULT, help="SQLite db path")
+    parser.add_argument("--db", default=DB_PATH_DEFAULT, help="Parquet data directory")
     parser.add_argument("--export", metavar="DIR", help="Export static site to DIR and exit")
     parser.add_argument(
         "--no-auto-sync",

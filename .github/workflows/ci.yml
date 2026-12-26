@@ -29,21 +29,21 @@ jobs:
         run: python3 -m pip install -r requirements.txt
 
       - name: Compile Python sources
-        run: python3 -m compileall -q marksix_local.py web_app.py tests
+        run: python3 -m compileall -q marksix_local.py web_app.py parquet_store.py parquet_db.py tests
 
       - name: Run tests
         run: python3 -m unittest discover -s tests -v
 
       - name: Bootstrap and validate temporary database
         run: |
-          python3 marksix_local.py --db /tmp/marksix-ci.db bootstrap --csv Mark_Six.csv
-          python3 marksix_local.py --db /tmp/marksix-ci.db check
+          python3 marksix_local.py --db /tmp/marksix-ci-parquet bootstrap --csv Mark_Six.csv
+          python3 marksix_local.py --db /tmp/marksix-ci-parquet check
 
       - name: Validate static export
         shell: bash
         run: |
           set -euo pipefail
-          python3 web_app.py --db /tmp/marksix-ci.db --export /tmp/marksix-ci-public
+          python3 web_app.py --db /tmp/marksix-ci-parquet --export /tmp/marksix-ci-public
           for file in index.html review.html history.html; do
             test -s "/tmp/marksix-ci-public/$file" || { echo "Missing or empty: $file" >&2; exit 1; }
           done

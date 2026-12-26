@@ -18,8 +18,21 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
+from parquet_db import (
+    DEFAULT_DATA_DIR,
+    ParquetAuditError,
+    ParquetDatabase,
+    ParquetVersionConflictError,
+    audit_legacy_tables,
+)
+from parquet_store import (
+    backup_snapshot as backup_parquet_snapshot,
+    export_parquet_from_sqlite,
+    restore_snapshot as restore_parquet_snapshot,
+)
+
 SCRIPT_DIR = Path(__file__).resolve().parent
-DB_PATH_DEFAULT = str(SCRIPT_DIR / "marksix_local.db")
+DB_PATH_DEFAULT = str(DEFAULT_DATA_DIR)
 CSV_PATH_DEFAULT = str(SCRIPT_DIR / "Mark_Six.csv")
 OFFICIAL_URL_DEFAULT = "https://bet.hkjc.com/contentserver/jcbw/cmc/last30draw.json"
 MARKSIX6_URL_DEFAULT = "https://api3.marksix6.net/lottery_api.php?type=hk"
@@ -115,573 +128,82 @@ def validate_draw_record(record: DrawRecord) -> None:
         raise ValueError(f"{record.issue_no} special number duplicates a main number")
 
 
-def connect_db(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path, timeout=30)
-    conn.row_factory = sqlite3.Row
+def connect_db(db_path: str = DB_PATH_DEFAULT) -> ParquetDatabase:
+    """Open the versioned Parquet database (``db_path`` is a data directory).
+
+    The legacy SQLite file is only used by ``parquet_store.py export`` during
+    migration; the live CLI, scanner and web app all open snapshot directories.
+    """
+    path = Path(db_path)
+    if path.is_file():
+        raise ValueError(
+            f"{path} is a file, not a Parquet data directory. "
+            "Import a legacy SQLite database with: "
+            "python3 parquet_store.py export --db <file> --data-dir <dir>"
+        )
+    conn = ParquetDatabase(path)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
-def _create_schema(conn: sqlite3.Connection) -> None:
-    statements = (
-        """
-        CREATE TABLE IF NOT EXISTS draws (
-            issue_no TEXT PRIMARY KEY,
-            draw_date TEXT NOT NULL,
-            numbers_json TEXT NOT NULL,
-            special_number INTEGER NOT NULL,
-            source TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS prediction_runs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            issue_no TEXT NOT NULL,
-            strategy TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'PENDING',
-            hit_count INTEGER,
-            hit_rate REAL,
-            hit_count_10 INTEGER,
-            hit_rate_10 REAL,
-            hit_count_14 INTEGER,
-            hit_rate_14 REAL,
-            hit_count_20 INTEGER,
-            hit_rate_20 REAL,
-            special_hit INTEGER,
-            created_at TEXT NOT NULL,
-            reviewed_at TEXT,
-            UNIQUE(issue_no, strategy)
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS prediction_picks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id INTEGER NOT NULL,
-            pick_type TEXT NOT NULL DEFAULT 'MAIN',
-            number INTEGER NOT NULL,
-            rank INTEGER NOT NULL,
-            score REAL NOT NULL,
-            reason TEXT NOT NULL,
-            UNIQUE(run_id, number),
-            FOREIGN KEY(run_id) REFERENCES prediction_runs(id) ON DELETE CASCADE
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS prediction_pools (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id INTEGER NOT NULL,
-            pool_size INTEGER NOT NULL,
-            numbers_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            UNIQUE(run_id, pool_size),
-            FOREIGN KEY(run_id) REFERENCES prediction_runs(id) ON DELETE CASCADE
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS model_state (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """,
-    )
-    for statement in statements:
-        conn.execute(statement)
-
-
-def _create_indexes(conn: sqlite3.Connection) -> None:
-    statements = (
-        "CREATE INDEX IF NOT EXISTS idx_draws_date_issue ON draws(draw_date DESC, issue_no DESC)",
-        """
-        CREATE INDEX IF NOT EXISTS idx_prediction_runs_issue_status
-            ON prediction_runs(issue_no, status)
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS idx_prediction_runs_status_created
-            ON prediction_runs(status, created_at DESC)
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS idx_prediction_runs_strategy_status_issue
-            ON prediction_runs(strategy, status, issue_no DESC)
-        """,
-        """
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_prediction_picks_run_type_rank
-            ON prediction_picks(run_id, pick_type, rank)
-        """,
-        """
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_prediction_picks_one_special
-            ON prediction_picks(run_id) WHERE pick_type = 'SPECIAL'
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS idx_prediction_pools_size_run
-            ON prediction_pools(pool_size, run_id)
-        """,
-    )
-    for statement in statements:
-        conn.execute(statement)
-
-
-def _install_storage_constraints(conn: sqlite3.Connection) -> None:
-    draw_invalid = """
-        NEW.issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
-        OR NEW.draw_date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
-        OR date(NEW.draw_date) IS NULL
-        OR date(NEW.draw_date) <> NEW.draw_date
-        OR json_valid(NEW.numbers_json) = 0
-        OR CASE WHEN json_valid(NEW.numbers_json) = 0 THEN 0 ELSE
-            json_type(NEW.numbers_json) <> 'array'
-            OR json_array_length(NEW.numbers_json) <> 6
-            OR EXISTS (
-                SELECT 1 FROM json_each(NEW.numbers_json)
-                WHERE type <> 'integer' OR value < 1 OR value > 49
-            )
-            OR (SELECT COUNT(DISTINCT value) FROM json_each(NEW.numbers_json)) <> 6
-            OR EXISTS (
-                SELECT 1 FROM json_each(NEW.numbers_json)
-                WHERE value = NEW.special_number
-            )
-        END = 1
-        OR typeof(NEW.special_number) <> 'integer'
-        OR NEW.special_number < 1
-        OR NEW.special_number > 49
-    """
-    run_invalid = """
-        NEW.issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
-        OR trim(NEW.strategy) = ''
-        OR NEW.status NOT IN ('PENDING', 'REVIEWED')
-        OR (NEW.status = 'PENDING' AND (
-            NEW.hit_count IS NOT NULL OR NEW.hit_rate IS NOT NULL
-            OR NEW.hit_count_10 IS NOT NULL OR NEW.hit_rate_10 IS NOT NULL
-            OR NEW.hit_count_14 IS NOT NULL OR NEW.hit_rate_14 IS NOT NULL
-            OR NEW.hit_count_20 IS NOT NULL OR NEW.hit_rate_20 IS NOT NULL
-            OR NEW.special_hit IS NOT NULL OR NEW.reviewed_at IS NOT NULL
-        ))
-        OR (NEW.status = 'REVIEWED' AND (
-            NEW.hit_count IS NULL OR NEW.hit_rate IS NULL
-            OR NEW.hit_count_10 IS NULL OR NEW.hit_rate_10 IS NULL
-            OR NEW.hit_count_14 IS NULL OR NEW.hit_rate_14 IS NULL
-            OR NEW.hit_count_20 IS NULL OR NEW.hit_rate_20 IS NULL
-            OR NEW.special_hit IS NULL OR NEW.reviewed_at IS NULL
-            OR typeof(NEW.hit_count) <> 'integer'
-            OR NEW.hit_count < 0 OR NEW.hit_count > 6
-            OR typeof(NEW.hit_rate) NOT IN ('integer', 'real')
-            OR NEW.hit_rate < 0 OR NEW.hit_rate > 1
-            OR abs(NEW.hit_rate - NEW.hit_count / 6.0) > 0.00011
-            OR typeof(NEW.hit_count_10) <> 'integer'
-            OR NEW.hit_count_10 < 0 OR NEW.hit_count_10 > 6
-            OR typeof(NEW.hit_rate_10) NOT IN ('integer', 'real')
-            OR NEW.hit_rate_10 < 0 OR NEW.hit_rate_10 > 1
-            OR abs(NEW.hit_rate_10 - NEW.hit_count_10 / 6.0) > 0.00011
-            OR typeof(NEW.hit_count_14) <> 'integer'
-            OR NEW.hit_count_14 < 0 OR NEW.hit_count_14 > 6
-            OR typeof(NEW.hit_rate_14) NOT IN ('integer', 'real')
-            OR NEW.hit_rate_14 < 0 OR NEW.hit_rate_14 > 1
-            OR abs(NEW.hit_rate_14 - NEW.hit_count_14 / 6.0) > 0.00011
-            OR typeof(NEW.hit_count_20) <> 'integer'
-            OR NEW.hit_count_20 < 0 OR NEW.hit_count_20 > 6
-            OR typeof(NEW.hit_rate_20) NOT IN ('integer', 'real')
-            OR NEW.hit_rate_20 < 0 OR NEW.hit_rate_20 > 1
-            OR abs(NEW.hit_rate_20 - NEW.hit_count_20 / 6.0) > 0.00011
-            OR typeof(NEW.special_hit) <> 'integer'
-            OR NEW.special_hit NOT IN (0, 1)
-        ))
-    """
-    pick_invalid = """
-        NEW.pick_type NOT IN ('MAIN', 'SPECIAL')
-        OR typeof(NEW.number) <> 'integer'
-        OR NEW.number < 1 OR NEW.number > 49
-        OR typeof(NEW.rank) <> 'integer'
-        OR NEW.rank < 1 OR NEW.rank > 49
-        OR typeof(NEW.score) NOT IN ('integer', 'real')
-        OR trim(NEW.reason) = ''
-        OR (NEW.pick_type = 'MAIN' AND (
-            SELECT COUNT(*) FROM prediction_picks
-            WHERE run_id = NEW.run_id AND pick_type = 'MAIN' AND id <> NEW.id
-        ) >= 6)
-        OR (NEW.pick_type = 'SPECIAL' AND (
-            SELECT COUNT(*) FROM prediction_picks
-            WHERE run_id = NEW.run_id AND pick_type = 'SPECIAL' AND id <> NEW.id
-        ) >= 1)
-    """
-    pool_invalid = """
-        NEW.pool_size NOT IN (6, 10, 14, 20)
-        OR json_valid(NEW.numbers_json) = 0
-        OR CASE WHEN json_valid(NEW.numbers_json) = 0 THEN 0 ELSE
-            json_type(NEW.numbers_json) <> 'array'
-            OR json_array_length(NEW.numbers_json) <> NEW.pool_size
-            OR EXISTS (
-                SELECT 1 FROM json_each(NEW.numbers_json)
-                WHERE type <> 'integer' OR value < 1 OR value > 49
-            )
-            OR (SELECT COUNT(DISTINCT value) FROM json_each(NEW.numbers_json)) <> NEW.pool_size
-        END = 1
-    """
-    statements = [
-        f"""
-        CREATE TRIGGER IF NOT EXISTS trg_draws_insert_validate
-        BEFORE INSERT ON draws FOR EACH ROW
-        WHEN {draw_invalid}
-        BEGIN SELECT RAISE(ABORT, 'invalid draw record'); END
-        """,
-        f"""
-        CREATE TRIGGER IF NOT EXISTS trg_draws_update_validate
-        BEFORE UPDATE ON draws FOR EACH ROW
-        WHEN {draw_invalid}
-        BEGIN SELECT RAISE(ABORT, 'invalid draw record'); END
-        """,
-        f"""
-        CREATE TRIGGER IF NOT EXISTS trg_prediction_runs_insert_validate
-        BEFORE INSERT ON prediction_runs FOR EACH ROW
-        WHEN {run_invalid}
-        BEGIN SELECT RAISE(ABORT, 'invalid prediction run'); END
-        """,
-        f"""
-        CREATE TRIGGER IF NOT EXISTS trg_prediction_runs_update_validate
-        BEFORE UPDATE ON prediction_runs FOR EACH ROW
-        WHEN {run_invalid}
-        BEGIN SELECT RAISE(ABORT, 'invalid prediction run'); END
-        """,
-        f"""
-        CREATE TRIGGER IF NOT EXISTS trg_prediction_picks_insert_validate
-        BEFORE INSERT ON prediction_picks FOR EACH ROW
-        WHEN {pick_invalid}
-        BEGIN SELECT RAISE(ABORT, 'invalid prediction pick'); END
-        """,
-        f"""
-        CREATE TRIGGER IF NOT EXISTS trg_prediction_picks_update_validate
-        BEFORE UPDATE ON prediction_picks FOR EACH ROW
-        WHEN {pick_invalid}
-        BEGIN SELECT RAISE(ABORT, 'invalid prediction pick'); END
-        """,
-        f"""
-        CREATE TRIGGER IF NOT EXISTS trg_prediction_pools_insert_validate
-        BEFORE INSERT ON prediction_pools FOR EACH ROW
-        WHEN {pool_invalid}
-        BEGIN SELECT RAISE(ABORT, 'invalid prediction pool'); END
-        """,
-        f"""
-        CREATE TRIGGER IF NOT EXISTS trg_prediction_pools_update_validate
-        BEFORE UPDATE ON prediction_pools FOR EACH ROW
-        WHEN {pool_invalid}
-        BEGIN SELECT RAISE(ABORT, 'invalid prediction pool'); END
-        """,
-        """
-        CREATE TRIGGER IF NOT EXISTS trg_model_state_insert_validate
-        BEFORE INSERT ON model_state FOR EACH ROW
-        WHEN trim(NEW.key) = '' OR trim(NEW.updated_at) = ''
-        BEGIN SELECT RAISE(ABORT, 'invalid model state'); END
-        """,
-        """
-        CREATE TRIGGER IF NOT EXISTS trg_model_state_update_validate
-        BEFORE UPDATE ON model_state FOR EACH ROW
-        WHEN trim(NEW.key) = '' OR trim(NEW.updated_at) = ''
-        BEGIN SELECT RAISE(ABORT, 'invalid model state'); END
-        """,
-    ]
-    for statement in statements:
-        conn.execute(statement)
-
-
-def init_db(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if version > SCHEMA_VERSION:
-            raise RuntimeError(
-                f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}."
-            )
-        _create_schema(conn)
-        _ensure_migrations(conn)
-        _create_indexes(conn)
-        _install_storage_constraints(conn)
-        if version < SCHEMA_VERSION:
-            integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
-            if integrity != ["ok"]:
-                raise RuntimeError(f"Database migration failed integrity check: {integrity}")
-            foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
-            if foreign_keys:
-                raise RuntimeError(
-                    f"Database migration failed foreign key check: {len(foreign_keys)} issue(s)"
-                )
-            issues = validate_database_records(conn, allow_incomplete_legacy=True)
-            if issues:
-                sample = "; ".join(issues[:5])
-                raise RuntimeError(
-                    f"Database migration to v{SCHEMA_VERSION} failed validation: {sample}"
-                )
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+def init_db(conn: ParquetDatabase) -> None:
+    """Ensure the snapshot data directory has a published database."""
+    if not isinstance(conn, ParquetDatabase):
+        raise TypeError("init_db requires a ParquetDatabase connection")
+    if conn.needs_initial_publish:
         conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
 
 
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-    ).fetchone() is not None
+def _table_exists(conn: ParquetDatabase, table: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = 'main' AND table_name = ?",
+            (table,),
+        ).fetchone()
+        is not None
+    )
 
 
-def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
-    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    return any(r["name"] == column for r in rows)
-
-
-def _ensure_migrations(conn: sqlite3.Connection) -> None:
-    if not _column_exists(conn, "prediction_picks", "pick_type"):
-        conn.execute("ALTER TABLE prediction_picks ADD COLUMN pick_type TEXT NOT NULL DEFAULT 'MAIN'")
-    if not _column_exists(conn, "prediction_runs", "special_hit"):
-        conn.execute("ALTER TABLE prediction_runs ADD COLUMN special_hit INTEGER")
-    if not _column_exists(conn, "prediction_runs", "hit_count_10"):
-        conn.execute("ALTER TABLE prediction_runs ADD COLUMN hit_count_10 INTEGER")
-    if not _column_exists(conn, "prediction_runs", "hit_rate_10"):
-        conn.execute("ALTER TABLE prediction_runs ADD COLUMN hit_rate_10 REAL")
-    if not _column_exists(conn, "prediction_runs", "hit_count_14"):
-        conn.execute("ALTER TABLE prediction_runs ADD COLUMN hit_count_14 INTEGER")
-    if not _column_exists(conn, "prediction_runs", "hit_rate_14"):
-        conn.execute("ALTER TABLE prediction_runs ADD COLUMN hit_rate_14 REAL")
-    if not _column_exists(conn, "prediction_runs", "hit_count_20"):
-        conn.execute("ALTER TABLE prediction_runs ADD COLUMN hit_count_20 INTEGER")
-    if not _column_exists(conn, "prediction_runs", "hit_rate_20"):
-        conn.execute("ALTER TABLE prediction_runs ADD COLUMN hit_rate_20 REAL")
+def _column_exists(conn: ParquetDatabase, table: str, column: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = 'main' AND table_name = ? AND column_name = ?",
+            (table, column),
+        ).fetchone()
+        is not None
+    )
 
 
 def validate_database_records(
-    conn: sqlite3.Connection, limit: int = 20, allow_incomplete_legacy: bool = False
+    conn: ParquetDatabase, limit: int = 20, allow_incomplete_legacy: bool = False
 ) -> List[str]:
-    required_columns = {
-        "draws": ("issue_no", "draw_date", "numbers_json", "special_number"),
-        "prediction_runs": (
-            "id", "issue_no", "strategy", "status", "hit_count", "hit_rate",
-            "hit_count_10", "hit_rate_10", "hit_count_14", "hit_rate_14",
-            "hit_count_20", "hit_rate_20", "special_hit", "created_at", "reviewed_at",
-        ),
-        "prediction_picks": ("id", "run_id", "pick_type", "number", "rank", "score", "reason"),
-        "prediction_pools": ("id", "run_id", "pool_size", "numbers_json", "created_at"),
-        "model_state": ("key", "value", "updated_at"),
-    }
-    missing = [
-        f"{table}.{column}"
-        for table, columns in required_columns.items()
-        for column in columns
-        if not _column_exists(conn, table, column)
-    ]
-    if missing:
-        return [f"schema: missing {', '.join(missing)}; run maintain to migrate"]
-
-    legacy_run_query = """
-        SELECT printf('run %s (%s): invalid issue/strategy/status', id, strategy)
-        FROM prediction_runs
-        WHERE issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
-           OR trim(strategy) = ''
-           OR status NOT IN ('PENDING', 'REVIEWED')
-    """
-    checks = (
-        (
-            "draw",
-            """
-            SELECT printf('draw %s: invalid issue/date/numbers', issue_no)
-            FROM draws
-            WHERE issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
-               OR draw_date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
-               OR date(draw_date) IS NULL
-               OR date(draw_date) <> draw_date
-               OR json_valid(numbers_json) = 0
-               OR CASE WHEN json_valid(numbers_json) = 0 THEN 0 ELSE
-                    json_type(numbers_json) <> 'array'
-                    OR json_array_length(numbers_json) <> 6
-                    OR EXISTS (
-                        SELECT 1 FROM json_each(numbers_json)
-                        WHERE type <> 'integer' OR value < 1 OR value > 49
-                    )
-                    OR (SELECT COUNT(DISTINCT value) FROM json_each(numbers_json)) <> 6
-                    OR EXISTS (
-                        SELECT 1 FROM json_each(numbers_json)
-                        WHERE value = special_number
-                    )
-                  END = 1
-               OR typeof(special_number) <> 'integer'
-               OR special_number < 1 OR special_number > 49
-            """,
-        ),
-        (
-            "run",
-            legacy_run_query if allow_incomplete_legacy else """
-            SELECT printf('run %s (%s): invalid status or metrics', id, strategy)
-            FROM prediction_runs
-            WHERE issue_no NOT GLOB '[0-9][0-9]/[0-9][0-9][0-9]'
-               OR trim(strategy) = ''
-               OR status NOT IN ('PENDING', 'REVIEWED')
-               OR (status = 'PENDING' AND (
-                    hit_count IS NOT NULL OR hit_rate IS NOT NULL
-                    OR hit_count_10 IS NOT NULL OR hit_rate_10 IS NOT NULL
-                    OR hit_count_14 IS NOT NULL OR hit_rate_14 IS NOT NULL
-                    OR hit_count_20 IS NOT NULL OR hit_rate_20 IS NOT NULL
-                    OR special_hit IS NOT NULL OR reviewed_at IS NOT NULL
-               ))
-               OR (status = 'REVIEWED' AND (
-                    hit_count IS NULL OR hit_rate IS NULL
-                    OR hit_count_10 IS NULL OR hit_rate_10 IS NULL
-                    OR hit_count_14 IS NULL OR hit_rate_14 IS NULL
-                    OR hit_count_20 IS NULL OR hit_rate_20 IS NULL
-                    OR special_hit IS NULL OR reviewed_at IS NULL
-                    OR typeof(hit_count) <> 'integer'
-                    OR hit_count < 0 OR hit_count > 6
-                    OR typeof(hit_rate) NOT IN ('integer', 'real')
-                    OR hit_rate < 0 OR hit_rate > 1
-                    OR abs(hit_rate - hit_count / 6.0) > 0.00011
-                    OR typeof(hit_count_10) <> 'integer'
-                    OR hit_count_10 < 0 OR hit_count_10 > 6
-                    OR typeof(hit_rate_10) NOT IN ('integer', 'real')
-                    OR hit_rate_10 < 0 OR hit_rate_10 > 1
-                    OR abs(hit_rate_10 - hit_count_10 / 6.0) > 0.00011
-                    OR typeof(hit_count_14) <> 'integer'
-                    OR hit_count_14 < 0 OR hit_count_14 > 6
-                    OR typeof(hit_rate_14) NOT IN ('integer', 'real')
-                    OR hit_rate_14 < 0 OR hit_rate_14 > 1
-                    OR abs(hit_rate_14 - hit_count_14 / 6.0) > 0.00011
-                    OR typeof(hit_count_20) <> 'integer'
-                    OR hit_count_20 < 0 OR hit_count_20 > 6
-                    OR typeof(hit_rate_20) NOT IN ('integer', 'real')
-                    OR hit_rate_20 < 0 OR hit_rate_20 > 1
-                    OR abs(hit_rate_20 - hit_count_20 / 6.0) > 0.00011
-                    OR typeof(special_hit) <> 'integer'
-                    OR special_hit NOT IN (0, 1)
-               ))
-               OR (status = 'REVIEWED' AND NOT EXISTS (
-                    SELECT 1 FROM draws d WHERE d.issue_no = prediction_runs.issue_no
-               ))
-            """,
-        ),
-        (
-            "pick",
-            """
-            SELECT printf('pick %s: invalid type/number/rank/score/reason', id)
-            FROM prediction_picks
-            WHERE pick_type NOT IN ('MAIN', 'SPECIAL')
-               OR typeof(number) <> 'integer'
-               OR number < 1 OR number > 49
-               OR typeof(rank) <> 'integer'
-               OR rank < 1 OR rank > 49
-               OR typeof(score) NOT IN ('integer', 'real')
-               OR trim(reason) = ''
-            """,
-        ),
-        (
-            "run_picks",
-            """
-            SELECT printf(
-                'run %s (%s): expected 6 MAIN and 1 SPECIAL, got %d and %d',
-                r.id, r.strategy,
-                SUM(CASE WHEN p.pick_type = 'MAIN' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN p.pick_type = 'SPECIAL' THEN 1 ELSE 0 END)
-            )
-            FROM prediction_runs r
-            LEFT JOIN prediction_picks p ON p.run_id = r.id
-            GROUP BY r.id
-            HAVING SUM(CASE WHEN p.pick_type = 'MAIN' THEN 1 ELSE 0 END) <> 6
-                OR SUM(CASE WHEN p.pick_type = 'SPECIAL' THEN 1 ELSE 0 END) <> 1
-            """,
-        ),
-        (
-            "pool",
-            """
-            SELECT printf('pool %s: invalid size/numbers', id)
-            FROM prediction_pools
-            WHERE pool_size NOT IN (6, 10, 14, 20)
-               OR json_valid(numbers_json) = 0
-               OR CASE WHEN json_valid(numbers_json) = 0 THEN 0 ELSE
-                    json_type(numbers_json) <> 'array'
-                    OR json_array_length(numbers_json) <> pool_size
-                    OR EXISTS (
-                        SELECT 1 FROM json_each(numbers_json)
-                        WHERE type <> 'integer' OR value < 1 OR value > 49
-                    )
-                    OR (SELECT COUNT(DISTINCT value) FROM json_each(numbers_json)) <> pool_size
-                  END = 1
-            """,
-        ),
-        (
-            "run_pools",
-            """
-            SELECT printf('run %s: expected candidate pools 6/10/14/20', r.id)
-            FROM prediction_runs r
-            WHERE (
-                SELECT COUNT(*) FROM prediction_pools p
-                WHERE p.run_id = r.id AND p.pool_size IN (6, 10, 14, 20)
-            ) <> 4
-            """,
-        ),
-        (
-            "pool6_mismatch",
-            """
-            SELECT printf('pool %s: 6-number pool does not match MAIN picks', p.id)
-            FROM prediction_pools p
-            WHERE p.pool_size = 6
-              AND CASE WHEN json_valid(p.numbers_json) THEN (
-                  SELECT COUNT(*)
-                  FROM json_each(p.numbers_json) j
-                  JOIN prediction_picks pk
-                    ON pk.run_id = p.run_id
-                   AND pk.pick_type = 'MAIN'
-                   AND pk.number = j.value
-              ) <> 6 ELSE 0 END
-            """,
-        ),
+    """Validate row invariants with DuckDB SQL; strict mode checks completeness."""
+    return audit_legacy_tables(
+        conn, strict=not allow_incomplete_legacy, limit=limit
     )
-    issues: List[str] = []
-    for label, query in checks:
-        if allow_incomplete_legacy and label in {"run_picks", "run_pools", "pool6_mismatch"}:
-            continue
-        rows = conn.execute(query + " LIMIT ?", (limit,)).fetchall()
-        issues.extend(str(row[0]) for row in rows)
-        if len(issues) >= limit:
-            return issues[:limit]
+
+
+def validate_schema_objects(conn: ParquetDatabase) -> List[str]:
+    required_tables = (
+        "draws",
+        "prediction_runs",
+        "prediction_picks",
+        "prediction_pools",
+        "model_state",
+    )
+    issues = [
+        f"schema object missing: table {table}"
+        for table in required_tables
+        if not _table_exists(conn, table)
+    ]
     return issues
 
 
-def validate_schema_objects(conn: sqlite3.Connection) -> List[str]:
-    required = {
-        "index": (
-            "idx_draws_date_issue",
-            "idx_prediction_runs_issue_status",
-            "idx_prediction_runs_status_created",
-            "idx_prediction_runs_strategy_status_issue",
-            "idx_prediction_picks_run_type_rank",
-            "idx_prediction_picks_one_special",
-            "idx_prediction_pools_size_run",
-        ),
-        "trigger": (
-            "trg_draws_insert_validate",
-            "trg_draws_update_validate",
-            "trg_prediction_runs_insert_validate",
-            "trg_prediction_runs_update_validate",
-            "trg_prediction_picks_insert_validate",
-            "trg_prediction_picks_update_validate",
-            "trg_prediction_pools_insert_validate",
-            "trg_prediction_pools_update_validate",
-            "trg_model_state_insert_validate",
-            "trg_model_state_update_validate",
-        ),
-    }
-    issues: List[str] = []
-    for object_type, names in required.items():
-        for name in names:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
-                (object_type, name),
-            ).fetchone()
-            if not exists:
-                issues.append(f"schema object missing: {object_type} {name}")
-    return issues
-
-
-def get_database_status(conn: sqlite3.Connection) -> Dict[str, object]:
+def get_database_status(conn: ParquetDatabase) -> Dict[str, object]:
     tables = ("draws", "prediction_runs", "prediction_picks", "prediction_pools", "model_state")
     counts = {
         table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
@@ -689,18 +211,19 @@ def get_database_status(conn: sqlite3.Connection) -> Dict[str, object]:
         else 0
         for table in tables
     }
-    integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
-    foreign_keys = [dict(row) for row in conn.execute("PRAGMA foreign_key_check").fetchall()]
+    issues = validate_database_records(conn)
     return {
         "schema_version": int(conn.execute("PRAGMA user_version").fetchone()[0]),
         "counts": counts,
-        "integrity_check": integrity,
-        "foreign_key_check": foreign_keys,
+        "integrity_check": ["ok"] if not issues else list(issues[:5]),
+        "foreign_key_check": [],
         "schema_object_issues": validate_schema_objects(conn),
-        "record_issues": validate_database_records(conn),
-        "page_count": int(conn.execute("PRAGMA page_count").fetchone()[0]),
-        "freelist_count": int(conn.execute("PRAGMA freelist_count").fetchone()[0]),
+        "record_issues": issues,
+        "page_count": 0,
+        "freelist_count": 0,
         "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]),
+        "storage": "parquet",
+        "snapshot": conn.snapshot_info,
     }
 
 
@@ -3014,7 +2537,7 @@ def get_review_stats(conn: sqlite3.Connection) -> List[sqlite3.Row]:
         FROM prediction_runs
         WHERE status='REVIEWED'
         GROUP BY strategy
-        ORDER BY avg_rate DESC
+        ORDER BY avg_rate DESC, strategy ASC
         """
     ).fetchall()
 
@@ -3038,7 +2561,7 @@ def strategy_significance(conn: sqlite3.Connection) -> List[Dict[str, object]]:
         """
         SELECT strategy, COUNT(*) AS c, AVG(hit_count) AS avg_hit
         FROM prediction_runs WHERE status='REVIEWED'
-        GROUP BY strategy ORDER BY avg_hit DESC
+        GROUP BY strategy ORDER BY avg_hit DESC, strategy ASC
         """
     ).fetchall()
     result: List[Dict[str, object]] = []
@@ -3108,7 +2631,7 @@ def mc_null_diagnostics(
         SELECT strategy, COUNT(*) AS c, AVG(hit_count) AS avg_hit
         FROM prediction_runs
         WHERE status='REVIEWED' AND hit_count IS NOT NULL
-        GROUP BY strategy ORDER BY avg_hit DESC
+        GROUP BY strategy ORDER BY avg_hit DESC, strategy ASC
         """
     ).fetchall()
     if not rows:
@@ -3844,7 +3367,7 @@ def bayes_strategy_shrinkage(
         SELECT strategy, COUNT(*) AS c, AVG(hit_count) AS avg_hit
         FROM prediction_runs
         WHERE status='REVIEWED' AND hit_count IS NOT NULL
-        GROUP BY strategy ORDER BY avg_hit DESC
+        GROUP BY strategy ORDER BY avg_hit DESC, strategy ASC
         """
     ).fetchall()
     if not rows:
@@ -4736,128 +4259,25 @@ def refresh_after_sync(
     return mined_cfg, reviewed, bt_issues, bt_runs, issue, patched
 
 
-def _backup_database_file(source_path: str, destination_path: str) -> None:
-    source = connect_db(source_path)
-    try:
-        destination = sqlite3.connect(destination_path, timeout=30)
-        try:
-            source.backup(destination)
-            destination.commit()
-        finally:
-            destination.close()
-    finally:
-        source.close()
-
-
-def _assert_database_healthy(path: str, validate_records: bool = False) -> None:
-    conn = connect_db(path)
-    try:
-        integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check").fetchall()]
-        foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
-        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if integrity != ["ok"]:
-            raise RuntimeError(f"Database integrity check failed for {path}: {integrity}")
-        if foreign_keys:
-            raise RuntimeError(f"Database foreign key check failed for {path}: {len(foreign_keys)} issue(s)")
-        if version > SCHEMA_VERSION:
-            raise RuntimeError(
-                f"Database schema version {version} is newer than supported version {SCHEMA_VERSION}."
-            )
-        if validate_records and version == SCHEMA_VERSION:
-            schema_issues = validate_schema_objects(conn)
-            if schema_issues:
-                raise RuntimeError(
-                    f"Database schema object validation failed for {path}: {'; '.join(schema_issues[:5])}"
-                )
-            issues = validate_database_records(conn)
-            if issues:
-                raise RuntimeError(f"Database record validation failed for {path}: {'; '.join(issues[:5])}")
-    finally:
-        conn.close()
-
-
-def _migrate_database_file(path: str) -> None:
-    conn = connect_db(path)
-    try:
-        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if version < SCHEMA_VERSION:
-            init_db(conn)
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        conn.close()
-
-
-def _remove_database_sidecars(path: Path) -> None:
-    for suffix in ("-wal", "-shm"):
-        Path(str(path) + suffix).unlink(missing_ok=True)
-
-
 def cmd_backup(args: argparse.Namespace) -> None:
-    source_path = Path(args.db)
-    output_path = Path(args.output).expanduser()
-    if not source_path.exists():
-        raise FileNotFoundError(f"Database not found: {source_path}")
-    if output_path.exists() and not args.force:
-        raise FileExistsError(f"Backup already exists: {output_path} (use --force to overwrite)")
-    if source_path.resolve() == output_path.resolve():
-        raise ValueError("Backup output must differ from the source database")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(
-        prefix=f".{output_path.name}.", suffix=".tmp", dir=str(output_path.parent)
-    )
-    os.close(fd)
-    try:
-        _backup_database_file(str(source_path), temp_name)
-        _assert_database_healthy(temp_name, validate_records=True)
-        if output_path.exists() and not args.force:
-            raise FileExistsError(f"Backup already exists: {output_path}")
-        _remove_database_sidecars(output_path)
-        os.replace(temp_name, output_path)
-    finally:
-        Path(temp_name).unlink(missing_ok=True)
-    print(f"Backup created: {output_path} ({output_path.stat().st_size} bytes)")
+    output = backup_parquet_snapshot(args.db, args.output, force=args.force)
+    print(f"Backup created: {output} ({output.stat().st_size} bytes)")
 
 
 def cmd_restore(args: argparse.Namespace) -> None:
-    source_path = Path(args.input).expanduser()
-    target_path = Path(args.db)
-    if not source_path.exists():
-        raise FileNotFoundError(f"Backup not found: {source_path}")
-    if source_path.resolve() == target_path.resolve():
-        raise ValueError("Restore input must differ from the target database")
-    if target_path.exists() and not args.force:
-        raise FileExistsError(f"Target database already exists: {target_path} (use --force to overwrite)")
-    _assert_database_healthy(str(source_path), validate_records=True)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(
-        prefix=f".{target_path.name}.", suffix=".restore.tmp", dir=str(target_path.parent)
+    manifest = restore_parquet_snapshot(
+        args.input, args.db, force=args.force
     )
-    os.close(fd)
-    try:
-        _backup_database_file(str(source_path), temp_name)
-        _migrate_database_file(temp_name)
-        _assert_database_healthy(temp_name, validate_records=True)
-        if target_path.exists():
-            restored = connect_db(temp_name)
-            target = connect_db(str(target_path))
-            try:
-                restored.backup(target)
-                target.commit()
-            finally:
-                target.close()
-                restored.close()
-            _assert_database_healthy(str(target_path), validate_records=True)
-        else:
-            _remove_database_sidecars(target_path)
-            os.replace(temp_name, target_path)
-    finally:
-        Path(temp_name).unlink(missing_ok=True)
-    print(f"Database restored: {target_path}")
+    print(
+        f"Database restored: {args.db} "
+        f"(snapshot {manifest['version']}, draws={manifest['counts']['draws']})"
+    )
 
 
 def cmd_check(args: argparse.Namespace) -> None:
-    if not Path(args.db).exists():
-        raise FileNotFoundError(f"Database not found: {args.db}")
+    data_dir = Path(args.db)
+    if not (data_dir / "current.json").is_file():
+        raise FileNotFoundError(f"Parquet database not found: {data_dir}")
     conn = connect_db(args.db)
     try:
         status = get_database_status(conn)
@@ -4882,16 +4302,22 @@ def cmd_maintain(args: argparse.Namespace) -> None:
     conn = connect_db(args.db)
     try:
         init_db(conn)
-        conn.execute("ANALYZE")
-        conn.execute("PRAGMA optimize")
-        conn.commit()
         if args.vacuum:
-            conn.execute("VACUUM")
+            # Snapshots are columnar and immutable; --vacuum republishes a
+            # compacted snapshot even when no logical rows changed.
+            conn.compact()
+        else:
+            conn.commit()
         status = get_database_status(conn)
     finally:
         conn.close()
     print(json.dumps(status, ensure_ascii=False, indent=2))
-    if status["integrity_check"] != ["ok"] or status["foreign_key_check"] or status["schema_object_issues"] or status["record_issues"]:
+    if (
+        status["integrity_check"] != ["ok"]
+        or status["foreign_key_check"]
+        or status["schema_object_issues"]
+        or status["record_issues"]
+    ):
         raise RuntimeError("Database maintenance completed with validation errors")
 
 
@@ -5432,8 +4858,8 @@ def cmd_mine(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Local Mark Six predictor (Python + SQLite)")
-    p.add_argument("--db", default=DB_PATH_DEFAULT, help=f"SQLite db path (default: {DB_PATH_DEFAULT})")
+    p = argparse.ArgumentParser(description="Local Mark Six predictor (Python + DuckDB + versioned Parquet)")
+    p.add_argument("--db", default=DB_PATH_DEFAULT, help=f"Parquet data directory (default: {DB_PATH_DEFAULT})")
     p.add_argument("--update", action="store_true", help="Quick sync (same as sync)")
     p.add_argument("--updata", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--update-csv", default=CSV_PATH_DEFAULT, help=f"CSV path used with --update/--updata (default: {CSV_PATH_DEFAULT})")
@@ -5602,12 +5028,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine = sub.add_parser("mine", help="Mine best pattern parameters from history")
     p_mine.set_defaults(func=cmd_mine)
 
-    p_backup = sub.add_parser("backup", help="Create a consistent SQLite backup")
+    p_backup = sub.add_parser("backup", help="Create a portable backup bundle of the current snapshot")
     p_backup.add_argument("--output", required=True, help="Backup file path")
     p_backup.add_argument("--force", action="store_true", help="Overwrite an existing backup")
     p_backup.set_defaults(func=cmd_backup)
 
-    p_restore = sub.add_parser("restore", help="Restore a SQLite backup (stop web/watch first)")
+    p_restore = sub.add_parser("restore", help="Restore a snapshot bundle as a new immutable version")
     p_restore.add_argument("--input", required=True, help="Backup file path")
     p_restore.add_argument("--force", action="store_true", help="Overwrite an existing target database")
     p_restore.set_defaults(func=cmd_restore)
@@ -5617,11 +5043,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_freshness.add_argument("--no-record", action="store_true", help="Do not persist the verdict to model_state")
     p_freshness.set_defaults(func=cmd_freshness)
 
-    p_check = sub.add_parser("check", help="Check integrity, foreign keys, and record invariants")
+    p_check = sub.add_parser("check", help="Check snapshot integrity and strict record invariants")
     p_check.set_defaults(func=cmd_check)
 
-    p_maintain = sub.add_parser("maintain", help="Refresh SQLite statistics and validate the database")
-    p_maintain.add_argument("--vacuum", action="store_true", help="Also rebuild the database file with VACUUM")
+    p_maintain = sub.add_parser("maintain", help="Validate the snapshot and optionally republish it")
+    p_maintain.add_argument("--vacuum", action="store_true", help="Republish a fresh immutable snapshot even without changes")
     p_maintain.set_defaults(func=cmd_maintain)
 
     return p
