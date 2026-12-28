@@ -18,22 +18,15 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
-from parquet_db import (
-    DEFAULT_DATA_DIR,
-    ParquetAuditError,
-    ParquetDatabase,
-    ParquetVersionConflictError,
+from marksix_db import (
+    DEFAULT_DB_PATH,
+    DuckDBAuditError,
+    DuckDBDatabase,
     audit_legacy_tables,
-)
-from parquet_store import (
-    backup_snapshot as backup_parquet_snapshot,
-    export_parquet_from_sqlite,
-    restore_snapshot as restore_parquet_snapshot,
 )
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DB_PATH_DEFAULT = str(DEFAULT_DATA_DIR)
-CSV_PATH_DEFAULT = str(SCRIPT_DIR / "Mark_Six.csv")
+DB_PATH_DEFAULT = DEFAULT_DB_PATH
 OFFICIAL_URL_DEFAULT = "https://bet.hkjc.com/contentserver/jcbw/cmc/last30draw.json"
 MARKSIX6_URL_DEFAULT = "https://api3.marksix6.net/lottery_api.php?type=hk"
 LOTTERY_HK_URL_DEFAULT = "https://lottery.hk/en/mark-six/results/"
@@ -128,35 +121,18 @@ def validate_draw_record(record: DrawRecord) -> None:
         raise ValueError(f"{record.issue_no} special number duplicates a main number")
 
 
-def connect_db(db_path: str = DB_PATH_DEFAULT) -> ParquetDatabase:
-    """Open the versioned Parquet database (``db_path`` is a data directory).
-
-    The legacy SQLite file is only used by ``parquet_store.py export`` during
-    migration; the live CLI, scanner and web app all open snapshot directories.
-    """
-    path = Path(db_path)
-    if path.is_file():
-        raise ValueError(
-            f"{path} is a file, not a Parquet data directory. "
-            "Import a legacy SQLite database with: "
-            "python3 parquet_store.py export --db <file> --data-dir <dir>"
-        )
-    conn = ParquetDatabase(path)
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    return conn
+def connect_db(db_path: str = DB_PATH_DEFAULT) -> DuckDBDatabase:
+    """Open (or create) the single-file DuckDB database with direct writes."""
+    return DuckDBDatabase(db_path)
 
 
-def init_db(conn: ParquetDatabase) -> None:
-    """Ensure the snapshot data directory has a published database."""
-    if not isinstance(conn, ParquetDatabase):
-        raise TypeError("init_db requires a ParquetDatabase connection")
-    if conn.needs_initial_publish:
-        conn.commit()
+def init_db(conn: DuckDBDatabase) -> None:
+    """Ensure the DuckDB file has the required tables."""
+    if not isinstance(conn, DuckDBDatabase):
+        raise TypeError("init_db requires a DuckDBDatabase connection")
 
 
-def _table_exists(conn: ParquetDatabase, table: str) -> bool:
+def _table_exists(conn: DuckDBDatabase, table: str) -> bool:
     return (
         conn.execute(
             "SELECT 1 FROM information_schema.tables "
@@ -167,7 +143,7 @@ def _table_exists(conn: ParquetDatabase, table: str) -> bool:
     )
 
 
-def _column_exists(conn: ParquetDatabase, table: str, column: str) -> bool:
+def _column_exists(conn: DuckDBDatabase, table: str, column: str) -> bool:
     return (
         conn.execute(
             "SELECT 1 FROM information_schema.columns "
@@ -179,7 +155,7 @@ def _column_exists(conn: ParquetDatabase, table: str, column: str) -> bool:
 
 
 def validate_database_records(
-    conn: ParquetDatabase, limit: int = 20, allow_incomplete_legacy: bool = False
+    conn: DuckDBDatabase, limit: int = 20, allow_incomplete_legacy: bool = False
 ) -> List[str]:
     """Validate row invariants with DuckDB SQL; strict mode checks completeness."""
     return audit_legacy_tables(
@@ -187,7 +163,7 @@ def validate_database_records(
     )
 
 
-def validate_schema_objects(conn: ParquetDatabase) -> List[str]:
+def validate_schema_objects(conn: DuckDBDatabase) -> List[str]:
     required_tables = (
         "draws",
         "prediction_runs",
@@ -203,7 +179,7 @@ def validate_schema_objects(conn: ParquetDatabase) -> List[str]:
     return issues
 
 
-def get_database_status(conn: ParquetDatabase) -> Dict[str, object]:
+def get_database_status(conn: DuckDBDatabase) -> Dict[str, object]:
     tables = ("draws", "prediction_runs", "prediction_picks", "prediction_pools", "model_state")
     counts = {
         table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
@@ -222,8 +198,8 @@ def get_database_status(conn: ParquetDatabase) -> Dict[str, object]:
         "page_count": 0,
         "freelist_count": 0,
         "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]),
-        "storage": "parquet",
-        "snapshot": conn.snapshot_info,
+        "storage": "duckdb",
+        "database": conn.db_info,
     }
 
 
@@ -269,7 +245,7 @@ def get_sync_state(conn: sqlite3.Connection) -> Dict[str, str]:
         "last_check_source",
         "last_check_url",
         "last_check_issue",
-    ] + list(ROLLBACK_STATE_KEYS)
+    ]
     return {key: value for key in keys if (value := get_model_state(conn, key)) is not None}
 
 
@@ -361,7 +337,6 @@ def assess_freshness(
         "checked_at": checked_at,
         "check_age_seconds": check_age_seconds,
         "sync_at": str(state.get("last_sync_at") or ""),
-        "rollback_at": str(state.get("last_rollback_at") or ""),
         "next_issue": next_issue(latest_issue, latest_draw_date) if latest_issue else "",
         "max_draw_age_days": max_draw_age_days,
         "max_check_age_seconds": max_check_age_seconds,
@@ -441,81 +416,6 @@ def _parse_numbers(value: str) -> List[int]:
         if 1 <= n <= 49:
             out.append(n)
     return out
-
-
-def parse_draw_csv(csv_path: str) -> List[DrawRecord]:
-    path = Path(csv_path)
-    if not path.exists():
-        raise FileNotFoundError(f"CSV not found: {csv_path}")
-
-    records: List[DrawRecord] = []
-    with path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        for raw in reader:
-            row = {k.strip(): (v or "").strip() for k, v in raw.items() if k}
-            issue_no = _pick(row, ["期号", "期數", "issueNo", "issue_no"])
-            draw_date = _parse_date(_pick(row, ["日期", "date", "drawDate", "draw_date"]))
-            special = _pick(row, ["特别号码", "特別號碼", "special", "specialNumber", "no7", "n7"])
-
-            numbers = _parse_numbers(_pick(row, ["中奖号码", "中獎號碼", "numbers", "result"]))
-            if len(numbers) != 6:
-                split_keys = [
-                    ["中奖号码 1", "中獎號碼 1", "1"],
-                    ["中奖号码 2", "中獎號碼 2", "2"],
-                    ["中奖号码 3", "中獎號碼 3", "3"],
-                    ["中奖号码 4", "中獎號碼 4", "4"],
-                    ["中奖号码 5", "中獎號碼 5", "5"],
-                    ["中奖号码 6", "中獎號碼 6", "6"],
-                ]
-                split_nums: List[int] = []
-                ok = True
-                for key_group in split_keys:
-                    value = _pick(row, list(key_group))
-                    if not value:
-                        ok = False
-                        break
-                    try:
-                        n = int(value)
-                    except ValueError:
-                        ok = False
-                        break
-                    if not (1 <= n <= 49):
-                        ok = False
-                        break
-                    split_nums.append(n)
-                if ok:
-                    numbers = split_nums
-
-            try:
-                special_n = int(special)
-            except ValueError:
-                continue
-
-            if not issue_no or not draw_date:
-                continue
-            if (
-                len(numbers) != 6
-                or len(set(numbers)) != 6
-                or not (1 <= special_n <= 49)
-                or special_n in numbers
-                or parse_issue(issue_no) is None
-            ):
-                continue
-
-            records.append(
-                DrawRecord(
-                    issue_no=issue_no,
-                    draw_date=draw_date,
-                    numbers=numbers,
-                    special_number=special_n,
-                )
-            )
-
-    records.sort(key=lambda r: (r.draw_date, r.issue_no))
-    dedup: Dict[str, DrawRecord] = {}
-    for r in records:
-        dedup[r.issue_no] = r
-    return sorted(dedup.values(), key=lambda r: (r.draw_date, r.issue_no))
 
 
 def parse_draw_csv_text(csv_text: str) -> List[DrawRecord]:
@@ -1162,11 +1062,6 @@ def upsert_draw(conn: sqlite3.Connection, record: DrawRecord, source: str) -> st
         (record.issue_no, record.draw_date, json.dumps(record.numbers), record.special_number, source, now, now),
     )
     return "inserted"
-
-
-def sync_from_csv(conn: sqlite3.Connection, csv_path: str, source: str = "local_csv") -> Tuple[int, int, int]:
-    records = parse_draw_csv(csv_path)
-    return sync_from_records(conn, records, source)
 
 
 def sync_from_records(conn: sqlite3.Connection, records: List[DrawRecord], source: str) -> Tuple[int, int, int]:
@@ -4259,25 +4154,10 @@ def refresh_after_sync(
     return mined_cfg, reviewed, bt_issues, bt_runs, issue, patched
 
 
-def cmd_backup(args: argparse.Namespace) -> None:
-    output = backup_parquet_snapshot(args.db, args.output, force=args.force)
-    print(f"Backup created: {output} ({output.stat().st_size} bytes)")
-
-
-def cmd_restore(args: argparse.Namespace) -> None:
-    manifest = restore_parquet_snapshot(
-        args.input, args.db, force=args.force
-    )
-    print(
-        f"Database restored: {args.db} "
-        f"(snapshot {manifest['version']}, draws={manifest['counts']['draws']})"
-    )
-
-
 def cmd_check(args: argparse.Namespace) -> None:
-    data_dir = Path(args.db)
-    if not (data_dir / "current.json").is_file():
-        raise FileNotFoundError(f"Parquet database not found: {data_dir}")
+    db_file = Path(args.db)
+    if not db_file.is_file():
+        raise FileNotFoundError(f"DuckDB database not found: {db_file}")
     conn = connect_db(args.db)
     try:
         status = get_database_status(conn)
@@ -4303,8 +4183,7 @@ def cmd_maintain(args: argparse.Namespace) -> None:
     try:
         init_db(conn)
         if args.vacuum:
-            # Snapshots are columnar and immutable; --vacuum republishes a
-            # compacted snapshot even when no logical rows changed.
+            # Checkpoint the WAL into the single DuckDB file.
             conn.compact()
         else:
             conn.commit()
@@ -4343,20 +4222,17 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
             records = fetch_marksix6_records(args.marksix6_url)
             total, inserted, updated = sync_from_records(conn, records, source="marksix6_api")
         elif args.source == "auto":
-            try:
-                records, source_label, used_url = fetch_online_records_with_multi_fallback(
-                    args.official_url,
-                    third_party_urls,
-                    third_party_max_pages=args.third_party_max_pages,
-                    marksix6_url=args.marksix6_url,
-                    lottery_hk_url=args.lottery_hk_url,
-                )
-                total, inserted, updated = sync_from_records(conn, records, source=source_label)
-                print(f"Bootstrap source: {used_url}")
-            except Exception:
-                total, inserted, updated = sync_from_csv(conn, args.csv, source="bootstrap_csv")
+            records, source_label, used_url = fetch_online_records_with_multi_fallback(
+                args.official_url,
+                third_party_urls,
+                third_party_max_pages=args.third_party_max_pages,
+                marksix6_url=args.marksix6_url,
+                lottery_hk_url=args.lottery_hk_url,
+            )
+            total, inserted, updated = sync_from_records(conn, records, source=source_label)
+            print(f"Bootstrap source: {used_url}")
         else:
-            total, inserted, updated = sync_from_csv(conn, args.csv, source="bootstrap_csv")
+            raise ValueError(f"Unsupported bootstrap source: {args.source}")
         issue = generate_predictions(conn)
         print(f"Bootstrap done. total={total}, inserted={inserted}, updated={updated}, next_prediction={display_issue(issue)}")
     finally:
@@ -4416,53 +4292,34 @@ def cmd_sync(args: argparse.Namespace) -> None:
             used_source_url = args.marksix6_url
         elif args.source in ("auto", "latest"):
             was_empty = not has_any_draw(conn)
-            if was_empty:
-                total, inserted, updated = sync_from_csv(conn, args.csv)
-                source_label = "csv"
-                used_source_url = args.csv
-            if args.source == "latest" or not was_empty:
-                try:
-                    if args.source == "latest":
-                        records, source_label, used_source_url = fetch_latest_records_with_fallback(
-                            conn,
-                            args.official_url,
-                            third_party_urls,
-                            third_party_max_pages=args.third_party_max_pages,
-                            marksix6_url=args.marksix6_url,
-                            require_continuity=args.require_continuity,
-                            lottery_hk_url=args.lottery_hk_url,
-                            github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
-                        )
-                    else:
-                        records, source_label, used_source_url = fetch_online_records_with_multi_fallback(
-                            args.official_url,
-                            third_party_urls,
-                            third_party_max_pages=args.third_party_max_pages,
-                            marksix6_url=args.marksix6_url,
-                            lottery_hk_url=args.lottery_hk_url,
-                        )
-                except Exception as exc:
-                    # Roll back before surfacing the failure so every consumer
-                    # (CI build, watch, manual sync) sees the newest local draw.
-                    recover_latest_issue(
-                        conn,
-                        args.csv,
-                        remine=args.remine,
-                        with_backtest=args.with_backtest,
-                        reason=f"{args.source} sync failed: {type(exc).__name__}",
+            if args.source == "latest" and not was_empty:
+                records, source_label, used_source_url = fetch_latest_records_with_fallback(
+                    conn,
+                    args.official_url,
+                    third_party_urls,
+                    third_party_max_pages=args.third_party_max_pages,
+                    marksix6_url=args.marksix6_url,
+                    require_continuity=args.require_continuity,
+                    lottery_hk_url=args.lottery_hk_url,
+                    github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
+                )
+            else:
+                records, source_label, used_source_url = fetch_online_records_with_multi_fallback(
+                    args.official_url,
+                    third_party_urls,
+                    third_party_max_pages=args.third_party_max_pages,
+                    marksix6_url=args.marksix6_url,
+                    lottery_hk_url=args.lottery_hk_url,
+                )
+            if args.require_continuity:
+                missing = missing_issues_since_latest(conn, records)
+                if missing:
+                    raise RuntimeError(
+                        f"Continuity check failed. Missing {len(missing)} issues, sample={','.join(missing[:10])}"
                     )
-                    raise
-                if args.require_continuity:
-                    missing = missing_issues_since_latest(conn, records)
-                    if missing:
-                        raise RuntimeError(
-                            f"Continuity check failed. Missing {len(missing)} issues, sample={','.join(missing[:10])}"
-                        )
-                total, inserted, updated = sync_from_records(conn, records, source=source_label)
+            total, inserted, updated = sync_from_records(conn, records, source=source_label)
         else:
-            total, inserted, updated = sync_from_csv(conn, args.csv)
-            source_label = "csv"
-            used_source_url = args.csv
+            raise ValueError(f"Unsupported sync source: {args.source}")
 
         mined_cfg, reviewed, bt_issues, bt_runs, issue, patched = refresh_after_sync(
             conn,
@@ -4488,101 +4345,26 @@ def cmd_sync(args: argparse.Namespace) -> None:
         conn.close()
 
 
-def cmd_rollback(args: argparse.Namespace) -> None:
-    """Explicit, idempotent fallback to the newest locally available issue."""
-    conn = connect_db(args.db)
-    try:
-        init_db(conn)
-        result = recover_latest_issue(
-            conn,
-            args.csv,
-            remine=getattr(args, "remine", False),
-            with_backtest=getattr(args, "with_backtest", False),
-            reason="manual rollback",
-        )
-    finally:
-        conn.close()
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-
-
-ROLLBACK_STATE_KEYS = (
-    "last_rollback_at",
-    "last_rollback_issue",
-    "last_rollback_source",
-    "last_rollback_reason",
-)
-
-
-def recover_latest_issue(
-    conn: sqlite3.Connection,
-    csv_path: str | None = None,
-    *,
-    remine: bool = False,
-    with_backtest: bool = False,
-    reason: str = "sync failed",
-) -> Dict[str, object]:
-    """Anchor the database to the newest issue available after a failed sync.
-
-    The bundled CSV is the offline authority. When it is ahead of the database
-    we restore from it and refresh predictions; otherwise we simply confirm the
-    database's own newest draw. Either way a failed online sync can never pin
-    the dashboard to an older issue.
-    """
-    csv_records: List[DrawRecord] = []
-    csv_latest: Optional[DrawRecord] = None
-    if csv_path:
-        csv_records = parse_draw_csv(csv_path)
-        if csv_records:
-            csv_latest = max(csv_records, key=lambda r: issue_sort_key(r.issue_no) or -1)
-
-    db_latest = get_latest_draw(conn)
-    db_key = issue_sort_key(str(db_latest["issue_no"])) if db_latest else -1
-    csv_key = issue_sort_key(csv_latest.issue_no) if csv_latest else -1
-    restored = False
-    inserted = 0
-    source = "database"
-    next_prediction = ""
-    if csv_latest is not None and csv_key > db_key:
-        _, inserted, _ = sync_from_csv(conn, csv_path, source="rollback_csv")
-        restored = True
-        source = "bundled_csv"
-        set_model_state(conn, REFRESH_REQUIRED_KEY, "1")
-        conn.commit()
-        try:
-            _, _, _, _, next_prediction, _ = refresh_after_sync(
-                conn, remine=remine, with_backtest=with_backtest
-            )
-        finally:
-            set_model_state(conn, REFRESH_REQUIRED_KEY, "0")
-            conn.commit()
-
-    latest = get_latest_draw(conn)
-    issue = str(latest["issue_no"]) if latest else ""
-    for key, value in zip(ROLLBACK_STATE_KEYS, (utc_now(), issue, source, reason)):
-        set_model_state(conn, key, value)
-    conn.commit()
-    print(
-        f"[rollback] newest={display_issue(issue)} source={source} "
-        f"restored={restored} inserted={inserted}",
-        flush=True,
-    )
-    return {
-        "issue": issue,
-        "source": source,
-        "restored": restored,
-        "inserted": inserted,
-        "next_prediction": next_prediction,
-    }
-
-
 def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool:
+    configured_urls = parse_url_list(args.third_party_url or [])
+    third_party_urls = configured_urls if configured_urls else THIRD_PARTY_URLS_DEFAULT
     if not has_any_draw(conn):
         set_model_state(conn, REFRESH_REQUIRED_KEY, "1")
         conn.commit()
-        sync_from_csv(conn, args.csv)
+        try:
+            boot_records, _, _ = fetch_online_records_with_multi_fallback(
+                args.official_url,
+                third_party_urls,
+                third_party_max_pages=args.third_party_max_pages,
+                marksix6_url=args.marksix6_url,
+                lottery_hk_url=args.lottery_hk_url,
+            )
+            sync_from_records(conn, boot_records, source="online_bootstrap")
+        except Exception as exc:
+            conn.rollback()
+            print(f"[watch] empty database bootstrap failed: {exc}", flush=True)
+            return False
 
-    configured_urls = parse_url_list(args.third_party_url or [])
-    third_party_urls = configured_urls if configured_urls else THIRD_PARTY_URLS_DEFAULT
     try:
         records, source_label, source_url = fetch_latest_records_with_fallback(
             conn,
@@ -4595,18 +4377,10 @@ def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool
             github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
         )
     except Exception as exc:
-        # A failed online sync must never leave the dashboard pinned to an old
-        # issue: fall back to the newest locally available draw automatically.
-        try:
-            recover_latest_issue(
-                conn,
-                getattr(args, "csv", None),
-                remine=getattr(args, "remine", False),
-                with_backtest=getattr(args, "with_backtest", False),
-                reason=f"latest sync failed: {type(exc).__name__}",
-            )
-        except Exception as rollback_exc:
-            print(f"[rollback] failed: {rollback_exc}", flush=True)
+        # Direct-write DB semantics: roll back the failed transaction so the
+        # committed data stays at the newest successfully written issue.
+        conn.rollback()
+        print(f"[watch] sync failed: {type(exc).__name__}: {exc}", flush=True)
         return False
     latest = get_latest_draw(conn)
     incoming_latest = max(records, key=lambda record: issue_sort_key(record.issue_no) or -1)
@@ -4858,14 +4632,13 @@ def cmd_mine(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Local Mark Six predictor (Python + DuckDB + versioned Parquet)")
-    p.add_argument("--db", default=DB_PATH_DEFAULT, help=f"Parquet data directory (default: {DB_PATH_DEFAULT})")
+    p = argparse.ArgumentParser(description="Local Mark Six predictor (Python + single-file DuckDB)")
+    p.add_argument("--db", default=DB_PATH_DEFAULT, help=f"DuckDB database file (default: {DB_PATH_DEFAULT})")
     p.add_argument("--update", action="store_true", help="Quick sync (same as sync)")
     p.add_argument("--updata", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--update-csv", default=CSV_PATH_DEFAULT, help=f"CSV path used with --update/--updata (default: {CSV_PATH_DEFAULT})")
     p.add_argument(
         "--source",
-        choices=["official", "third_party", "marksix6", "latest", "csv", "auto"],
+        choices=["official", "third_party", "marksix6", "latest", "auto"],
         default="auto",
         help="Data source mode: latest=Marksix6/official first with continuity-aware history fallback",
     )
@@ -4891,12 +4664,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-require-continuity", dest="require_continuity", action="store_false", help="Allow gaps")
     sub = p.add_subparsers(dest="command", required=False)
 
-    p_boot = sub.add_parser("bootstrap", help="Initial import from CSV and generate next issue predictions")
-    p_boot.add_argument("--csv", default=CSV_PATH_DEFAULT, help=f"CSV path (default: {CSV_PATH_DEFAULT})")
+    p_boot = sub.add_parser("bootstrap", help="Import online history into DuckDB and generate next issue predictions")
     p_boot.add_argument(
         "--source",
-        choices=["official", "third_party", "marksix6", "csv", "auto"],
-        default="csv",
+        choices=["official", "third_party", "marksix6", "auto"],
+        default="auto",
         help="Data source mode",
     )
     p_boot.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
@@ -4917,11 +4689,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_boot.set_defaults(func=cmd_bootstrap)
 
-    p_sync = sub.add_parser("sync", help="Sync draws from CSV, review latest, generate next prediction")
-    p_sync.add_argument("--csv", default=CSV_PATH_DEFAULT, help=f"CSV path (default: {CSV_PATH_DEFAULT})")
+    p_sync = sub.add_parser("sync", help="Sync draws into DuckDB, review latest, generate next prediction")
     p_sync.add_argument(
         "--source",
-        choices=["official", "third_party", "marksix6", "latest", "csv", "auto"],
+        choices=["official", "third_party", "marksix6", "latest", "auto"],
         default="auto",
         help="Data source mode",
     )
@@ -4946,16 +4717,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--with-backtest", action="store_true", help="Run incremental backtest after sync")
     p_sync.set_defaults(func=cmd_sync)
 
-    p_rollback = sub.add_parser("rollback", help="Roll back to newest locally available issue after a failed sync")
-    p_rollback.add_argument("--csv", default=CSV_PATH_DEFAULT, help=f"CSV path (default: {CSV_PATH_DEFAULT})")
-    p_rollback.add_argument("--with-backtest", action="store_true", help="Run incremental backtest after rollback")
-    p_rollback.set_defaults(func=cmd_rollback)
-
     p_watch = sub.add_parser("watch", help="Poll latest online data and keep predictions fresh")
     p_watch.add_argument("--interval", type=float, default=300, help="Seconds between checks (default: 300)")
     p_watch.add_argument("--once", action="store_true", help="Run one check and exit")
     p_watch.add_argument("--max-polls", type=int, default=0, help="Stop after N checks (0 = unlimited)")
-    p_watch.add_argument("--csv", default=CSV_PATH_DEFAULT, help=f"CSV path for first init (default: {CSV_PATH_DEFAULT})")
     p_watch.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
     p_watch.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
     p_watch.add_argument("--lottery-hk-url", default=LOTTERY_HK_URL_DEFAULT, help="Lottery.hk results URL")
@@ -5028,26 +4793,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine = sub.add_parser("mine", help="Mine best pattern parameters from history")
     p_mine.set_defaults(func=cmd_mine)
 
-    p_backup = sub.add_parser("backup", help="Create a portable backup bundle of the current snapshot")
-    p_backup.add_argument("--output", required=True, help="Backup file path")
-    p_backup.add_argument("--force", action="store_true", help="Overwrite an existing backup")
-    p_backup.set_defaults(func=cmd_backup)
-
-    p_restore = sub.add_parser("restore", help="Restore a snapshot bundle as a new immutable version")
-    p_restore.add_argument("--input", required=True, help="Backup file path")
-    p_restore.add_argument("--force", action="store_true", help="Overwrite an existing target database")
-    p_restore.set_defaults(func=cmd_restore)
-
     p_freshness = sub.add_parser("freshness", help="Report data freshness (newest draw age and sync/check liveness)")
     p_freshness.add_argument("--strict", action="store_true", help="Exit non-zero when data is stale or unknown")
     p_freshness.add_argument("--no-record", action="store_true", help="Do not persist the verdict to model_state")
     p_freshness.set_defaults(func=cmd_freshness)
 
-    p_check = sub.add_parser("check", help="Check snapshot integrity and strict record invariants")
+    p_check = sub.add_parser("check", help="Check DuckDB integrity and strict record invariants")
     p_check.set_defaults(func=cmd_check)
 
-    p_maintain = sub.add_parser("maintain", help="Validate the snapshot and optionally republish it")
-    p_maintain.add_argument("--vacuum", action="store_true", help="Republish a fresh immutable snapshot even without changes")
+    p_maintain = sub.add_parser("maintain", help="Validate the database and optionally checkpoint it")
+    p_maintain.add_argument("--vacuum", action="store_true", help="Checkpoint the WAL into the DuckDB file")
     p_maintain.set_defaults(func=cmd_maintain)
 
     return p
@@ -5057,7 +4812,6 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     if args.update or args.updata:
-        args.csv = args.update_csv
         cmd_sync(args)
         return
     if not args.command:

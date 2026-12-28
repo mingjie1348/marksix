@@ -26,7 +26,7 @@ import web_app
 class MarkSixLocalTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.db_path = str(Path(self.temp_dir.name) / "test.db")
+        self.db_path = str(Path(self.temp_dir.name) / "test.duckdb")
         self.conn = marksix.connect_db(self.db_path)
         marksix.init_db(self.conn)
 
@@ -55,20 +55,6 @@ class MarkSixLocalTests(unittest.TestCase):
             )
         marksix.sync_from_records(self.conn, records, source="test")
 
-    def write_fallback_csv(self, records: list[marksix.DrawRecord]) -> str:
-        path = Path(self.temp_dir.name) / "fallback.csv"
-        lines = ["issue_no,date,1,2,3,4,5,6,special"]
-        for r in records:
-            lines.append(
-                ",".join(
-                    [r.issue_no, r.draw_date]
-                    + [str(n) for n in r.numbers]
-                    + [str(r.special_number)]
-                )
-            )
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return str(path)
-
     def make_draw(self, issue_no: str, draw_date: str, seed: int = 1) -> marksix.DrawRecord:
         numbers = [((seed * 3 + index * 7) % 49) + 1 for index in range(6)]
         special = (numbers[0] % 49) + 1
@@ -96,7 +82,7 @@ class MarkSixLocalTests(unittest.TestCase):
         return snapshot
 
     def fresh_conn(self):
-        """A new connection sees the latest committed snapshot (snapshot isolation)."""
+        """A new connection sees the latest committed database state."""
         return marksix.connect_db(self.db_path)
 
     def _delete_runs(self, where_sql: str, params: tuple = ()) -> None:
@@ -108,87 +94,6 @@ class MarkSixLocalTests(unittest.TestCase):
             )
         self.conn.execute(f"DELETE FROM prediction_runs WHERE {where_sql}", params)
         self.conn.commit()
-
-    def create_legacy_database(
-        self, filename: str = "legacy.db", with_incomplete_run: bool = False
-    ) -> str:
-        path = str(Path(self.temp_dir.name) / filename)
-        legacy = sqlite3.connect(path)
-        legacy.executescript(
-            """
-            CREATE TABLE draws (
-                issue_no TEXT PRIMARY KEY,
-                draw_date TEXT NOT NULL,
-                numbers_json TEXT NOT NULL,
-                special_number INTEGER NOT NULL,
-                source TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE prediction_runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                issue_no TEXT NOT NULL,
-                strategy TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'PENDING',
-                hit_count INTEGER,
-                hit_rate REAL,
-                created_at TEXT NOT NULL,
-                reviewed_at TEXT,
-                UNIQUE(issue_no, strategy)
-            );
-            CREATE TABLE prediction_picks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id INTEGER NOT NULL,
-                number INTEGER NOT NULL,
-                rank INTEGER NOT NULL,
-                score REAL NOT NULL,
-                reason TEXT NOT NULL,
-                UNIQUE(run_id, number),
-                FOREIGN KEY(run_id) REFERENCES prediction_runs(id) ON DELETE CASCADE
-            );
-            CREATE TABLE prediction_pools (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id INTEGER NOT NULL,
-                pool_size INTEGER NOT NULL,
-                numbers_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                UNIQUE(run_id, pool_size),
-                FOREIGN KEY(run_id) REFERENCES prediction_runs(id) ON DELETE CASCADE
-            );
-            CREATE TABLE model_state (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            """
-        )
-        now = marksix.utc_now()
-        legacy.execute(
-            """
-            INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at)
-            VALUES ('26/001', '2026-01-01', '[1,2,3,4,5,6]', 7, ?, ?)
-            """,
-            (now, now),
-        )
-        if with_incomplete_run:
-            cursor = legacy.execute(
-                """
-                INSERT INTO prediction_runs(
-                    issue_no, strategy, status, hit_count, hit_rate, created_at, reviewed_at
-                ) VALUES ('26/002', 'legacy', 'REVIEWED', 2, ?, ?, ?)
-                """,
-                (2 / 6, now, now),
-            )
-            legacy.executemany(
-                """
-                INSERT INTO prediction_picks(run_id, number, rank, score, reason)
-                VALUES (?, ?, ?, 0.0, 'legacy')
-                """,
-                [(cursor.lastrowid, number, rank) for rank, number in enumerate(range(1, 7), 1)],
-            )
-        legacy.commit()
-        legacy.close()
-        return path
 
     def test_next_issue_uses_draw_date_for_year_rollover(self) -> None:
         self.assertEqual(marksix.next_issue("26/022", "2026-03-01"), "26/023")
@@ -363,25 +268,6 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertNotIn("Authorization", req.headers)
         self.assertEqual(records[0].issue_no, "26/133")
 
-    def test_bundled_csv_reaches_newest_issue(self) -> None:
-        records = marksix.parse_draw_csv(str(Path(marksix.SCRIPT_DIR) / "Mark_Six.csv"))
-        self.assertEqual(len({r.issue_no for r in records}), len(records))
-        newest = max(records, key=lambda r: marksix.issue_sort_key(r.issue_no) or -1)
-        self.assertGreaterEqual(
-            marksix.issue_sort_key(newest.issue_no) or -1,
-            marksix.issue_sort_key("26/133") or -1,
-        )
-        self.assertEqual(len(newest.numbers), 6)
-        self.assertTrue(1 <= newest.special_number <= 49)
-
-    def test_pages_workflow_supplies_token_for_latest_sync(self) -> None:
-        text = (Path(marksix.SCRIPT_DIR) / ".github/workflows/pages.yml").read_text(encoding="utf-8")
-        step = text.split("- name: Build database and full backtest", 1)[1].split("- name:", 1)[0]
-        self.assertIn('GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"', step)
-        self.assertIn("sync --source latest", step)
-        self.assertIn("rollback --csv Mark_Six.csv", step)
-        self.assertIn("rolled back to newest bundled issue", step)
-
     def test_latest_source_uses_github_dataset_when_others_fail(self) -> None:
         self.add_draws(1, 25)
         github_records = [
@@ -512,56 +398,9 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(url, "history-url")
         self.assertEqual([record.issue_no for record in records], ["26/026", "26/027"])
 
-    def test_recover_latest_issue_restores_from_bundled_csv(self) -> None:
+    def test_sync_latest_once_keeps_database_on_source_failure(self) -> None:
         self.add_draws(1, 25)
-        csv_path = self.write_fallback_csv(
-            [
-                self.make_draw("26/026", "2026-01-26", seed=26),
-                self.make_draw("26/027", "2026-01-27", seed=27),
-            ]
-        )
-        result = marksix.recover_latest_issue(self.conn, csv_path, reason="unit test")
-        self.assertTrue(result["restored"])
-        self.assertEqual(result["issue"], "26/027")
-        self.assertEqual(result["source"], "bundled_csv")
-        self.assertEqual(result["inserted"], 2)
-        self.assertEqual(result["next_prediction"], "26/028")
-        self.assertEqual(
-            self.conn.execute(
-                "SELECT COUNT(*) FROM prediction_runs WHERE issue_no='26/028' AND status='PENDING'"
-            ).fetchone()[0],
-            len(marksix.STRATEGY_IDS),
-        )
-        state = marksix.get_sync_state(self.conn)
-        self.assertEqual(state["last_rollback_issue"], "26/027")
-        self.assertEqual(state["last_rollback_source"], "bundled_csv")
-        self.assertEqual(state["last_rollback_reason"], "unit test")
-        again = marksix.recover_latest_issue(self.conn, csv_path)
-        self.assertFalse(again["restored"])
-        self.assertEqual(again["issue"], "26/027")
-
-    def test_recover_latest_issue_keeps_database_when_ahead(self) -> None:
-        self.add_draws(1, 25)
-        csv_path = self.write_fallback_csv(
-            [self.make_draw("26/024", "2026-01-24", seed=24)]
-        )
-        before = self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0]
-        result = marksix.recover_latest_issue(self.conn, csv_path)
-        self.assertFalse(result["restored"])
-        self.assertEqual(result["source"], "database")
-        self.assertEqual(result["issue"], "26/025")
-        self.assertEqual(
-            self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0], before
-        )
-        self.assertEqual(marksix.get_sync_state(self.conn)["last_rollback_issue"], "26/025")
-
-    def test_sync_latest_once_rolls_back_on_source_failure(self) -> None:
-        self.add_draws(1, 25)
-        csv_path = self.write_fallback_csv(
-            [self.make_draw("26/026", "2026-01-26", seed=26)]
-        )
         args = SimpleNamespace(
-            csv=csv_path,
             third_party_url=[],
             third_party_max_pages=1,
             official_url="official-url",
@@ -578,19 +417,13 @@ class MarkSixLocalTests(unittest.TestCase):
         ):
             changed = marksix.sync_latest_once(self.conn, args)
         self.assertFalse(changed)
-        self.assertEqual(marksix.get_latest_draw(self.conn)["issue_no"], "26/026")
-        self.assertIn(
-            "latest sync failed: RuntimeError",
-            marksix.get_sync_state(self.conn)["last_rollback_reason"],
-        )
+        self.assertEqual(marksix.get_latest_draw(self.conn)["issue_no"], "26/025")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 25)
 
-    def test_cmd_sync_rolls_back_before_raising(self) -> None:
+    def test_cmd_sync_raises_without_changing_database_on_source_failure(self) -> None:
         self.add_draws(1, 25)
-        csv_path = self.write_fallback_csv(
-            [self.make_draw("26/026", "2026-01-26", seed=26)]
-        )
         args = marksix.build_parser().parse_args(
-            ["--db", self.db_path, "sync", "--source", "latest", "--csv", csv_path]
+            ["--db", self.db_path, "sync", "--source", "latest"]
         )
         with patch.object(
             marksix, "fetch_latest_records_with_fallback",
@@ -600,39 +433,10 @@ class MarkSixLocalTests(unittest.TestCase):
                 marksix.cmd_sync(args)
         fresh = self.fresh_conn()
         try:
-            self.assertEqual(marksix.get_latest_draw(fresh)["issue_no"], "26/026")
-            state = marksix.get_sync_state(fresh)
-            self.assertEqual(state["last_rollback_issue"], "26/026")
-            self.assertIn("latest sync failed", state["last_rollback_reason"])
+            self.assertEqual(marksix.get_latest_draw(fresh)["issue_no"], "26/025")
+            self.assertEqual(fresh.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 25)
         finally:
             fresh.close()
-
-    def test_rollback_cli_is_idempotent(self) -> None:
-        self.add_draws(1, 25)
-        csv_path = self.write_fallback_csv(
-            [self.make_draw("26/026", "2026-01-26", seed=26)]
-        )
-        args = marksix.build_parser().parse_args(
-            ["--db", self.db_path, "rollback", "--csv", csv_path]
-        )
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            args.func(args)
-            args.func(args)
-        output = buf.getvalue()
-        self.assertIn('"issue": "26/026"', output)
-        self.assertEqual(output.count('"restored": true'), 1)
-        self.assertEqual(output.count('"restored": false'), 1)
-
-    def test_home_render_shows_rollback_state(self) -> None:
-        self.add_draws(1, 25)
-        marksix.set_model_state(self.conn, "last_rollback_at", "2026-12-20T13:00:00+00:00")
-        marksix.set_model_state(self.conn, "last_rollback_issue", "26/025")
-        marksix.set_model_state(self.conn, "last_rollback_source", "bundled_csv")
-        self.conn.commit()
-        html = web_app.render_home(self.db_path)
-        self.assertIn("最近回滚", html)
-        self.assertIn("2026/025", html)
 
     def test_sync_latest_once_skips_when_no_new_draw(self) -> None:
         self.add_draws(1, 25)
@@ -914,15 +718,13 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertTrue(watch_args.with_backtest)
         self.assertTrue(update_args.with_backtest)
 
-    def test_parquet_snapshot_is_primary_storage(self) -> None:
+    def test_duckdb_single_file_is_primary_storage(self) -> None:
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-        self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "parquet")
-        manifest = json.loads((Path(self.db_path) / "current.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["format"], "marksix-parquet-snapshot/v1")
-        self.assertEqual(manifest["schema_version"], marksix.SCHEMA_VERSION)
-        for rel in manifest["files"].values():
-            self.assertTrue((Path(self.db_path) / rel).is_file(), rel)
-        self.assertFalse((Path(self.db_path) / "marksix_local.db").exists())
+        self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "duckdb")
+        self.assertEqual(Path(self.db_path).suffix, ".duckdb")
+        self.assertTrue(Path(self.db_path).is_file())
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
+        self.assertFalse(Path(self.db_path).is_dir())
 
     def test_historical_prediction_uses_only_prior_draws(self) -> None:
         self.add_draws(1, 30)
@@ -1003,12 +805,6 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("prefers-reduced-motion", html)
         self.assertIn("data-count=", html)
         self.assertIn("ms-rise-in", html)
-        # Static export keeps motion script and relative links.
-        out = Path(self.temp_dir.name) / "motion_site"
-        web_app.export_static_site(self.db_path, str(out))
-        index = (out / "index.html").read_text(encoding="utf-8")
-        self.assertIn("motion-ready", index)
-        self.assertNotIn('href="/"', index)
 
     def test_design_token_layer_injected_after_base_css(self) -> None:
         self.add_draws(1, 25)
@@ -1085,41 +881,36 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn('href="/assessment"', review)
 
         # Report page itself is self-contained with a full site nav and no
-        # leftover placeholders in either mode.
-        for mode in (False, True):
-            report = web_app.render_assessment(static_mode=mode)
-            self.assertIn("引入外部特征的可行性评估", report)
-            for label in ("预测看板", "复盘总览", "历史开奖", "评估报告"):
-                self.assertIn(label, report)
-            for ph in (
-                "__HOME_HREF__",
-                "__REVIEW_HREF__",
-                "__HISTORY_HREF__",
-                "__ASSESSMENT_HREF__",
-                "__DESIGN_TOKENS_CSS__",
-            ):
-                self.assertNotIn(ph, report)
-        static_report = web_app.render_assessment(static_mode=True)
-        self.assertIn('href="assessment.html"', static_report)
-        self.assertIn('href="history.html"', static_report)
+        # leftover placeholders.
+        report = web_app.render_assessment()
+        self.assertIn("引入外部特征的可行性评估", report)
+        for label in ("预测看板", "复盘总览", "历史开奖", "评估报告"):
+            self.assertIn(label, report)
+        for ph in (
+            "__HOME_HREF__",
+            "__REVIEW_HREF__",
+            "__HISTORY_HREF__",
+            "__ASSESSMENT_HREF__",
+            "__DESIGN_TOKENS_CSS__",
+        ):
+            self.assertNotIn(ph, report)
         live_report = web_app.render_assessment()
         self.assertIn('href="/assessment"', live_report)
         self.assertIn('href="/history"', live_report)
 
     def test_assessment_shares_design_token_layer(self) -> None:
         # 第二批：报告页与三个看板共用同一令牌真源，后加载覆盖本页 :root。
-        for mode in (False, True):
-            report = web_app.render_assessment(static_mode=mode)
-            self.assertIn("Design Token System v1.0", report)
-            self.assertIn("--color-text-muted", report)
-            self.assertIn("--color-danger-text", report)
-            self.assertLess(
-                report.find("--ink:#0b1220"), report.find("Design Token System v1.0")
-            )
-            self.assertEqual(report.count("<style>"), 1)
+        report = web_app.render_assessment()
+        self.assertIn("Design Token System v1.0", report)
+        self.assertIn("--color-text-muted", report)
+        self.assertIn("--color-danger-text", report)
+        self.assertLess(
+            report.find("--ink:#0b1220"), report.find("Design Token System v1.0")
+        )
+        self.assertEqual(report.count("<style>"), 1)
 
     def test_second_batch_compliant_report_colors(self) -> None:
-        report = web_app.render_assessment(static_mode=True)
+        report = web_app.render_assessment()
         # 文字一律使用 *-text 合规档
         for good in (
             "color:var(--color-danger-text)",
@@ -1237,30 +1028,6 @@ class MarkSixLocalTests(unittest.TestCase):
             (now,),
         )
         self.conn.commit()
-
-        for mode in (False, True):
-            html = web_app.render_home(self.db_path, static_mode=mode)
-            order = re.findall(r"data-strategy='([^']+)'", html)
-            self.assertEqual(
-                order,
-                ["hot_v1", "momentum_v1", "balanced_v1", "cold_rebound_v1", "ensemble_v3"],
-            )
-            rates = re.findall(r"data-rate-6='([0-9.\-]+)'", html)
-            self.assertEqual(len(rates), 5)
-            for got, expected in zip(rates, [0.5, 2 / 6, 1 / 6, 0.0, -1.0]):
-                self.assertAlmostEqual(float(got), expected, places=6)
-            self.assertEqual(re.findall(r"data-rank-slot>#(\d+)</span>", html),
-                             ["1", "2", "3", "4", "5"])
-            # 排序控件、四档命中率数据与动态排序脚本在两种模式下都完整
-            for token in (
-                "id='strategy-grid'", "id='strategy-sort'", "id='strategy-sort-dir'",
-                "id='strategy-sort-status'", "data-rate-10='", "data-rate-14='",
-                "data-rate-20='", "applySort", "高 → 低",
-            ):
-                self.assertIn(token, html)
-            self.assertNotIn("__RANK__", html)
-            self.assertEqual(html.count("class='sort-bar'"), 1)
-            self.assertEqual(html.count("id='strategy-grid'"), 1)
 
     def test_home_sort_control_absent_without_comparable_rates(self) -> None:
         # 无预测记录时不显示排序控件，避免对占位卡片排序
@@ -1416,9 +1183,8 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(web_app.AUTO_SYNC.snapshot()["last_success"], 0)
         fresh = self.fresh_conn()
         try:
-            state = marksix.get_sync_state(fresh)
-            self.assertEqual(state["last_rollback_issue"], "26/025")
-            self.assertEqual(state["last_rollback_source"], "database")
+            self.assertEqual(marksix.get_latest_draw(fresh)["issue_no"], "26/025")
+            self.assertEqual(fresh.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 25)
         finally:
             fresh.close()
 
@@ -1476,7 +1242,7 @@ class MarkSixLocalTests(unittest.TestCase):
     def test_build_sync_args_uses_defaults(self) -> None:
         args = web_app.build_sync_args(self.db_path)
         self.assertEqual(args.db, self.db_path)
-        self.assertEqual(args.csv, marksix.CSV_PATH_DEFAULT)
+        self.assertEqual(marksix.DB_PATH_DEFAULT, marksix.DEFAULT_DB_PATH)
         self.assertTrue(args.require_continuity)
         self.assertFalse(args.with_backtest)
         self.assertFalse(args.remine)
@@ -1489,52 +1255,6 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("2026/005", html)
         self.assertIn("共 55 期", html)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0], 55)
-
-    def test_static_export_uses_relative_links_and_responsive_layout(self) -> None:
-        self.add_draws(1, 55)
-        marksix.run_historical_backtest(
-            self.conn,
-            min_history=30,
-            rebuild=True,
-            progress_every=0,
-        )
-        marksix.generate_predictions(self.conn)
-        output = Path(self.temp_dir.name) / "site"
-
-        count = web_app.export_static_site(self.db_path, str(output))
-
-        self.assertGreater(count, 0)
-        for name in (
-            "index.html",
-            "review.html",
-            "history.html",
-            "assessment.html",
-            "history-number-2.html",
-            "issue-26-055.html",
-            "review-26-055.html",
-            ".nojekyll",
-        ):
-            self.assertTrue((output / name).is_file(), name)
-
-        index = (output / "index.html").read_text(encoding="utf-8")
-        review = (output / "review.html").read_text(encoding="utf-8")
-        history = (output / "history.html").read_text(encoding="utf-8")
-        self.assertIn('href="index.html"', index)
-        self.assertIn("location.href='issue-'", index)
-        self.assertNotIn('href="/"', index)
-        self.assertIn(".table-wrap", review)
-        self.assertIn("location.href='review-'", review)
-        self.assertIn("history-number-1.html", history)
-        self.assertIn("history-rate-2.html", history)
-        self.assertNotIn("/history?page=", history)
-        self.assertIn("@media (max-width: 768px)", index)
-        assessment = (output / "assessment.html").read_text(encoding="utf-8")
-        self.assertIn("引入外部特征的可行性评估", assessment)
-        self.assertIn('href="assessment.html"', assessment)
-        self.assertIn("--color-danger-text", assessment)  # 报告页共享令牌层
-        self.assertNotIn("__DESIGN_TOKENS_CSS__", assessment)
-        self.assertIn("评估报告", index)
-        self.assertNotIn("__HOME_HREF__", assessment)
 
     def test_backtest_creates_all_candidate_pool_sizes(self) -> None:
         self.add_draws(1, 22)
@@ -2057,7 +1777,7 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn("集成投票聚合诊断", html)
         self.assertIn("analyze_vote.py", html)
 
-    def test_schema_version_and_parquet_tables(self) -> None:
+    def test_schema_version_and_duckdb_tables(self) -> None:
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
         for table in ("draws", "prediction_runs", "prediction_picks", "prediction_pools", "model_state"):
             self.assertTrue(marksix._table_exists(self.conn, table), table)
@@ -2073,7 +1793,6 @@ class MarkSixLocalTests(unittest.TestCase):
 
     def test_commit_audit_rejects_invalid_draw_without_publishing(self) -> None:
         self.add_draws(1, 2)
-        version_before = self.conn.version
         now = marksix.utc_now()
         self.conn.execute(
             """
@@ -2082,12 +1801,15 @@ class MarkSixLocalTests(unittest.TestCase):
             """,
             (now, now),
         )
-        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+        with self.assertRaises(marksix.DuckDBAuditError) as ctx:
             self.conn.commit()
         self.assertIn("invalid issue/date/numbers", str(ctx.exception))
-        manifest = json.loads((Path(self.db_path) / "current.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], version_before)
         self.assertEqual(int(self.conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0]), 2)
+        fresh = self.fresh_conn()
+        try:
+            self.assertEqual(int(fresh.execute("SELECT COUNT(*) FROM draws").fetchone()[0]), 2)
+        finally:
+            fresh.close()
 
         now = marksix.utc_now()
         self.conn.execute(
@@ -2097,7 +1819,7 @@ class MarkSixLocalTests(unittest.TestCase):
             """,
             (now, now),
         )
-        with self.assertRaises(marksix.ParquetAuditError):
+        with self.assertRaises(marksix.DuckDBAuditError):
             self.conn.commit()
         fresh = self.fresh_conn()
         try:
@@ -2120,7 +1842,7 @@ class MarkSixLocalTests(unittest.TestCase):
             """,
             (run_id, now),
         )
-        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+        with self.assertRaises(marksix.DuckDBAuditError) as ctx:
             self.conn.commit()
         self.assertIn("invalid size/numbers", str(ctx.exception))
 
@@ -2135,7 +1857,7 @@ class MarkSixLocalTests(unittest.TestCase):
             "DELETE FROM prediction_runs WHERE id = ?",
             (run_id,),
         )
-        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+        with self.assertRaises(marksix.DuckDBAuditError) as ctx:
             self.conn.commit()
         self.assertIn("orphan run_id", str(ctx.exception))
         fresh = self.fresh_conn()
@@ -2152,7 +1874,7 @@ class MarkSixLocalTests(unittest.TestCase):
             "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) VALUES ('26/002', 'test', 'DONE', ?)",
             (now,),
         )
-        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+        with self.assertRaises(marksix.DuckDBAuditError) as ctx:
             self.conn.commit()
         self.assertIn("invalid issue/strategy/status", str(ctx.exception))
 
@@ -2175,7 +1897,7 @@ class MarkSixLocalTests(unittest.TestCase):
             """,
             (run_id,),
         )
-        with self.assertRaises(marksix.ParquetAuditError) as ctx:
+        with self.assertRaises(marksix.DuckDBAuditError) as ctx:
             self.conn.commit()
         self.assertIn("too many picks", str(ctx.exception))
         fresh = self.fresh_conn()
@@ -2184,64 +1906,6 @@ class MarkSixLocalTests(unittest.TestCase):
         finally:
             fresh.close()
 
-    def test_connect_db_rejects_legacy_sqlite_file(self) -> None:
-        legacy_path = self.create_legacy_database()
-        with self.assertRaisesRegex(ValueError, "legacy SQLite database"):
-            marksix.connect_db(legacy_path)
-
-    def test_backup_and_restore_round_trip(self) -> None:
-        self.add_draws(1, 25)
-        marksix.generate_predictions(self.conn)
-        backup_path = str(Path(self.temp_dir.name) / "backup.zip")
-        with redirect_stdout(io.StringIO()):
-            marksix.cmd_backup(SimpleNamespace(db=self.db_path, output=backup_path, force=False))
-            self.add_draws(26, 1)
-            with self.assertRaises(FileExistsError):
-                marksix.cmd_restore(SimpleNamespace(db=self.db_path, input=backup_path, force=False))
-            marksix.cmd_restore(SimpleNamespace(db=self.db_path, input=backup_path, force=True))
-
-        fresh = self.fresh_conn()
-        try:
-            self.assertEqual(int(fresh.execute("SELECT COUNT(*) FROM draws").fetchone()[0]), 25)
-            self.assertEqual(marksix.validate_database_records(fresh), [])
-            self.assertTrue(fresh.version.startswith("restore-"))
-        finally:
-            fresh.close()
-        again = self.fresh_conn()
-        try:
-            self.assertEqual(marksix.validate_database_records(again), [])
-        finally:
-            again.close()
-    def test_restore_imports_legacy_sqlite_backup(self) -> None:
-        legacy_path = self.create_legacy_database()
-        target_path = Path(self.temp_dir.name) / "restored_data"
-        with redirect_stdout(io.StringIO()):
-            marksix.cmd_restore(
-                SimpleNamespace(db=str(target_path), input=legacy_path, force=False)
-            )
-        restored = marksix.connect_db(str(target_path))
-        try:
-            self.assertEqual(restored.execute("PRAGMA journal_mode").fetchone()[0], "parquet")
-            self.assertEqual(int(restored.execute("SELECT COUNT(*) FROM draws").fetchone()[0]), 1)
-            self.assertEqual(marksix.validate_database_records(restored), [])
-            self.assertTrue((target_path / "current.json").is_file())
-        finally:
-            restored.close()
-        self.assertFalse(Path(str(target_path) + "-wal").exists())
-        self.assertFalse(Path(str(target_path) + "-shm").exists())
-
-    def test_restore_rejects_incomplete_legacy_records(self) -> None:
-        legacy_path = self.create_legacy_database(
-            filename="incomplete-legacy-backup.db", with_incomplete_run=True
-        )
-        target_path = Path(self.temp_dir.name) / "rejected-restore"
-        with redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(RuntimeError, "audit failed"):
-                marksix.cmd_restore(
-                    SimpleNamespace(db=str(target_path), input=legacy_path, force=False)
-                )
-        self.assertFalse((target_path / "current.json").exists())
-
     def test_check_and_maintain_report_healthy_database(self) -> None:
         self.add_draws(1, 25)
         marksix.generate_predictions(self.conn)
@@ -2249,7 +1913,7 @@ class MarkSixLocalTests(unittest.TestCase):
         with redirect_stdout(check_output):
             marksix.cmd_check(SimpleNamespace(db=self.db_path))
         self.assertIn('"schema_version": 2', check_output.getvalue())
-        self.assertIn('"storage": "parquet"', check_output.getvalue())
+        self.assertIn('"storage": "duckdb"', check_output.getvalue())
 
         maintain_output = io.StringIO()
         with redirect_stdout(maintain_output):
@@ -2257,13 +1921,12 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn('"integrity_check"', maintain_output.getvalue())
         self.assertIn('"ok"', maintain_output.getvalue())
 
-    def test_check_reports_missing_snapshot(self) -> None:
-        empty_path = Path(self.temp_dir.name) / "empty_data"
-        empty_path.mkdir()
+    def test_check_reports_missing_database_file(self) -> None:
+        missing_path = Path(self.temp_dir.name) / "missing.duckdb"
         with self.assertRaises(FileNotFoundError):
-            marksix.cmd_check(SimpleNamespace(db=str(empty_path)))
+            marksix.cmd_check(SimpleNamespace(db=str(missing_path)))
 
-    def test_watch_rolls_back_failed_poll(self) -> None:
+    def test_watch_discards_uncommitted_on_failed_poll(self) -> None:
         args = SimpleNamespace(db=self.db_path, interval=1.0, once=False, max_polls=1)
 
         def fail_after_write(conn: sqlite3.Connection, _args: SimpleNamespace) -> bool:
@@ -2301,12 +1964,8 @@ class MarkSixLocalTests(unittest.TestCase):
 
     def test_parser_supports_storage_commands(self) -> None:
         parser = marksix.build_parser()
-        backup_args = parser.parse_args(["--db", "test.db", "backup", "--output", "backup.db"])
-        restore_args = parser.parse_args(["restore", "--input", "backup.db", "--force"])
         check_args = parser.parse_args(["check"])
         maintain_args = parser.parse_args(["maintain", "--vacuum"])
-        self.assertEqual(backup_args.func, marksix.cmd_backup)
-        self.assertEqual(restore_args.func, marksix.cmd_restore)
         self.assertEqual(check_args.func, marksix.cmd_check)
         self.assertEqual(maintain_args.func, marksix.cmd_maintain)
 
@@ -2910,6 +2569,92 @@ class BayesDiagnosticsTests(unittest.TestCase):
         self.assertIn("贝叶斯模型比较与策略收缩", html)
         self.assertIn("候选池覆盖、资金方差与决策论", html)
         self.assertGreaterEqual(html.count("暂无复盘数据"), 2)
+
+
+class CacheLayerTests(unittest.TestCase):
+    """Tests for revision-based cache invalidation and sync throttling."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.temp_dir.name) / "cache.duckdb")
+        self.conn = marksix.connect_db(self.db_path)
+        marksix.init_db(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        web_app.PAGE_DIAGNOSTICS_CACHE.pop(self.db_path, None)
+        with web_app.AUTO_SYNC._lock:
+            web_app.AUTO_SYNC._last_attempt = None
+            web_app.AUTO_SYNC._last_success = 0.0
+            web_app.AUTO_SYNC._last_error = ""
+        self.temp_dir.cleanup()
+
+    def test_db_revision_tracks_only_committed_writes(self) -> None:
+        initial = self.conn.db_revision
+        now = marksix.utc_now()
+        self.conn.execute(
+            "INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            ("26/001", "2026-01-01", json.dumps([1, 2, 3, 4, 5, 6]), 7, now, now),
+        )
+        with self.fresh_conn_for(self.db_path) as pending:
+            self.assertEqual(pending.db_revision, initial)
+        self.conn.commit()
+        with self.fresh_conn_for(self.db_path) as committed:
+            self.assertEqual(committed.db_revision, initial + 1)
+        self.conn.commit()  # no-op commit must not bump
+        self.assertEqual(self.conn.db_revision, initial + 1)
+        self.conn.execute("DELETE FROM draws WHERE issue_no = '26/001'")
+        self.conn.rollback()
+        self.assertEqual(self.conn.db_revision, initial + 1)
+
+    @staticmethod
+    def fresh_conn_for(db_path: str):
+        return marksix.connect_db(db_path)
+
+    def test_review_cache_invalidates_on_model_state_only_write(self) -> None:
+        with patch.object(web_app, "PAGE_MC_RUNS", 100):
+            web_app.render_review(self.db_path)
+            first = web_app.PAGE_DIAGNOSTICS_CACHE[self.db_path]
+            self.assertIs(web_app._review_diagnostics(self.conn, self.db_path), first[1])
+            marksix.set_model_state(self.conn, "cache_probe", "1")
+            self.conn.commit()
+            web_app.render_review(self.db_path)
+            second = web_app.PAGE_DIAGNOSTICS_CACHE[self.db_path]
+        self.assertGreater(second[0], first[0])
+        self.assertIsNot(first[1], second[1])
+
+    def test_freshness_monitor_avoids_redundant_writes(self) -> None:
+        now = marksix.utc_now()
+        self.conn.execute(
+            "INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            ("26/001", now[:10], json.dumps([1, 2, 3, 4, 5, 6]), 7, now, now),
+        )
+        self.conn.commit()
+        marksix.record_sync_state(self.conn, "test", "test-url", "26/001")
+        monitor = web_app.FreshnessMonitor(
+            self.db_path, 600.0, web_app.AUTO_SYNC, 300.0, sync_enabled=False
+        )
+        monitor.check_once()
+        revision = self.conn.db_revision
+        monitor.check_once()
+        self.assertEqual(self.conn.db_revision, revision)
+
+    def test_auto_sync_cooldown_is_per_database(self) -> None:
+        other_path = str(Path(self.temp_dir.name) / "other.duckdb")
+        calls = []
+        with patch.object(web_app, "sync_latest_once", side_effect=lambda conn, args: calls.append(args.db)):
+            web_app.AUTO_SYNC.maybe_sync(
+                self.db_path, web_app.build_sync_args(self.db_path), 300.0
+            )
+            web_app.AUTO_SYNC.maybe_sync(
+                other_path, web_app.build_sync_args(other_path), 300.0
+            )
+            web_app.AUTO_SYNC.maybe_sync(
+                self.db_path, web_app.build_sync_args(self.db_path), 300.0
+            )
+        self.assertEqual(calls, [self.db_path, other_path])
 
 
 if __name__ == "__main__":

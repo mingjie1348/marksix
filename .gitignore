@@ -3,9 +3,8 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+*.duckdb
+*.duckdb.wal
 .venv/
 .env
-backups/
-public/
 .DS_Store
-parquet_data/

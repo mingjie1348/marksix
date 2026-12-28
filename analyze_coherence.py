@@ -33,7 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
+from marksix_db import connect_db
 from typing import Callable, Dict, List, Sequence, Tuple
 
 import marksix_local as m
@@ -59,8 +59,7 @@ COHERENCE_DIRECTIONS = ("conformist", "diverse", "uniform")
 
 
 def load(db_path: str):
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = connect_db(db_path)
     draws = conn.execute(
         "SELECT issue_no, numbers_json FROM draws ORDER BY draw_date ASC, issue_no ASC"
     ).fetchall()

@@ -26,7 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
+from marksix_db import connect_db
 from typing import Dict, List, Sequence, Tuple
 
 import marksix_local as m
@@ -43,8 +43,7 @@ BASE_EXPERTS = m.ADAPTIVE_EXPERT_IDS  # balanced/hot/cold/momentum
 
 def load(db_path: str) -> List[Tuple[str, Dict[str, float]]]:
     """Chronological list of (issue_no, {strategy: hit_count}) for relevant runs."""
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = connect_db(db_path)
     ids = (V2, V3, ADAPTIVE) + tuple(BASE_EXPERTS)
     placeholders = ",".join("?" for _ in ids)
     rows = conn.execute(

@@ -15,12 +15,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from parquet_db import ParquetAuditError, ParquetDatabase, ParquetVersionConflictError
+from marksix_db import DuckDBAuditError, DuckDBDatabase
 from marksix_local import (
     BAYES_DEFAULT_PRIOR_ALPHA,
     BAYES_DEFAULT_PRIOR_SD,
     BAYES_DEFAULT_RISK_AVERSION,
-    CSV_PATH_DEFAULT,
     DB_PATH_DEFAULT,
     DEFAULT_JACKPOT_HKD,
     DEFAULT_TICKET_STAKE_HKD,
@@ -56,12 +55,12 @@ from marksix_local import (
     get_recent_reviews,
     get_reviewed_runs_for_issue,
     get_review_stats,
+    get_freshness_state,
     get_sync_state,
     mc_bankroll_diagnostics,
     mc_null_diagnostics,
     mc_pool_diagnostics,
     record_freshness_state,
-    recover_latest_issue,
     mining_diagnostics,
     momentum_diagnostics,
     meta_ensemble_diagnostics,
@@ -71,10 +70,10 @@ from marksix_local import (
 )
 
 
-STATIC_ISSUE_LIMIT = 400
+ISSUE_PICKER_LIMIT = 400
 # Keep page-level MC modest; full-precision diagnostics stay in `marksix_local.py mc`.
 PAGE_MC_RUNS = 1000
-PAGE_DIAGNOSTICS_CACHE: dict[str, tuple[int, int, dict[str, object]]] = {}
+PAGE_DIAGNOSTICS_CACHE: dict[str, tuple[int, dict[str, object]]] = {}
 _PAGE_DIAGNOSTICS_LOCK = threading.Lock()
 
 # Visit-triggered sync: keep at most one sync in flight and avoid re-hitting
@@ -84,12 +83,12 @@ DEFAULT_SYNC_COOLDOWN = 300.0
 
 
 def database_exists(db_path: str) -> bool:
-    """A Parquet data directory is usable once it has a current manifest."""
-    return (Path(db_path) / "current.json").is_file()
+    """The single DuckDB file is usable once it exists."""
+    return Path(db_path).is_file()
 
 
 @contextmanager
-def _open_db(db_path: str, shared: ParquetDatabase | None = None):
+def _open_db(db_path: str, shared: DuckDBDatabase | None = None):
     """Yield a short-lived connection, or reuse one supplied by the caller."""
     if shared is not None:
         yield shared
@@ -106,6 +105,7 @@ class AutoSyncManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._attempts: dict[str, float] = {}
         self._last_attempt: float | None = None
         self._last_success: float = 0.0
         self._last_error: str = ""
@@ -113,8 +113,12 @@ class AutoSyncManager:
     def maybe_sync(self, db_path: str, args: argparse.Namespace, cooldown: float) -> None:
         now = time.monotonic()
         with self._lock:
-            if self._last_attempt is not None and now - self._last_attempt < cooldown:
+            if self._last_attempt is None:
+                self._attempts.clear()
+            last = self._attempts.get(db_path)
+            if last is not None and now - last < cooldown:
                 return
+            self._attempts[db_path] = now
             self._last_attempt = now
         try:
             conn = connect_db(db_path)
@@ -126,19 +130,6 @@ class AutoSyncManager:
             with self._lock:
                 self._last_error = f"{type(exc).__name__}: {exc}"
             print(f"[web] auto-sync failed: {exc}", file=sys.stderr, flush=True)
-            # sync_latest_once already recovers from online-source failures;
-            # this second guard anchors the newest local issue for any other
-            # exception (csv_path=None keeps it lightweight).
-            try:
-                conn = connect_db(db_path)
-                try:
-                    recover_latest_issue(
-                        conn, None, reason=f"auto-sync failed: {type(exc).__name__}"
-                    )
-                finally:
-                    conn.close()
-            except Exception as rollback_exc:
-                print(f"[web] rollback failed: {rollback_exc}", file=sys.stderr, flush=True)
         else:
             with self._lock:
                 self._last_success = time.monotonic()
@@ -158,6 +149,17 @@ AUTO_SYNC = AutoSyncManager()
 # Background freshness detection runs without page visits, so an idle server
 # still notices lapsed syncs and stale draws.
 DEFAULT_FRESHNESS_INTERVAL = 600.0
+
+
+def _freshness_state_matches(conn: DuckDBDatabase, report: dict) -> bool:
+    """True when the persisted verdict already equals the live report."""
+    persisted = get_freshness_state(conn)
+    return (
+        persisted.get("freshness_status") == str(report.get("status") or "unknown")
+        and persisted.get("freshness_reason")
+        == ",".join(str(r) for r in (report.get("reasons") or []))
+        and persisted.get("freshness_latest_issue") == str(report.get("latest_issue") or "")
+    )
 
 
 class FreshnessMonitor:
@@ -191,7 +193,9 @@ class FreshnessMonitor:
             return {"status": "unknown", "reasons": ["no_database"]}
         with closing(connect_db(self.db_path)) as conn:
             report = assess_freshness(conn)
-            record_freshness_state(conn, report)
+            # Avoid a WAL write every interval when the verdict is unchanged.
+            if not _freshness_state_matches(conn, report):
+                record_freshness_state(conn, report)
         status = str(report["status"])
         with self._lock:
             self._checks += 1
@@ -248,12 +252,10 @@ class FreshnessMonitor:
 def build_sync_args(db_path: str) -> argparse.Namespace:
     """Build CLI-compatible args for visit-triggered sync using built-in defaults.
 
-    Reuses build_parser() so defaults stay in sync with the CLI. ``--csv`` is a
-    subcommand-only option, so it is set explicitly here.
+    Reuses build_parser() so defaults stay in sync with the CLI.
     """
     args = build_parser().parse_args([])
     args.db = db_path
-    args.csv = CSV_PATH_DEFAULT
     args.third_party_url = []
     args.official_url = OFFICIAL_URL_DEFAULT
     args.marksix6_url = MARKSIX6_URL_DEFAULT
@@ -271,34 +273,21 @@ def _fmt_num(n: int) -> str:
     return str(n).zfill(2)
 
 
-def _issue_slug(issue_no: str) -> str:
-    return "".join(ch if ch.isalnum() else "-" for ch in issue_no)
-
-
 def _issue_picker(
     issues: list[str],
     selected_issue: str,
     *,
     target: str,
-    static_mode: bool,
 ) -> str:
     options_html = "".join(
         f"<option value='{html.escape(i)}' {'selected' if i == selected_issue else ''}>{html.escape(display_issue(i))}</option>"
         for i in issues
     )
-    if static_mode:
-        prefix = "review-" if target == "review" else "issue-"
-        form_attrs = (
-            "onsubmit=\"event.preventDefault();"
-            "const select=this.querySelector('select');"
-            f"location.href='{prefix}'+select.value.replace(/[^0-9A-Za-z]/g,'-')+'.html';\""
-        )
-    else:
-        # The home page always renders the newest draw; historical issues are
-        # opened through the dedicated /issue route so stale links cannot pin
-        # the dashboard to an old issue.
-        action = "/review" if target == "review" else "/issue"
-        form_attrs = f"action='{action}'"
+    # The home page always renders the newest draw; historical issues are
+    # opened through the dedicated /issue route so stale links cannot pin
+    # the dashboard to an old issue.
+    action = "/review" if target == "review" else "/issue"
+    form_attrs = f"action='{action}'"
     return (
         f"<div class='card'><form method='get' {form_attrs} class='picker'>"
         "<label>选择开奖期数：</label>"
@@ -756,13 +745,9 @@ def _ball_row(nums: list[int], special: int | None = None, hits: set[int] | None
     return "<div class='ball-row'>" + "".join(balls) + "</div>"
 
 
-def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
-    if static_mode:
-        home_href, review_href, history_href = "index.html", "review.html", "history.html"
-        assessment_href = "assessment.html"
-    else:
-        home_href, review_href, history_href = "/", "/review", "/history"
-        assessment_href = "/assessment"
+def _layout(title: str, body: str) -> str:
+    home_href, review_href, history_href = "/", "/review", "/history"
+    assessment_href = "/assessment"
     return f"""<!doctype html>
 <html lang=\"zh-HK\">
 <head>
@@ -807,28 +792,15 @@ def _layout(title: str, body: str, *, static_mode: bool = False) -> str:
 ASSESSMENT_TEMPLATE = Path(__file__).with_name("assessment.html")
 
 
-def render_assessment(*, static_mode: bool = False) -> str:
-    """Render the external-feature feasibility report as a site page.
-
-    The report is a static, self-contained HTML template (assessment.html)
-    that ships alongside this module. Navigation links use placeholders so
-    the same template works for the live server and the exported static site.
-    """
+def render_assessment() -> str:
+    """Render the external-feature feasibility report as a site page."""
     template = ASSESSMENT_TEMPLATE.read_text(encoding="utf-8")
-    if static_mode:
-        links = {
-            "__HOME_HREF__": "index.html",
-            "__REVIEW_HREF__": "review.html",
-            "__HISTORY_HREF__": "history.html",
-            "__ASSESSMENT_HREF__": "assessment.html",
-        }
-    else:
-        links = {
-            "__HOME_HREF__": "/",
-            "__REVIEW_HREF__": "/review",
-            "__HISTORY_HREF__": "/history",
-            "__ASSESSMENT_HREF__": "/assessment",
-        }
+    links = {
+        "__HOME_HREF__": "/",
+        "__REVIEW_HREF__": "/review",
+        "__HISTORY_HREF__": "/history",
+        "__ASSESSMENT_HREF__": "/assessment",
+    }
     for placeholder, href in links.items():
         template = template.replace(placeholder, href)
     # 令牌层后加载覆盖报告页自身的 :root，与看板共用唯一真源。
@@ -839,8 +811,7 @@ def render_home(
     db_path: str,
     issue_no: str = "",
     *,
-    static_mode: bool = False,
-    _conn: ParquetDatabase | None = None,
+    _conn: DuckDBDatabase | None = None,
 ) -> str:
     with _open_db(db_path, _conn) as conn:
         latest = get_latest_draw(conn)
@@ -940,13 +911,6 @@ def render_home(
                     f"最近检查: {html.escape(sync_state['last_check_at'])} "
                     f"({html.escape(sync_state.get('last_check_source', '--'))})"
                 )
-            if sync_state.get("last_rollback_at"):
-                freshness_parts.append(
-                    f"最近回滚: {html.escape(sync_state['last_rollback_at'])} "
-                    f"({html.escape(sync_state.get('last_rollback_source', '--'))}, "
-                    f"{html.escape(display_issue(sync_state.get('last_rollback_issue', '--')))}"
-                    ")"
-                )
         display_parts = ([status_hint] if status_hint else []) + freshness_parts
         if not display_parts:
             display_parts = ["暂无同步记录"]
@@ -962,7 +926,6 @@ def render_home(
             issues,
             selected_issue,
             target="home",
-            static_mode=static_mode,
         )
 
         draw_html = "<div class='card'>暂无该期开奖数据</div>"
@@ -1162,7 +1125,7 @@ def render_home(
         + "</div>"
         + next_section
     )
-    return _layout("预测看板", body, static_mode=static_mode)
+    return _layout("预测看板", body)
 
 
 def render_history(
@@ -1170,8 +1133,7 @@ def render_history(
     page: int = 1,
     sort_mode: str = "rate",
     *,
-    static_mode: bool = False,
-    _conn: ParquetDatabase | None = None,
+    _conn: DuckDBDatabase | None = None,
 ) -> str:
     with _open_db(db_path, _conn) as conn:
         page_size = 50
@@ -1229,8 +1191,6 @@ def render_history(
             draw_rows.append("<tr><td colspan='4'>暂无历史数据</td></tr>")
 
         def history_href(target_page: int, target_sort: str) -> str:
-            if static_mode:
-                return f"history-{target_sort}-{target_page}.html"
             return f"/history?page={target_page}&sort={target_sort}"
 
         page_numbers = range(max(1, safe_page - 2), min(total_pages, safe_page + 2) + 1)
@@ -1281,52 +1241,57 @@ def render_history(
             f"<tbody>{''.join(draw_rows)}</tbody></table></div>"
             f"<div style='margin-top:12px'>{previous} {page_links} {next_link}</div></div>"
         )
-    return _layout("历史开奖", body, static_mode=static_mode)
+    return _layout("历史开奖", body)
 
 
-def _page_diagnostics(conn: ParquetDatabase, db_path: str) -> dict[str, object]:
-    """Cached MC + Bayesian diagnostics shown on the review page.
+def _compute_review_diagnostics(conn: DuckDBDatabase) -> dict[str, object]:
+    """Compute every deterministic diagnostic shown on the review page."""
+    return {
+        "mc_null": mc_null_diagnostics(conn, runs=PAGE_MC_RUNS, seed=MC_DEFAULT_SEED),
+        "mc_pools": mc_pool_diagnostics(conn, runs=PAGE_MC_RUNS, seed=MC_DEFAULT_SEED),
+        "mc_bankroll": mc_bankroll_diagnostics(conn, runs=PAGE_MC_RUNS, seed=MC_DEFAULT_SEED),
+        "bayes_uniformity": bayes_uniformity_diagnostics(conn, alpha=BAYES_DEFAULT_PRIOR_ALPHA),
+        "bayes_shrinkage": bayes_strategy_shrinkage(conn, prior_sd=BAYES_DEFAULT_PRIOR_SD),
+        "bayes_decision": bayes_decision_diagnostics(
+            conn,
+            jackpot=DEFAULT_JACKPOT_HKD,
+            stake=DEFAULT_TICKET_STAKE_HKD,
+            risk_aversion=BAYES_DEFAULT_RISK_AVERSION,
+        ),
+        "significance": strategy_significance(conn),
+        "mining": mining_diagnostics(conn),
+        "ensemble": ensemble_integration_diagnostics(conn),
+        "meta": meta_ensemble_diagnostics(conn),
+        "coherence": coherence_structure_diagnostics(conn),
+        "cold": cold_rebound_diagnostics(conn),
+        "momentum": momentum_diagnostics(conn),
+        "hot": hot_diagnostics(conn),
+        "vote": vote_aggregation_diagnostics(conn),
+    }
 
-    The cache key is the immutable snapshot version plus content signatures, so
-    each committed snapshot invalidates it automatically while read-only page
-    views stay warm. Page-level MC uses 1000 replicates for a ~1-2s cold render;
-    full-precision runs are available via `marksix_local.py mc` / `bayes`.
+
+def _review_diagnostics(conn: DuckDBDatabase, db_path: str) -> dict[str, object]:
+    """Cached review diagnostics invalidated by the database revision.
+
+    ``db_revision`` is bumped inside every committed write transaction in
+    ``marksix_db.py``, so a single integer invalidates all derived diagnostics
+    atomically across processes. Computation runs outside the lock (double-
+    checked) so a cold render cannot block concurrent readers.
     """
-    version = getattr(conn, "version", None)
-    if version is None:
-        try:
-            manifest = json.loads((Path(db_path) / "current.json").read_text(encoding="utf-8"))
-            version = manifest.get("version")
-        except (OSError, ValueError):
-            version = None
-    draw_sig = conn.execute(
-        "SELECT COUNT(*), COALESCE(MAX(issue_no), '') FROM draws"
-    ).fetchone()
-    run_sig = conn.execute(
-        "SELECT COUNT(*), COALESCE(MAX(reviewed_at), '') FROM prediction_runs WHERE status='REVIEWED'"
-    ).fetchone()
-    key = (version, tuple(draw_sig), tuple(run_sig))
-    with _PAGE_DIAGNOSTICS_LOCK:
-        cached = PAGE_DIAGNOSTICS_CACHE.get(db_path)
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        payload: dict[str, object] = {
-            "mc_null": mc_null_diagnostics(conn, runs=PAGE_MC_RUNS, seed=MC_DEFAULT_SEED),
-            "mc_pools": mc_pool_diagnostics(conn, runs=PAGE_MC_RUNS, seed=MC_DEFAULT_SEED),
-            "mc_bankroll": mc_bankroll_diagnostics(conn, runs=PAGE_MC_RUNS, seed=MC_DEFAULT_SEED),
-            "bayes_uniformity": bayes_uniformity_diagnostics(conn, alpha=BAYES_DEFAULT_PRIOR_ALPHA),
-            "bayes_shrinkage": bayes_strategy_shrinkage(conn, prior_sd=BAYES_DEFAULT_PRIOR_SD),
-            "bayes_decision": bayes_decision_diagnostics(
-                conn,
-                jackpot=DEFAULT_JACKPOT_HKD,
-                stake=DEFAULT_TICKET_STAKE_HKD,
-                risk_aversion=BAYES_DEFAULT_RISK_AVERSION,
-            ),
-        }
-        if len(PAGE_DIAGNOSTICS_CACHE) > 8:
-            PAGE_DIAGNOSTICS_CACHE.clear()
-        PAGE_DIAGNOSTICS_CACHE[db_path] = (key, payload)
-        return payload
+    for _ in range(3):
+        key = conn.db_revision
+        with _PAGE_DIAGNOSTICS_LOCK:
+            cached = PAGE_DIAGNOSTICS_CACHE.get(db_path)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+        payload = _compute_review_diagnostics(conn)
+        with _PAGE_DIAGNOSTICS_LOCK:
+            if conn.db_revision == key:
+                if len(PAGE_DIAGNOSTICS_CACHE) > 8:
+                    PAGE_DIAGNOSTICS_CACHE.clear()
+                PAGE_DIAGNOSTICS_CACHE[db_path] = (key, payload)
+                return payload
+    return payload
 
 
 def _mc_bayes_cards(diag: dict[str, object]) -> str:
@@ -1466,23 +1431,23 @@ def _mc_bayes_cards(diag: dict[str, object]) -> str:
 def render_review(
     db_path: str,
     *,
-    static_mode: bool = False,
-    _conn: ParquetDatabase | None = None,
+    _conn: DuckDBDatabase | None = None,
 ) -> str:
     with _open_db(db_path, _conn) as conn:
         stats = get_review_stats(conn)
         recents = get_recent_reviews(conn, limit=30)
-        significance = strategy_significance(conn)
-        mc_bayes_cards = _mc_bayes_cards(_page_diagnostics(conn, db_path))
-        mining_diag = mining_diagnostics(conn)
-        ens_diag = ensemble_integration_diagnostics(conn)
-        meta_diag = meta_ensemble_diagnostics(conn)
-        coh_diag = coherence_structure_diagnostics(conn)
-        cold_diag = cold_rebound_diagnostics(conn)
-        mom_diag = momentum_diagnostics(conn)
-        hot_diag = hot_diagnostics(conn)
-        vote_diag = vote_aggregation_diagnostics(conn)
-        issues = get_draw_issues_desc(conn, limit=STATIC_ISSUE_LIMIT)
+        diag = _review_diagnostics(conn, db_path)
+        significance = diag["significance"]
+        mc_bayes_cards = _mc_bayes_cards(diag)
+        mining_diag = diag["mining"]
+        ens_diag = diag["ensemble"]
+        meta_diag = diag["meta"]
+        coh_diag = diag["coherence"]
+        cold_diag = diag["cold"]
+        mom_diag = diag["momentum"]
+        hot_diag = diag["hot"]
+        vote_diag = diag["vote"]
+        issues = get_draw_issues_desc(conn, limit=ISSUE_PICKER_LIMIT)
 
         stat_rows = "".join(
             (
@@ -1540,7 +1505,6 @@ def render_review(
         issues,
         issues[0] if issues else "",
         target="review",
-        static_mode=static_mode,
     )
     total_reviews = sum(int(s["c"]) for s in stats)
     best = max(stats, key=lambda s: float(s["avg_rate"] or 0)) if stats else None
@@ -1761,19 +1725,18 @@ def render_review(
         + recent_rows
         + "</tbody></table></div></div>"
     )
-    return _layout("复盘看板", body, static_mode=static_mode)
+    return _layout("复盘看板", body)
 
 
 def render_issue_review(
     db_path: str,
     issue_no: str,
     *,
-    static_mode: bool = False,
-    _conn: ParquetDatabase | None = None,
+    _conn: DuckDBDatabase | None = None,
 ) -> str:
     with _open_db(db_path, _conn) as conn:
 
-        issues = get_draw_issues_desc(conn, limit=STATIC_ISSUE_LIMIT)
+        issues = get_draw_issues_desc(conn, limit=ISSUE_PICKER_LIMIT)
         selected_issue = issue_no if issue_no in issues else (issues[0] if issues else "")
         reviewed_runs = get_reviewed_runs_for_issue(conn, selected_issue) if selected_issue else []
         draw = None
@@ -1787,7 +1750,6 @@ def render_issue_review(
             issues,
             selected_issue,
             target="review",
-            static_mode=static_mode,
         )
 
         draw_html = "<div class='card'>暂无该期开奖数据</div>"
@@ -1826,64 +1788,7 @@ def render_issue_review(
         + _section("按期复盘", f"共 {len(reviewed_runs)} 个策略")
         + "<div class='grid'>" + "".join(cards) + "</div>"
     )
-    return _layout("按期复盘", body, static_mode=static_mode)
-
-
-def export_static_site(
-    db_path: str,
-    output_dir: str,
-    *,
-    issue_limit: int = STATIC_ISSUE_LIMIT,
-) -> int:
-    output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
-    written = 0
-
-    def write(name: str, content: str) -> None:
-        nonlocal written
-        (output / name).write_text(content, encoding="utf-8")
-        written += 1
-
-    # One in-memory DuckDB connection serves every page: opening the snapshot
-    # is the expensive part, rendering each page from memory is milliseconds.
-    with closing(connect_db(db_path)) as conn:
-        issues = get_draw_issues_desc(conn, limit=issue_limit)
-        total_draws = int(conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0])
-
-        latest_issue = issues[0] if issues else ""
-        latest_home = render_home(db_path, latest_issue, static_mode=True, _conn=conn)
-        write("index.html", latest_home)
-        for issue in issues:
-            write(
-                f"issue-{_issue_slug(issue)}.html",
-                render_home(db_path, issue, static_mode=True, _conn=conn),
-            )
-
-        write("review.html", render_review(db_path, static_mode=True, _conn=conn))
-        for issue in issues:
-            write(
-                f"review-{_issue_slug(issue)}.html",
-                render_issue_review(db_path, issue, static_mode=True, _conn=conn),
-            )
-
-        total_pages = max(1, (total_draws + 49) // 50)
-        write(
-            "history.html",
-            render_history(db_path, page=1, sort_mode="rate", static_mode=True, _conn=conn),
-        )
-        for page in range(1, total_pages + 1):
-            for sort_mode in ("rate", "number"):
-                write(
-                    f"history-{sort_mode}-{page}.html",
-                    render_history(
-                        db_path, page=page, sort_mode=sort_mode, static_mode=True, _conn=conn
-                    ),
-                )
-
-    write("assessment.html", render_assessment(static_mode=True))
-
-    (output / ".nojekyll").write_text("", encoding="utf-8")
-    return written + 1
+    return _layout("按期复盘", body)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1986,8 +1891,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Local Mark Six dashboard web server")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=8081, help="Bind port")
-    parser.add_argument("--db", default=DB_PATH_DEFAULT, help="Parquet data directory")
-    parser.add_argument("--export", metavar="DIR", help="Export static site to DIR and exit")
+    parser.add_argument("--db", default=DB_PATH_DEFAULT, help="DuckDB file path")
     parser.add_argument(
         "--no-auto-sync",
         action="store_true",
@@ -2011,11 +1915,6 @@ def main() -> None:
         help="Disable background freshness detection (page status badge still works)",
     )
     args = parser.parse_args()
-
-    if args.export:
-        count = export_static_site(args.db, args.export)
-        print(f"Static site exported: {count} files -> {args.export}")
-        return
 
     Handler.db_path = args.db
     Handler.auto_sync_enabled = not args.no_auto_sync

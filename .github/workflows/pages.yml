@@ -4,17 +4,17 @@ on:
   push:
     branches: [main]
     paths:
-      - Mark_Six.csv
+      - marksix_db.py
       - marksix_local.py
       - web_app.py
-      - parquet_store.py
-      - parquet_db.py
+      - design_tokens.css
+      - assessment.html
       - requirements.txt
       - tests/**
+      - .github/scripts/export_pages.py
       - .github/workflows/pages.yml
   workflow_dispatch:
-  # Triggered by the local draw poller (scripts/marksix_poller.py) when a
-  # new issue is detected; behaves like schedule (deploy only on new draw).
+  # Triggered by cron-job.org (poll-draw); behaves like schedule (deploy only on new draw).
   repository_dispatch:
     types: [poll-draw]
   schedule:
@@ -54,20 +54,20 @@ jobs:
       - name: Validate sources
         run: |
           set -euo pipefail
-          python3 -m py_compile marksix_local.py web_app.py parquet_store.py parquet_db.py
+          python3 -m py_compile marksix_db.py marksix_local.py web_app.py .github/scripts/export_pages.py
           python3 -m unittest discover -s tests
 
-      - name: Restore cached Parquet dataset
+      - name: Restore cached DuckDB
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: /tmp/marksix-parquet
-          # Unique key per run so the saved dataset is never frozen on an old
-          # immutable cache entry; restore-keys picks up the most recent snapshot.
-          key: marksix-parquet-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/marksix.duckdb
+          # Unique key per run so the saved database is never frozen on an old
+          # immutable cache entry; restore-keys picks up the most recent file.
+          key: marksix-duckdb-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            marksix-parquet-v1-
+            marksix-duckdb-v1-
 
-      - name: Build database and full backtest
+      - name: Build database and incremental backtest
         id: build_db
         shell: bash
         env:
@@ -76,25 +76,30 @@ jobs:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
         run: |
           set -euo pipefail
-          DATA_DIR=/tmp/marksix-parquet
-          max_issue() {
-            python3 -c 'import sys; from parquet_store import ParquetStore; row = ParquetStore(sys.argv[1]).execute("SELECT MAX(issue_no) FROM draws").fetchone(); print(str(row[0]).strip() if row and row[0] is not None else "")' "$DATA_DIR"
+          DATA_FILE=/tmp/marksix.duckdb
+          db_state() {
+            python3 -c 'import sys; from marksix_db import connect_db
+          c = connect_db(sys.argv[1])
+          r = c.execute("SELECT MAX(issue_no) FROM draws").fetchone()
+          print(str(r[0]).strip() if r and r[0] is not None else "", c.db_revision)
+          c.close()' "$DATA_FILE"
           }
           BEFORE_KEY=""
-          if [ -f "$DATA_DIR/current.json" ]; then
-            echo "Using cached Parquet dataset; only new issues will be backtested."
-            BEFORE_KEY="$(max_issue)"
+          BEFORE_REV=0
+          if [ -f "$DATA_FILE" ]; then
+            echo "Using cached DuckDB file; only new issues will be backtested."
+            read -r BEFORE_KEY BEFORE_REV <<< "$(db_state)"
           else
-            python3 marksix_local.py --db "$DATA_DIR" bootstrap --csv Mark_Six.csv
+            python3 marksix_local.py --db "$DATA_FILE" bootstrap --source auto --marksix6-url ""
           fi
           # marksix6 API can lag by one draw and short-circuit fallback sources;
           # disable it so lottery.hk / GitHub dataset supply the newest draw.
           # lottery.hk gets a cache-busting query each attempt; transient runner
-          # network failures are retried instead of falling back to stale snapshots.
+          # network failures are retried instead of falling back to stale data.
           SYNC_OK=0
           for attempt in 1 2 3 4; do
             echo "Sync attempt ${attempt}"
-            if python3 marksix_local.py --db "$DATA_DIR" sync --source latest \
+            if python3 marksix_local.py --db "$DATA_FILE" sync --source latest \
                 --marksix6-url "" \
                 --lottery-hk-url "https://lottery.hk/en/mark-six/results/?_ts=$(date +%s)"; then
               SYNC_OK=1
@@ -104,11 +109,10 @@ jobs:
           done
           if [ "$SYNC_OK" != "1" ]; then
             if [ -z "$BEFORE_KEY" ]; then
-              python3 marksix_local.py --db "$DATA_DIR" rollback --csv Mark_Six.csv
-              echo "::warning::Latest data sync failed; rolled back to newest bundled issue."
-            else
-              echo "::warning::Latest data sync failed; keeping cached dataset (no rollback)."
+              echo "::error::Latest data sync failed on an empty database; refusing to deploy."
+              exit 1
             fi
+            echo "::warning::Latest data sync failed; keeping cached DuckDB file (no rollback)."
             if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
               echo "has_new=false" >> "$GITHUB_OUTPUT"
               exit 0
@@ -116,9 +120,9 @@ jobs:
             echo "::error::Latest data sync failed during ${{ github.event_name }}; refusing to deploy stale data."
             exit 1
           fi
-          python3 marksix_local.py --db "$DATA_DIR" backtest --min-history 20 --progress-every 0
-          python3 marksix_local.py --db "$DATA_DIR" check
-          AFTER_KEY="$(max_issue)"
+          python3 marksix_local.py --db "$DATA_FILE" backtest --min-history 20 --progress-every 0
+          python3 marksix_local.py --db "$DATA_FILE" check
+          read -r AFTER_KEY AFTER_REV <<< "$(db_state)"
           HAS_NEW_OUT="$(python3 -c 'import sys, re, urllib.request
           def k(s):
               s=(s or "").strip()
@@ -126,6 +130,7 @@ jobs:
               y,_,n=s.partition("/")
               return (int(y), int(n))
           b,a=k(sys.argv[1]),k(sys.argv[2])
+          br,ar=int(sys.argv[3]),int(sys.argv[4])
           live=None
           try:
               html=urllib.request.urlopen("https://mingjie1348.github.io/marksix/?t=live", timeout=10).read().decode("utf-8","replace")
@@ -134,31 +139,31 @@ jobs:
                   live=(int(m.group(1))%100, int(m.group(2)))
           except Exception:
               pass
-          fresh=a is not None and (b is None or a>b)
+          fresh=(a is not None and (b is None or a>b)) or (br>0 and ar>br)
           data_ok=live is None or (a is not None and a>=live)
           ahead_of_live=live is None or (a is not None and a>live)
-          print(("true" if fresh and ahead_of_live else "false"), ("true" if data_ok else "false"))' "$BEFORE_KEY" "$AFTER_KEY")"
+          print(("true" if fresh and ahead_of_live else "false"), ("true" if data_ok else "false"))' "$BEFORE_KEY" "$AFTER_KEY" "$BEFORE_REV" "$AFTER_REV")"
           read -r HAS_NEW DATA_OK <<< "$HAS_NEW_OUT"
-          echo "Issue check: before=${BEFORE_KEY:-none} after=${AFTER_KEY} has_new=${HAS_NEW} data_ok=${DATA_OK}"
+          echo "Issue check: before=${BEFORE_KEY:-none} after=${AFTER_KEY} rev=${BEFORE_REV}->${AFTER_REV} has_new=${HAS_NEW} data_ok=${DATA_OK}"
           echo "has_new=${HAS_NEW}" >> "$GITHUB_OUTPUT"
           echo "data_ok=${DATA_OK}" >> "$GITHUB_OUTPUT"
 
-      - name: Export static site
+      - name: Export static Pages bundle
         if: steps.build_db.outputs.has_new == 'true' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.build_db.outputs.data_ok == 'true')
-        run: python3 web_app.py --db /tmp/marksix-parquet --export public
+        run: python3 .github/scripts/export_pages.py --db /tmp/marksix.duckdb --out public
 
       - name: Validate static export
         if: steps.build_db.outputs.has_new == 'true' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.build_db.outputs.data_ok == 'true')
         shell: bash
         run: |
           set -euo pipefail
-          for file in index.html review.html history.html; do
+          for file in index.html review.html history.html assessment.html; do
             test -s "public/$file" || { echo "Missing or empty: public/$file" >&2; exit 1; }
           done
           test -f public/.nojekyll || { echo "Missing: public/.nojekyll" >&2; exit 1; }
           count=$(find public -type f -name '*.html' | wc -l)
-          test "$count" -ge 3 || { echo "Too few HTML files: $count" >&2; exit 1; }
-          absolute_links=$(grep -rlE '(href|src)="/' public --include='*.html' || true)
+          test "$count" -ge 4 || { echo "Too few HTML files: $count" >&2; exit 1; }
+          absolute_links=$(grep -rlE '(href|src)="/|action='\''/' public --include='*.html' || true)
           if [ -n "$absolute_links" ]; then
             echo "Absolute links found in static export (Pages serves from a subpath):" >&2
             printf '%s\n' "$absolute_links" | head -5 >&2

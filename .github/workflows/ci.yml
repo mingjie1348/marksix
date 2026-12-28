@@ -29,26 +29,40 @@ jobs:
         run: python3 -m pip install -r requirements.txt
 
       - name: Compile Python sources
-        run: python3 -m compileall -q marksix_local.py web_app.py parquet_store.py parquet_db.py tests
+        run: python3 -m compileall -q marksix_db.py marksix_local.py web_app.py tests .github/scripts/export_pages.py
 
       - name: Run tests
         run: python3 -m unittest discover -s tests -v
 
-      - name: Bootstrap and validate temporary database
-        run: |
-          python3 marksix_local.py --db /tmp/marksix-ci-parquet bootstrap --csv Mark_Six.csv
-          python3 marksix_local.py --db /tmp/marksix-ci-parquet check
+      - name: Restore cached DuckDB
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: /tmp/marksix-ci.duckdb
+          key: marksix-duckdb-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            marksix-duckdb-v1-
 
-      - name: Validate static export
+      - name: Bootstrap and validate temporary database
+        shell: bash
+        env:
+          GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+        run: |
+          set -euo pipefail
+          if [ ! -f /tmp/marksix-ci.duckdb ]; then
+            python3 marksix_local.py --db /tmp/marksix-ci.duckdb bootstrap --source auto --marksix6-url ""
+          fi
+          python3 marksix_local.py --db /tmp/marksix-ci.duckdb check
+
+      - name: Validate static Pages export
         shell: bash
         run: |
           set -euo pipefail
-          python3 web_app.py --db /tmp/marksix-ci-parquet --export /tmp/marksix-ci-public
-          for file in index.html review.html history.html; do
+          python3 .github/scripts/export_pages.py --db /tmp/marksix-ci.duckdb --out /tmp/marksix-ci-public --issue-limit 5
+          for file in index.html review.html history.html assessment.html; do
             test -s "/tmp/marksix-ci-public/$file" || { echo "Missing or empty: $file" >&2; exit 1; }
           done
           test -f /tmp/marksix-ci-public/.nojekyll || { echo "Missing: .nojekyll" >&2; exit 1; }
-          absolute_links=$(grep -rlE '(href|src)="/' /tmp/marksix-ci-public --include='*.html' || true)
+          absolute_links=$(grep -rlE '(href|src)="/|action='\''/' /tmp/marksix-ci-public --include='*.html' || true)
           if [ -n "$absolute_links" ]; then
             echo "Absolute links found in static export:" >&2
             printf '%s\n' "$absolute_links" | head -5 >&2

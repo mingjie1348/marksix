@@ -148,7 +148,7 @@ def parse_span(text: str) -> Tuple[int, int]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Walk-forward evaluation of ensemble diversity weighting")
-    ap.add_argument("--db", default="marksix_local.db", help="Path to the SQLite database")
+    ap.add_argument("--db", default="marksix.duckdb", help="Path to the DuckDB database")
     ap.add_argument("--train", default="1300:1800", help="TRAIN span start:end")
     ap.add_argument("--oos", default="1800:2300", help="OOS span start:end")
     ap.add_argument("--json", help="Optional path to write full results as JSON")
