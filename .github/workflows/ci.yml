@@ -29,7 +29,7 @@ jobs:
         run: python3 -m pip install -r requirements.txt
 
       - name: Compile Python sources
-        run: python3 -m compileall -q marksix_db.py marksix_local.py web_app.py tests .github/scripts/export_pages.py
+        run: python3 -m compileall -q marksix_db.py marksix_local.py web_app.py tests .github/scripts/export_pages.py .github/scripts/import_duckdb.py
 
       - name: Run tests
         run: python3 -m unittest discover -s tests -v
@@ -37,10 +37,22 @@ jobs:
       - name: Restore cached Parquet
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: /tmp/marksix-ci-parquet
+          path: |
+            /tmp/marksix-ci-parquet
+            /tmp/marksix-ci.duckdb
           key: marksix-parquet-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             marksix-parquet-v1-
+            marksix-duckdb-v1-
+
+      - name: Migrate legacy DuckDB cache to Parquet
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f /tmp/marksix-ci.duckdb ] && [ ! -f /tmp/marksix-ci-parquet/manifest.json ]; then
+            python3 .github/scripts/import_duckdb.py --src /tmp/marksix-ci.duckdb --out /tmp/marksix-ci-parquet
+            rm -f /tmp/marksix-ci.duckdb
+          fi
 
       - name: Bootstrap and validate temporary database
         shell: bash

@@ -59,13 +59,25 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
-      - name: Restore cached DuckDB
+      - name: Restore cached Parquet
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: /tmp/marksix-deploy-parquet
+          path: |
+            /tmp/marksix-deploy-parquet
+            /tmp/marksix-deploy.duckdb
           key: marksix-parquet-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             marksix-parquet-v1-
+            marksix-duckdb-v1-
+
+      - name: Migrate legacy DuckDB cache to Parquet
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f /tmp/marksix-deploy.duckdb ] && [ ! -f /tmp/marksix-deploy-parquet/manifest.json ]; then
+            python3 .github/scripts/import_duckdb.py --src /tmp/marksix-deploy.duckdb --out /tmp/marksix-deploy-parquet
+            rm -f /tmp/marksix-deploy.duckdb
+          fi
 
       - name: Bootstrap and validate temporary database
         shell: bash

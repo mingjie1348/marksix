@@ -54,18 +54,30 @@ jobs:
       - name: Validate sources
         run: |
           set -euo pipefail
-          python3 -m py_compile marksix_db.py marksix_local.py web_app.py .github/scripts/export_pages.py
+          python3 -m py_compile marksix_db.py marksix_local.py web_app.py .github/scripts/export_pages.py .github/scripts/import_duckdb.py
           python3 -m unittest discover -s tests
 
       - name: Restore cached Parquet
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: /tmp/marksix_parquet
+          path: |
+            /tmp/marksix_parquet
+            /tmp/marksix.duckdb
           # Unique key per run so the saved database is never frozen on an old
           # immutable cache entry; restore-keys picks up the most recent file.
           key: marksix-parquet-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             marksix-parquet-v1-
+            marksix-duckdb-v1-
+
+      - name: Migrate legacy DuckDB cache to Parquet
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f /tmp/marksix.duckdb ] && [ ! -f /tmp/marksix_parquet/manifest.json ]; then
+            python3 .github/scripts/import_duckdb.py --src /tmp/marksix.duckdb --out /tmp/marksix_parquet
+            rm -f /tmp/marksix.duckdb
+          fi
 
       - name: Build database and incremental backtest
         id: build_db
