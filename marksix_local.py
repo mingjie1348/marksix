@@ -22,6 +22,7 @@ from marksix_db import (
     DEFAULT_DB_PATH,
     DuckDBAuditError,
     DuckDBDatabase,
+    database_exists,
     audit_legacy_tables,
 )
 
@@ -122,12 +123,12 @@ def validate_draw_record(record: DrawRecord) -> None:
 
 
 def connect_db(db_path: str = DB_PATH_DEFAULT) -> DuckDBDatabase:
-    """Open (or create) the single-file DuckDB database with direct writes."""
+    """Open (or create) the Parquet directory through DuckDB read_parquet."""
     return DuckDBDatabase(db_path)
 
 
 def init_db(conn: DuckDBDatabase) -> None:
-    """Ensure the DuckDB file has the required tables."""
+    """Ensure the Parquet store has the required tables."""
     if not isinstance(conn, DuckDBDatabase):
         raise TypeError("init_db requires a DuckDBDatabase connection")
 
@@ -198,7 +199,7 @@ def get_database_status(conn: DuckDBDatabase) -> Dict[str, object]:
         "page_count": 0,
         "freelist_count": 0,
         "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]),
-        "storage": "duckdb",
+        "storage": "parquet",
         "database": conn.db_info,
     }
 
@@ -366,8 +367,8 @@ def get_freshness_state(conn: sqlite3.Connection) -> Dict[str, str]:
 
 
 def cmd_freshness(args: argparse.Namespace) -> None:
-    if not Path(args.db).exists():
-        raise FileNotFoundError(f"Database not found: {args.db}")
+    if not database_exists(args.db):
+        raise FileNotFoundError(f"Parquet database not found: {args.db}")
     conn = connect_db(args.db)
     try:
         report = assess_freshness(conn)
@@ -4155,9 +4156,8 @@ def refresh_after_sync(
 
 
 def cmd_check(args: argparse.Namespace) -> None:
-    db_file = Path(args.db)
-    if not db_file.is_file():
-        raise FileNotFoundError(f"DuckDB database not found: {db_file}")
+    if not database_exists(args.db):
+        raise FileNotFoundError(f"Parquet database not found: {args.db}")
     conn = connect_db(args.db)
     try:
         status = get_database_status(conn)
@@ -4183,7 +4183,7 @@ def cmd_maintain(args: argparse.Namespace) -> None:
     try:
         init_db(conn)
         if args.vacuum:
-            # Checkpoint the WAL into the single DuckDB file.
+            # Rewrite all Parquet files with ZSTD compression.
             conn.compact()
         else:
             conn.commit()
@@ -4632,8 +4632,8 @@ def cmd_mine(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Local Mark Six predictor (Python + single-file DuckDB)")
-    p.add_argument("--db", default=DB_PATH_DEFAULT, help=f"DuckDB database file (default: {DB_PATH_DEFAULT})")
+    p = argparse.ArgumentParser(description="Local Mark Six predictor (Python + Parquet/DuckDB)")
+    p.add_argument("--db", default=DB_PATH_DEFAULT, help=f"Parquet data directory (default: {DB_PATH_DEFAULT})")
     p.add_argument("--update", action="store_true", help="Quick sync (same as sync)")
     p.add_argument("--updata", action="store_true", help=argparse.SUPPRESS)
     p.add_argument(
@@ -4664,7 +4664,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-require-continuity", dest="require_continuity", action="store_false", help="Allow gaps")
     sub = p.add_subparsers(dest="command", required=False)
 
-    p_boot = sub.add_parser("bootstrap", help="Import online history into DuckDB and generate next issue predictions")
+    p_boot = sub.add_parser("bootstrap", help="Import online history into Parquet and generate next issue predictions")
     p_boot.add_argument(
         "--source",
         choices=["official", "third_party", "marksix6", "auto"],
@@ -4689,7 +4689,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_boot.set_defaults(func=cmd_bootstrap)
 
-    p_sync = sub.add_parser("sync", help="Sync draws into DuckDB, review latest, generate next prediction")
+    p_sync = sub.add_parser("sync", help="Sync draws into Parquet, review latest, generate next prediction")
     p_sync.add_argument(
         "--source",
         choices=["official", "third_party", "marksix6", "latest", "auto"],
@@ -4798,11 +4798,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_freshness.add_argument("--no-record", action="store_true", help="Do not persist the verdict to model_state")
     p_freshness.set_defaults(func=cmd_freshness)
 
-    p_check = sub.add_parser("check", help="Check DuckDB integrity and strict record invariants")
+    p_check = sub.add_parser("check", help="Check Parquet integrity and strict record invariants")
     p_check.set_defaults(func=cmd_check)
 
-    p_maintain = sub.add_parser("maintain", help="Validate the database and optionally checkpoint it")
-    p_maintain.add_argument("--vacuum", action="store_true", help="Checkpoint the WAL into the DuckDB file")
+    p_maintain = sub.add_parser("maintain", help="Validate the store and optionally rewrite Parquet files")
+    p_maintain.add_argument("--vacuum", action="store_true", help="Rewrite all Parquet files with ZSTD compression")
     p_maintain.set_defaults(func=cmd_maintain)
 
     return p

@@ -5,6 +5,7 @@ __pycache__/
 *.db-wal
 *.duckdb
 *.duckdb.wal
+parquet_data/
 .venv/
 .env
 .DS_Store

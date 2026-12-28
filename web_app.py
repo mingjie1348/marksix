@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import marksix_db
 from marksix_db import DuckDBAuditError, DuckDBDatabase
 from marksix_local import (
     BAYES_DEFAULT_PRIOR_ALPHA,
@@ -83,8 +84,8 @@ DEFAULT_SYNC_COOLDOWN = 300.0
 
 
 def database_exists(db_path: str) -> bool:
-    """The single DuckDB file is usable once it exists."""
-    return Path(db_path).is_file()
+    """The Parquet directory is usable once every table file is present."""
+    return marksix_db.database_exists(db_path)
 
 
 @contextmanager
@@ -1891,7 +1892,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Local Mark Six dashboard web server")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=8081, help="Bind port")
-    parser.add_argument("--db", default=DB_PATH_DEFAULT, help="DuckDB file path")
+    parser.add_argument("--db", default=DB_PATH_DEFAULT, help="Parquet data directory")
     parser.add_argument(
         "--no-auto-sync",
         action="store_true",

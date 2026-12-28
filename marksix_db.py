@@ -1,36 +1,57 @@
 #!/usr/bin/env python3
-"""Single-file DuckDB storage layer with direct transactional writes.
+"""Parquet storage layer queried directly by DuckDB ``read_parquet``.
 
-The whole database lives in one DuckDB file (default ``marksix.duckdb``).
-``commit()`` commits the active transaction straight to that file; there are
-no snapshot directories, manifests, CSV fallbacks, or legacy SQLite shims.
+All five tables are persisted as Parquet files in one directory (default
+``parquet_data/``). On connect, DuckDB creates in-memory tables by reading
+those Parquet files with ``read_parquet``; ``commit()`` writes every changed
+table back to Parquet atomically (temp file + ``os.replace``) and updates a
+small ``manifest.json`` with the schema version and monotonic revision.
 
 The connection exposes a sqlite3-like surface (``execute``, ``executemany``,
 ``executescript``, ``commit``, ``rollback``, ``close``, context manager) so the
-CLI, dashboard and diagnostics can share the same SQL statements.
+CLI, dashboard and diagnostics can share the same SQL statements. There is no
+``.duckdb`` database file, CSV fallback, or legacy SQLite shim.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+from uuid import uuid4
 
 import duckdb
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_DB_PATH = str(SCRIPT_DIR / "marksix.duckdb")
+DEFAULT_DB_PATH = str(SCRIPT_DIR / "parquet_data")
 SCHEMA_VERSION = 2
 SCHEMA_VERSION_KEY = "_schema_version"
 DB_REVISION_KEY = "_db_revision"
+MANIFEST_FILE = "manifest.json"
+TABLES = (
+    "draws",
+    "prediction_runs",
+    "prediction_picks",
+    "prediction_pools",
+    "model_state",
+)
 
 _ID_TABLES = ("prediction_runs", "prediction_picks", "prediction_pools")
-_INSERT_TARGET_RE = re.compile(
-    r"^\s*INSERT\s+(?:OR\s+[A-Za-z]+\s+)?INTO\s+([A-Za-z_][A-Za-z0-9_]*)", re.I
+_WRITE_TARGET_RE = re.compile(
+    r"^\s*(?:INSERT\s+(?:OR\s+[A-Za-z]+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)",
+    re.I,
 )
 _READ_ONLY_PREFIXES = (
     "SELECT", "WITH", "DESCRIBE", "EXPLAIN", "SHOW", "SUMMARIZE", "VALUES", "PRAGMA",
 )
+
+
+def _sql_literal(path: Path) -> str:
+    """Quote a filesystem path for safe embedding in DuckDB SQL."""
+    return "'" + str(path).replace("'", "''") + "'"
 
 _CREATE_TABLES = (
     """
@@ -426,35 +447,110 @@ def audit_legacy_tables(conn, *, strict: bool = False, limit: int = 20) -> List[
 
 
 class DuckDBDatabase:
-    """Transactional, single-file DuckDB database with sqlite3-like methods."""
+    """Transactional Parquet storage queried directly by DuckDB.
+
+    Each table is a Parquet file on disk; DuckDB reads them via ``read_parquet``
+    when the connection opens and writes changed tables back on ``commit()``.
+    """
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self.db_path = Path(db_path).expanduser().resolve()
-        if self.db_path.is_dir():
-            raise ValueError(f"{self.db_path} is a directory, expected a DuckDB file")
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._con = duckdb.connect(str(self.db_path))
+        if self.db_path.is_file():
+            raise ValueError(f"{self.db_path} is a file, expected a Parquet directory")
+        self.db_path.mkdir(parents=True, exist_ok=True)
+        self._con = duckdb.connect(":memory:")
         self._con.execute("SET TimeZone = 'UTC'")
+        self._fresh_store = not (self.db_path / MANIFEST_FILE).is_file()
         self._init_schema()
+        if self._fresh_store:
+            # Materialize an empty Parquet store immediately so the directory
+            # is a valid database even before the first committed write.
+            for table in TABLES:
+                self._export_parquet(table)
+            self._write_manifest()
+            self._fresh_store = False
         self._con.execute("BEGIN TRANSACTION")
         self._in_transaction = True
         self._dirty = False
+        self._dirty_tables: set[str] = set()
 
     # ------------------------------------------------------------------ setup
+    def _parquet_path(self, table: str) -> Path:
+        return self.db_path / f"{table}.parquet"
+
+    def _read_manifest(self) -> Dict[str, Any]:
+        path = self.db_path / MANIFEST_FILE
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_manifest(self) -> None:
+        tables: Dict[str, Any] = {}
+        for table in TABLES:
+            path = self._parquet_path(table)
+            tables[table] = {
+                "file": path.name,
+                "rows": int(self._con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]),
+                "bytes": path.stat().st_size if path.is_file() else 0,
+            }
+        payload = {
+            "storage": "parquet-duckdb",
+            "schema_version": self._user_version,
+            "revision": self.db_revision,
+            "tables": tables,
+        }
+        target = self.db_path / MANIFEST_FILE
+        tmp = self.db_path / f".{MANIFEST_FILE}.{uuid4().hex}.tmp"
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+
+    def _export_parquet(self, table: str) -> None:
+        """Persist one table to Parquet via DuckDB COPY TO, atomically."""
+        target = self._parquet_path(table)
+        tmp = self.db_path / f".{table}.{uuid4().hex}.tmp.parquet"
+        try:
+            self._con.execute(
+                f"COPY (SELECT * FROM {table}) TO {_sql_literal(tmp)} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+
     def _init_schema(self) -> None:
         for ddl in _CREATE_TABLES:
             self._con.execute(ddl)
-        self._user_version = SCHEMA_VERSION
+        # DuckDB reads the Parquet files directly into the in-memory tables.
+        for table in TABLES:
+            path = self._parquet_path(table)
+            if path.is_file():
+                self._con.execute(
+                    f"INSERT INTO {table} BY NAME SELECT * FROM read_parquet({_sql_literal(path)})"
+                )
+        manifest = self._read_manifest()
+        self._user_version = int(manifest.get("schema_version", SCHEMA_VERSION))
         row = self._con.execute(
             "SELECT value FROM model_state WHERE key = ?", (SCHEMA_VERSION_KEY,)
         ).fetchone()
         if row is None:
             self._con.execute(
                 "INSERT INTO model_state(key, value, updated_at) VALUES (?, ?, ?)",
-                (SCHEMA_VERSION_KEY, str(SCHEMA_VERSION), "2026-01-01T00:00:00+00:00"),
+                (SCHEMA_VERSION_KEY, str(self._user_version), "2026-01-01T00:00:00+00:00"),
             )
         else:
             self._user_version = int(row[0])
+        if self._con.execute(
+            "SELECT 1 FROM model_state WHERE key = ?", (DB_REVISION_KEY,)
+        ).fetchone() is None:
+            self._con.execute(
+                "INSERT INTO model_state(key, value, updated_at) VALUES (?, ?, ?)",
+                (DB_REVISION_KEY, str(manifest.get("revision", 0)), "2026-01-01T00:00:00+00:00"),
+            )
         for table in _ID_TABLES:
             seq = f"seq_{table}_id"
             max_id = int(
@@ -471,8 +567,6 @@ class DuckDBDatabase:
                     f"ALTER TABLE {table} ALTER COLUMN id SET DEFAULT nextval('{seq}')"
                 )
             else:
-                # Keep autoincrement past both existing rows and any sequence
-                # values already handed out (e.g. after an import or deletes).
                 target = max(max_id, int(exists[0]))
                 if target >= 1:
                     self._con.execute(f"SELECT setval('{seq}', ?)", (target,))
@@ -484,7 +578,7 @@ class DuckDBDatabase:
 
     @property
     def exists(self) -> bool:
-        return self.db_path.is_file()
+        return database_exists(self.db_path)
 
     @property
     def needs_initial_publish(self) -> bool:
@@ -493,22 +587,26 @@ class DuckDBDatabase:
     @property
     def db_info(self) -> Dict[str, Any]:
         counts: Dict[str, int] = {}
-        for table in ("draws", "prediction_runs", "prediction_picks", "prediction_pools", "model_state"):
+        for table in TABLES:
             counts[table] = int(self._con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        total_bytes = sum(
+            p.stat().st_size for p in (self._parquet_path(t) for t in TABLES) if p.is_file()
+        )
         return {
             "file": str(self.db_path),
-            "bytes": self.db_path.stat().st_size if self.db_path.is_file() else 0,
+            "bytes": total_bytes,
             "counts": counts,
             "schema_version": self._user_version,
             "revision": self.db_revision,
+            "storage": "parquet",
         }
 
     @property
     def db_revision(self) -> int:
         """Monotonic revision incremented on every committed write.
 
-        Stored in ``model_state`` so any process reading this file sees the same
-        revision and can invalidate derived caches without scanning all tables.
+        Stored in ``model_state`` and ``manifest.json`` so any process sees the
+        same revision and can invalidate derived caches without scanning tables.
         """
         row = self._con.execute(
             "SELECT value FROM model_state WHERE key = ?", (DB_REVISION_KEY,)
@@ -533,12 +631,26 @@ class DuckDBDatabase:
                 "INSERT INTO model_state(key, value, updated_at) VALUES (?, ?, current_timestamp)",
                 (DB_REVISION_KEY, str(revision)),
             )
+        self._dirty_tables.add("model_state")
         return revision
 
+    def read_parquet(self, table: str, sql: Optional[str] = None) -> DuckCursor:
+        """Query a persisted Parquet file directly with DuckDB ``read_parquet``."""
+        if table not in TABLES:
+            raise ValueError(f"Unknown table: {table}")
+        path = self._parquet_path(table)
+        if not path.is_file():
+            return _empty_cursor()
+        source = f"read_parquet({_sql_literal(path)})"
+        statement = sql.format(table=source) if sql else f"SELECT * FROM {source}"
+        result = self._con.execute(statement)
+        return DuckCursor(result, has_result=True)
+
     def compact(self) -> None:
-        """Checkpoint the WAL into the database file and refresh statistics."""
-        self._con.execute("CHECKPOINT")
-        self._con.execute("ANALYZE")
+        """Rewrite all Parquet files with ZSTD compression and refresh manifest."""
+        for table in TABLES:
+            self._export_parquet(table)
+        self._write_manifest()
 
     # -------------------------------------------------------------- execution
     @staticmethod
@@ -557,6 +669,13 @@ class DuckDBDatabase:
         except Exception:  # pragma: no cover - defensive
             return None
 
+    def _track_target(self, sql: str) -> str:
+        match = _WRITE_TARGET_RE.match(sql.strip())
+        target = match.group(1).lower() if match else ""
+        if target in TABLES:
+            self._dirty_tables.add(target)
+        return target
+
     def execute(self, sql: str, params: Any = ()) -> DuckCursor:
         stripped = sql.strip()
         if not stripped:
@@ -566,6 +685,7 @@ class DuckDBDatabase:
             cursor = self._execute_pragma(stripped)
             if "=" in stripped:
                 self._dirty = True
+                self._dirty_tables.add("model_state")
             return cursor
         if keyword in ("ANALYZE", "VACUUM", "OPTIMIZE", "CHECKPOINT"):
             self._con.execute(sql)
@@ -574,6 +694,8 @@ class DuckDBDatabase:
         result = self._con.execute(sql, p) if p is not None else self._con.execute(sql)
         if keyword in _READ_ONLY_PREFIXES:
             return DuckCursor(result, has_result=True)
+        if keyword == "CREATE" and "IF NOT EXISTS" in stripped.upper():
+            return _empty_cursor()
         self._dirty = True
         rowcount = -1
         try:
@@ -582,8 +704,7 @@ class DuckDBDatabase:
                 rowcount = int(count_row[0])
         except Exception:  # pragma: no cover - defensive
             pass
-        target_match = _INSERT_TARGET_RE.match(stripped)
-        target = target_match.group(1).lower() if target_match else ""
+        target = self._track_target(stripped)
         return _empty_cursor(
             lastrowid=self._write_lastrowid(target), rowcount=rowcount
         )
@@ -593,8 +714,7 @@ class DuckDBDatabase:
         if rows:
             self._con.executemany(sql, rows)
             self._dirty = True
-        target_match = _INSERT_TARGET_RE.match(sql.strip())
-        target = target_match.group(1).lower() if target_match else ""
+        target = self._track_target(sql)
         return _empty_cursor(
             lastrowid=self._write_lastrowid(target), rowcount=len(rows)
         )
@@ -626,7 +746,7 @@ class DuckDBDatabase:
         if name == "user_version":
             return _empty_cursor(["user_version"], [(self._user_version,)])
         if name == "journal_mode":
-            return _empty_cursor(["journal_mode"], [("duckdb",)])
+            return _empty_cursor(["journal_mode"], [("parquet",)])
         if name == "foreign_keys":
             return _empty_cursor(["foreign_keys"], [(1,)])
         if name == "table_info" and arg:
@@ -661,6 +781,7 @@ class DuckDBDatabase:
             self._con.execute("BEGIN TRANSACTION")
             self._in_transaction = True
         self._dirty = False
+        self._dirty_tables.clear()
 
     def commit(self) -> None:
         if not self._dirty:
@@ -668,13 +789,19 @@ class DuckDBDatabase:
         issues = audit_legacy_tables(self._con, strict=False, limit=20)
         if issues:
             self.rollback()
-            raise DuckDBAuditError("DuckDB audit failed: " + "; ".join(issues[:5]))
+            raise DuckDBAuditError("Parquet audit failed: " + "; ".join(issues[:5]))
         self._bump_revision()
         if self._in_transaction:
             self._con.execute("COMMIT")
             self._con.execute("BEGIN TRANSACTION")
             self._in_transaction = True
+        tables = TABLES if self._fresh_store else sorted(self._dirty_tables | {"model_state"})
+        for table in tables:
+            self._export_parquet(table)
+        self._write_manifest()
+        self._fresh_store = False
         self._dirty = False
+        self._dirty_tables.clear()
 
     def close(self) -> None:
         if getattr(self, "_con", None) is None:
@@ -701,9 +828,11 @@ class DuckDBDatabase:
 
 
 def database_exists(db_path: str | Path = DEFAULT_DB_PATH) -> bool:
-    return Path(db_path).is_file()
+    """A Parquet store is usable once every table file is present."""
+    root = Path(db_path)
+    return root.is_dir() and all((root / f"{t}.parquet").is_file() for t in TABLES)
 
 
 def connect_db(db_path: str | Path = DEFAULT_DB_PATH) -> DuckDBDatabase:
-    """Open (or create) the single-file DuckDB database."""
+    """Open (or create) the Parquet directory through DuckDB read_parquet."""
     return DuckDBDatabase(db_path)

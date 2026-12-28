@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Render the live web_app HTML into a static GitHub Pages bundle.
 
-Presentation-only artifact: reads the single DuckDB file through ``marksix_db``
-and rewrites same-origin links to local filenames. No Parquet snapshots, CSV
-fallbacks, or static-mode branches are added to the application itself.
+Presentation-only artifact: reads the Parquet directory through ``marksix_db``
+(DuckDB ``read_parquet``) and rewrites same-origin links to local filenames.
+No CSV fallbacks or static-mode branches are added to the application itself.
 """
 
 from __future__ import annotations
@@ -89,13 +89,13 @@ def export_pages(db_path: str, out_dir: Path, *, issue_limit: int = w.ISSUE_PICK
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export static Pages bundle from DuckDB")
-    parser.add_argument("--db", default=w.DB_PATH_DEFAULT, help="DuckDB file path")
+    parser = argparse.ArgumentParser(description="Export static Pages bundle from Parquet")
+    parser.add_argument("--db", default=w.DB_PATH_DEFAULT, help="Parquet data directory")
     parser.add_argument("--out", required=True, help="Output directory")
     parser.add_argument("--issue-limit", type=int, default=w.ISSUE_PICKER_LIMIT)
     args = parser.parse_args()
     if not w.database_exists(args.db):
-        raise SystemExit(f"DuckDB file not found: {args.db}")
+        raise SystemExit(f"Parquet data directory not found: {args.db}")
     count = export_pages(args.db, Path(args.out), issue_limit=args.issue_limit)
     print(f"Static Pages exported: {count} HTML files -> {args.out}")
 

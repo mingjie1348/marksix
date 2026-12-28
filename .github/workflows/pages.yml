@@ -57,15 +57,15 @@ jobs:
           python3 -m py_compile marksix_db.py marksix_local.py web_app.py .github/scripts/export_pages.py
           python3 -m unittest discover -s tests
 
-      - name: Restore cached DuckDB
+      - name: Restore cached Parquet
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: /tmp/marksix.duckdb
+          path: /tmp/marksix_parquet
           # Unique key per run so the saved database is never frozen on an old
           # immutable cache entry; restore-keys picks up the most recent file.
-          key: marksix-duckdb-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: marksix-parquet-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            marksix-duckdb-v1-
+            marksix-parquet-v1-
 
       - name: Build database and incremental backtest
         id: build_db
@@ -76,21 +76,21 @@ jobs:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
         run: |
           set -euo pipefail
-          DATA_FILE=/tmp/marksix.duckdb
+          DATA_DIR=/tmp/marksix_parquet
           db_state() {
             python3 -c 'import sys; from marksix_db import connect_db
           c = connect_db(sys.argv[1])
           r = c.execute("SELECT MAX(issue_no) FROM draws").fetchone()
           print(str(r[0]).strip() if r and r[0] is not None else "", c.db_revision)
-          c.close()' "$DATA_FILE"
+          c.close()' "$DATA_DIR"
           }
           BEFORE_KEY=""
           BEFORE_REV=0
-          if [ -f "$DATA_FILE" ]; then
-            echo "Using cached DuckDB file; only new issues will be backtested."
+          if [ -f "$DATA_DIR/manifest.json" ]; then
+            echo "Using cached Parquet directory; only new issues will be backtested."
             read -r BEFORE_KEY BEFORE_REV <<< "$(db_state)"
           else
-            python3 marksix_local.py --db "$DATA_FILE" bootstrap --source auto --marksix6-url ""
+            python3 marksix_local.py --db "$DATA_DIR" bootstrap --source auto --marksix6-url ""
           fi
           # marksix6 API can lag by one draw and short-circuit fallback sources;
           # disable it so lottery.hk / GitHub dataset supply the newest draw.
@@ -99,7 +99,7 @@ jobs:
           SYNC_OK=0
           for attempt in 1 2 3 4; do
             echo "Sync attempt ${attempt}"
-            if python3 marksix_local.py --db "$DATA_FILE" sync --source latest \
+            if python3 marksix_local.py --db "$DATA_DIR" sync --source latest \
                 --marksix6-url "" \
                 --lottery-hk-url "https://lottery.hk/en/mark-six/results/?_ts=$(date +%s)"; then
               SYNC_OK=1
@@ -112,7 +112,7 @@ jobs:
               echo "::error::Latest data sync failed on an empty database; refusing to deploy."
               exit 1
             fi
-            echo "::warning::Latest data sync failed; keeping cached DuckDB file (no rollback)."
+            echo "::warning::Latest data sync failed; keeping cached Parquet directory (no rollback)."
             if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
               echo "has_new=false" >> "$GITHUB_OUTPUT"
               exit 0
@@ -120,8 +120,8 @@ jobs:
             echo "::error::Latest data sync failed during ${{ github.event_name }}; refusing to deploy stale data."
             exit 1
           fi
-          python3 marksix_local.py --db "$DATA_FILE" backtest --min-history 20 --progress-every 0
-          python3 marksix_local.py --db "$DATA_FILE" check
+          python3 marksix_local.py --db "$DATA_DIR" backtest --min-history 20 --progress-every 0
+          python3 marksix_local.py --db "$DATA_DIR" check
           read -r AFTER_KEY AFTER_REV <<< "$(db_state)"
           HAS_NEW_OUT="$(python3 -c 'import sys, re, urllib.request
           def k(s):
@@ -150,7 +150,7 @@ jobs:
 
       - name: Export static Pages bundle
         if: steps.build_db.outputs.has_new == 'true' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.build_db.outputs.data_ok == 'true')
-        run: python3 .github/scripts/export_pages.py --db /tmp/marksix.duckdb --out public
+        run: python3 .github/scripts/export_pages.py --db /tmp/marksix_parquet --out public
 
       - name: Validate static export
         if: steps.build_db.outputs.has_new == 'true' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.build_db.outputs.data_ok == 'true')

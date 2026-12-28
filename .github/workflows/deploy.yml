@@ -62,10 +62,10 @@ jobs:
       - name: Restore cached DuckDB
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: /tmp/marksix-deploy.duckdb
-          key: marksix-duckdb-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/marksix-deploy-parquet
+          key: marksix-parquet-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            marksix-duckdb-v1-
+            marksix-parquet-v1-
 
       - name: Bootstrap and validate temporary database
         shell: bash
@@ -73,10 +73,10 @@ jobs:
           GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
         run: |
           set -euo pipefail
-          if [ ! -f /tmp/marksix-deploy.duckdb ]; then
-            python marksix_local.py --db /tmp/marksix-deploy.duckdb bootstrap --source auto --marksix6-url ""
+          if [ ! -f /tmp/marksix-deploy-parquet/manifest.json ]; then
+            python marksix_local.py --db /tmp/marksix-deploy-parquet bootstrap --source auto --marksix6-url ""
           fi
-          python marksix_local.py --db /tmp/marksix-deploy.duckdb check
+          python marksix_local.py --db /tmp/marksix-deploy-parquet check
 
       - name: Set up QEMU
         if: ${{ contains(vars.MARKSIX_PLATFORMS || 'linux/amd64', 'arm') }}

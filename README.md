@@ -1,12 +1,12 @@
-# 本地 Python 版（DuckDB 单文件纯数据库）
+# 本地 Python 版（Parquet 存储 + DuckDB 直读）
 
 脚本：`marksix_local.py`，存储层：`marksix_db.py`，Web 服务：`web_app.py`
 
-> 数据更新直接写入单个 DuckDB 文件 `marksix.duckdb`，不再使用版本化 Parquet 快照、CSV 兜底/回滚、旧 SQLite 文件或静态 HTML 导出。
+> 全部 5 张表以 Parquet 文件存放在 `parquet_data/`，DuckDB 通过 `read_parquet` 直接读取；提交时把变更表原子回写为 Parquet。不再使用单文件 `.duckdb`、CSV 兜底/回滚、旧 SQLite 文件或静态 HTML 导出。
 
 ## 环境
 - Python 3.10+
-- `pip install -r requirements.txt` 安装 DuckDB（唯一主存储与查询引擎）和 pandas（规律挖掘加速）
+- `pip install -r requirements.txt` 安装 DuckDB（Parquet 查询与计算引擎）和 pandas（规律挖掘加速）
 - 规则挖掘在 DuckDB 内向量化加速（全量回测约 4× 提速）
 
 ## 快速开始
@@ -171,15 +171,15 @@ python3 web_app.py --freshness-interval 300
 
 `show` / 看板复测数据与落地进度见 `DESIGN_SYSTEM.md` 第 9 节；后续可选事项为报告页布局尺寸令牌化与深色主题正式启用。
 
-## 云端静态看板（纯 DuckDB 链路）
+## 云端静态看板（Parquet + DuckDB 链路）
 
-云端三个 workflow 已与本地统一为纯 DuckDB 单文件：
-- `ci.yml`：编译 + 全量测试 + `actions/cache` 恢复 `marksix.duckdb`（缓存未命中时 `bootstrap --source auto`）+ `check` + 静态产物校验 + 镜像构建与健康检查。
-- `pages.yml`：`actions/cache` 增量恢复单个 `marksix.duckdb`（`marksix-duckdb-v1-*`），在线同步 + 增量回测 + `check`，以 `MAX(issue_no)` 与 `_db_revision` 判定是否有新数据，仅在新数据或代码推送时通过 `.github/scripts/export_pages.py` 生成展示用静态 HTML 并发布到 Pages。同步失败时保留缓存库、不回退到 CSV。
-- `deploy.yml`：同样复用缓存库做测试门禁，SSH 部署容器通过持久卷 `/app/data/marksix.duckdb` 与 `watch` 服务持续同步。
+云端三个 workflow 已与本地统一为 Parquet 存储 + DuckDB 直读：
+- `ci.yml`：编译 + 全量测试 + `actions/cache` 恢复 `parquet_data/`（缓存未命中时 `bootstrap --source auto`）+ `check` + 静态产物校验 + 镜像构建与健康检查。
+- `pages.yml`：`actions/cache` 增量恢复 `parquet_data/`（`marksix-parquet-v1-*`），在线同步 + 增量回测 + `check`，以 `MAX(issue_no)` 与 `_db_revision` 判定是否有新数据，仅在新数据或代码推送时通过 `.github/scripts/export_pages.py` 生成展示用静态 HTML 并发布到 Pages。同步失败时保留缓存库、不回退到 CSV。
+- `deploy.yml`：同样复用缓存库做测试门禁，SSH 部署容器通过持久卷 `/app/data/parquet_data` 与 `watch` 服务持续同步。
 - cron-job.org `poll-draw` 仍触发 `repository_dispatch(poll-draw)` → `pages.yml`；链路已与新代码兼容。
 
-`export_pages.py` 只读取 `marksix.duckdb` 并把 `web_app.py` 的页面渲染为相对链接静态文件，是纯展示产物，不引入 Parquet/CSV 数据存储。
+`export_pages.py` 只读取 `parquet_data/` 并把 `web_app.py` 的页面渲染为相对链接静态文件，是纯展示产物，不引入 CSV 数据存储。
 
 站点地址：`https://mingjie1348.github.io/marksix/`
 
@@ -195,7 +195,7 @@ docker run --rm --name marksix-local \
   marksix-local
 ```
 
-首次启动会在持久卷中创建 `/app/data/marksix.duckdb` 并从在线数据源导入历史，随后启动 Web 看板。
+首次启动会在持久卷中创建 `/app/data/parquet_data` 并从在线数据源导入历史，随后启动 Web 看板。
 需要同时运行 Web 与每 5 分钟自动更新的 `watch` 时，使用 Compose：
 
 ```bash
@@ -204,13 +204,13 @@ curl --fail http://127.0.0.1:8081/healthz
 ```
 
 - 默认只绑定 `127.0.0.1:8081`；需要直接对外监听时设置 `MARKSIX_WEB_BIND=0.0.0.0`
-- DuckDB 单文件保存在名为 `marksix-data` 的 Docker 卷中（`/app/data/marksix.duckdb`），镜像升级不会覆盖历史数据
+- Parquet 目录保存在名为 `marksix-data` 的 Docker 卷中（`/app/data/parquet_data`），镜像升级不会覆盖历史数据
 - 容器以非 root 用户运行，启用只读根文件系统、丢弃 Linux capabilities 和 `no-new-privileges`
-- `/healthz` 会检查数据库文件与连接，正常返回 `200 {"status":"ok"}`，异常返回 `503`；`/api/freshness` 返回当前新鲜度判定，即使 `stale` 也是 200（属状态信息而非健康故障）
+- `/healthz` 会检查 Parquet 目录与 DuckDB 连接，正常返回 `200 {"status":"ok"}`，异常返回 `503`；`/api/freshness` 返回当前新鲜度判定，即使 `stale` 也是 200（属状态信息而非健康故障）
 
 GitHub Actions 工作流：
 
-- `.github/workflows/ci.yml`：推送/PR 时执行 Python 编译、全量测试、缓存库 `check`、静态产物校验与容器健康检查；三个 workflow 共用 `marksix-duckdb-v1-*` 缓存前缀
+- `.github/workflows/ci.yml`：推送/PR 时执行 Python 编译、全量测试、缓存库 `check`、静态产物校验与容器健康检查；三个 workflow 共用 `marksix-parquet-v1-*` 缓存前缀
 - `.github/workflows/deploy.yml`：`main` 推送或手动触发时构建镜像到 GHCR，并通过 SSH 更新服务器上的 Compose 服务；未配置 SSH Secrets 时会跳过远程部署而不是失败。默认只构建 `linux/amd64` 以加快发布，需要 arm64 时设置仓库变量 `MARKSIX_PLATFORMS`
 - 生产部署使用 GitHub `production` Environment，建议开启 Required reviewers，避免未经审批自动上线
 
@@ -235,42 +235,43 @@ GitHub Actions 工作流：
 | --- | --- |
 | `MARKSIX_PLATFORMS` | Docker 构建平台，默认 `linux/amd64`；需要多架构时设为 `linux/amd64,linux/arm64`（会启用 QEMU，构建明显变慢） |
 
-DuckDB 数据库文件（`*.duckdb` 及其 `.wal`）、缓存和环境变量文件已加入 `.gitignore`，不会随代码推送。
+Parquet 数据目录（`parquet_data/`）、缓存和环境变量文件已加入 `.gitignore`，不会随代码推送。
 
 ## 数据库
-- 唯一主存储：单个 DuckDB 文件 `marksix.duckdb`（脚本所在目录，可在 `--db` 中覆盖，已加入 `.gitignore`）
-- Schema 版本：`v2`（保存在 `model_state` 的 `_schema_version` 键，可通过 `PRAGMA user_version` 读取）
+- 唯一主存储：Parquet 目录 `parquet_data/`（脚本所在目录，可在 `--db` 中覆盖，已加入 `.gitignore`）；每张表对应一个 `<表名>.parquet`，另有 `manifest.json` 记录 schema 版本、修订号与各表行数/字节数
+- DuckDB 直接读取 Parquet：`connect_db()` 以内存 DuckDB 建立连接，通过 `INSERT INTO <table> BY NAME SELECT * FROM read_parquet(...)` 载入 5 张表；`conn.read_parquet(table)` 可随时直接查询磁盘上的 Parquet 文件
+- Schema 版本：`v2`（保存在 `model_state` 的 `_schema_version` 键与 `manifest.json`，可通过 `PRAGMA user_version` 读取）
 - 表：`draws`、`prediction_runs`、`prediction_picks`、`prediction_pools`、`model_state`
-- Python 写层：`from marksix_db import DuckDBDatabase, connect_db`；`DuckDBDatabase(db_path)` 兼容 `sqlite3.Connection` 的 `execute / executemany / executescript / commit / rollback / close`、上下文管理器与 `lastrowid / rowcount`，并保留 `PRAGMA user_version / journal_mode / foreign_keys / table_info / integrity_check / foreign_key_check` 等兼容语义（`journal_mode` 返回 `duckdb`）
-- 写事务直接提交到该文件：先执行宽松不变量审计（期号/号码范围与唯一性、特别号不与主号重复、pick 不成为孤儿、每个 run 最多 6 主号 + 1 特别号、候选池长度与去重正确），通过后才 `COMMIT`，失败则回滚并抛出 `DuckDBAuditError`
+- Python 写层：`from marksix_db import DuckDBDatabase, connect_db`；`DuckDBDatabase(db_path)` 兼容 `sqlite3.Connection` 的 `execute / executemany / executescript / commit / rollback / close`、上下文管理器与 `lastrowid / rowcount`，并保留 `PRAGMA user_version / journal_mode / foreign_keys / table_info / integrity_check / foreign_key_check` 等兼容语义（`journal_mode` 返回 `parquet`）
+- 写事务先执行宽松不变量审计（期号/号码范围与唯一性、特别号不与主号重复、pick 不成为孤儿、每个 run 最多 6 主号 + 1 特别号、候选池长度与去重正确），通过后才 `COMMIT`，把变更表用 `COPY (...) TO <tmp>.parquet (FORMAT PARQUET, COMPRESSION ZSTD)` 原子替换回写，并刷新 `manifest.json`；失败则回滚并抛出 `DuckDBAuditError`
 
 例如：
 ```bash
-python3 marksix_local.py --db ./marksix.duckdb show
+python3 marksix_local.py --db ./parquet_data show
 ```
 
 ## 缓存层
 - 持久化分析缓存：`model_state` 中的 `mined_strategy_config_v2`（规律挖掘配置与 walk-forward 诊断），按最新开奖期号失效。
 - 页面诊断缓存：`web_app.PAGE_DIAGNOSTICS_CACHE` 在进程内缓存 `/review` 的全部确定性诊断，以 `model_state._db_revision` 为唯一失效键；`DuckDBDatabase.commit()` 只在实际写入时递增该值，因此同步、复盘或仅改 `model_state` 都会原子失效缓存，且跨进程一致。
 - 同步节流：`AutoSyncManager` 按数据库路径分别限流（默认 300s），失败同样节流；`FreshnessMonitor` 默认每 600s 检查，仅在新鲜度结论变化时写库。
-- 不引入 Redis 或磁盘缓存：单进程 + 单文件 DuckDB，无需额外失效通道。
+- 不引入 Redis 或额外缓存层：Parquet 目录即唯一数据源，无需额外失效通道。
 
 ## 维护
 ```bash
 # 校验数据库完整性、schema 版本和严格业务记录不变量
 python3 marksix_local.py check
 
-# 校验并提交（无改动时为空操作）；--vacuum 执行 CHECKPOINT + ANALYZE
+# 校验并提交（无改动时为空操作）；--vacuum 用 ZSTD 重写全部 Parquet 文件
 python3 marksix_local.py maintain
 python3 marksix_local.py maintain --vacuum
 ```
 
-`check` 会报告 `storage: "duckdb"` 与数据库文件信息（路径、字节数、各表行数）；`maintain --vacuum` 将 WAL 合并回主文件并刷新统计信息。
+`check` 会报告 `storage: "parquet"` 与存储目录信息（路径、字节数、各表行数）；`maintain --vacuum` 重写全部 Parquet 文件并刷新 `manifest.json`。
 
 ## 回测与数据安全
 - `backtest --rebuild` 使用单事务原子重建；中断或失败会保留旧回测结果。
 - 不带 `--rebuild` 的回测每 50 期提交一次，可从已完成进度继续。
-- 每次提交在同一 DuckDB 事务中完成并审计；审计失败或进程中断都会回滚，不会留下半成品数据。
+- 每次提交在 DuckDB 事务中完成并审计，通过后把变更表以临时文件 + `os.replace` 原子回写为 Parquet；审计失败或进程中断都会回滚内存事务，不会留下半成品数据。
 - 提交审计拒绝孤儿 picks/pools（无对应预测记录）、非法号码、重复选号、指标不一致等数据。
 - `watch` 每轮失败后会回滚该轮未完成事务，避免半成品数据进入后续轮次。
 - `show` 和 Web 页面为只读操作，不会在查看时补写预测或特别号。

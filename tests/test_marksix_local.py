@@ -26,7 +26,7 @@ import web_app
 class MarkSixLocalTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.db_path = str(Path(self.temp_dir.name) / "test.duckdb")
+        self.db_path = str(Path(self.temp_dir.name) / "test_parquet")
         self.conn = marksix.connect_db(self.db_path)
         marksix.init_db(self.conn)
 
@@ -718,13 +718,16 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertTrue(watch_args.with_backtest)
         self.assertTrue(update_args.with_backtest)
 
-    def test_duckdb_single_file_is_primary_storage(self) -> None:
+    def test_parquet_directory_is_primary_storage(self) -> None:
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-        self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "duckdb")
-        self.assertEqual(Path(self.db_path).suffix, ".duckdb")
-        self.assertTrue(Path(self.db_path).is_file())
+        self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "parquet")
+        root = Path(self.db_path)
+        self.assertTrue(root.is_dir())
+        for table in ("draws", "prediction_runs", "prediction_picks", "prediction_pools", "model_state"):
+            self.assertTrue((root / f"{table}.parquet").is_file())
+        self.assertTrue((root / "manifest.json").is_file())
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], marksix.SCHEMA_VERSION)
-        self.assertFalse(Path(self.db_path).is_dir())
+        self.assertEqual(len(self.conn.read_parquet("draws").fetchall()), 0)
 
     def test_historical_prediction_uses_only_prior_draws(self) -> None:
         self.add_draws(1, 30)
@@ -1913,7 +1916,7 @@ class MarkSixLocalTests(unittest.TestCase):
         with redirect_stdout(check_output):
             marksix.cmd_check(SimpleNamespace(db=self.db_path))
         self.assertIn('"schema_version": 2', check_output.getvalue())
-        self.assertIn('"storage": "duckdb"', check_output.getvalue())
+        self.assertIn('"storage": "parquet"', check_output.getvalue())
 
         maintain_output = io.StringIO()
         with redirect_stdout(maintain_output):
@@ -1922,7 +1925,7 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertIn('"ok"', maintain_output.getvalue())
 
     def test_check_reports_missing_database_file(self) -> None:
-        missing_path = Path(self.temp_dir.name) / "missing.duckdb"
+        missing_path = Path(self.temp_dir.name) / "missing_parquet"
         with self.assertRaises(FileNotFoundError):
             marksix.cmd_check(SimpleNamespace(db=str(missing_path)))
 
