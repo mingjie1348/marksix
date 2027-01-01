@@ -70,6 +70,7 @@ python3 marksix_local.py review [--issue 26/022]
 python3 marksix_local.py show
 python3 marksix_local.py backup --output ./backups/marksix-parquet.zip
 python3 marksix_local.py restore --input ./backups/marksix-parquet.zip --force
+python3 marksix_local.py verify-predictions [--issue 26/138]
 python3 marksix_local.py check
 python3 marksix_local.py maintain [--vacuum]
 ```
@@ -87,9 +88,11 @@ GitHub 公开数据集默认地址（境内网络可用）：
 `https://api.github.com/repos/marksixdata/marksix-draws-dataset/contents/data/hkjc.csv`
 
 数据源规则：
-- `auto`：按官方 → 第三方 → Marksix6 回退
+- `auto`：空库 bootstrap 优先 GitHub 全量历史数据集（避免被"仅当年"来源限制覆盖范围），非空库按官方 → 第三方 → Marksix6 回退
+- `github`：显式导入 GitHub 公开数据集全量历史（当前覆盖 2020-01-02 至 2026-12-27 共 821 期），适合补历史/重建库
 - `latest`：优先检查 Marksix6 与官方最新数据；若最新源存在断档，自动回退到 Lottery.hk 最近一年历史，再回退自定义第三方源，最后通过 GitHub 公开数据集兜底，适合持续更新
 - 境内网络若无法直连 Marksix6 / 赛马会 / Lottery.hk（TLS 阻断），`latest` 会自动落到 GitHub 数据集；该数据集每日更新，开奖后最多延迟约 1 天入库
+- 数据源健康现状（2027-01-01 实测，可用 `python3 marksix_local.py audit-issues --probe-sources` 复查）：官方 JSON 与默认 Lottolyzer 分页 URL 均返回 404（仅保留解析器兼容，回退链自动跳过）；Marksix6 仅返回滞后的 `26/133` 一条（只可作交叉校验）；Lottery.hk 仅覆盖 2026 当年；**唯一多年度全量源是 GitHub 数据集**
 - 可用 `--github-dataset-url` 覆盖数据集地址，传空字符串 `--github-dataset-url ""` 可关闭该兜底源
 - GitHub API 匿名请求限流为 60 次/小时且 CI 共享出口 IP，容易返回 403；设置 `GITHUB_TOKEN`（或 `GH_TOKEN`）环境变量后会自动带 `Authorization` 请求头（Pages 工作流已内置该令牌），限流提高到 5000 次/小时
 - `watch`：固定使用 `latest` 模式定时轮询，默认每 300 秒检查一次；没有新期时不会重复生成预测
@@ -97,7 +100,9 @@ GitHub 公开数据集默认地址（境内网络可用）：
 - 如你确认数据源不完整但仍想继续更新，可加 `--no-require-continuity`
 
 预测策略引擎：
-- `规律挖掘 (pattern_mined_v1)`：从历史数据搜索窗口与权重参数；每 50 期重建一次，缓存随最新开奖期号失效，实时预测与回测使用相同口径。安装 DuckDB 后，180 个候选配置的评分由 DuckDB 批量向量化计算（特征图按 `(期号, 窗口)` 只算一次），未安装时自动回退到纯 Python 循环，两者结果一致。
+- `规律挖掘 (pattern_mined_v1)`：从历史数据搜索窗口与权重参数；每 50 期重建一次，缓存随最新开奖期号失效，实时预测与回测使用相同口径；仅在样本外增益显著且跨折稳定时采纳，否则标注「默认配置，挖掘未采纳」，并从集成投票成员中按配置哈希去重，避免与 `balanced_v1` 双计。安装 DuckDB 后，180 个候选配置的评分由 DuckDB 批量向量化计算（特征图按 `(期号, 窗口)` 只算一次），未安装时自动回退到纯 Python 循环，两者结果一致。
+- 特别号无独立预测模型，理论命中率 `1/49≈2.04%`；展示的特别号仅为按主号评分顺位的参考号，归一化分数不代表中奖概率。
+- 自适应性能权重在复盘样本不足 30 期时未启用（仅一致性权重），此时策略标签显示为「性能权重未启用」，避免误称完整自适应。
 - `集成投票 (ensemble_v2)`：融合热号/冷号/动量/组合/规律挖掘的排名投票
 - `一致性自适应集成 (coherence_adaptive_v3)`：基于近 120 期样本外表现、指数衰减、经验贝叶斯收缩、策略排名一致性和权重下限，动态融合组合/热号/冷号/动量策略；只使用目标期之前的复盘数据
 - `自适应元集成 (ensemble_v3)`：把一致性自适应集成作为第六个专家，与热号/冷号/动量/组合/规律挖掘一起进行排名投票；旧 `ensemble_v2` 保持原口径，便于历史比较
@@ -133,9 +138,11 @@ python3 web_app.py --host 127.0.0.1 --port 8081
 
 **同步失败处理**：每个写事务在 `commit()` 时执行不变量审计，审计失败或在线同步异常会回滚当前事务并保留库中已有数据，页面降级只读展示，不会因网络故障倒退期号。
 
-**数据新鲜度检测（默认开启）**：`assess_freshness()` 是纯读判定，每次首页渲染与后台检测都会重算，不依赖缓存状态。两个独立信号——最新开奖距今超过 4 天（`draw_overdue`）、上次同步/检查距今超过 24 小时（`check_overdue` 或 `no_check_signal`）——任一命中即判 `stale`；无开奖数据为 `unknown`，否则 `fresh`。首页「数据更新」行会显示状态徽标（数据新鲜 / 待更新 / 暂无数据）与判定理由、距最近开奖天数。
+**数据新鲜度检测（默认开启）**：`assess_freshness()` 是纯读判定，每次首页渲染与后台检测都会重算，不依赖缓存状态。两个独立信号——最新开奖已过日历化截止时间（`draw_overdue`：按最近一期星期推算下一常规开奖日（周二/周四/周五/周六/周日模态间隔）+ 2 天宽限；年末停开期（12-20 之后）顺延至次年 1 月 10 日新季度开始；判定不会早于旧的固定 4 天下限）、上次同步/检查距今超过 24 小时（`check_overdue` 或 `no_check_signal`）——任一命中即判 `stale`；无开奖数据为 `unknown`，否则 `fresh`。`/api/freshness` 返回 `expected_next_draw_date` 与 `overdue_due_date` 便于监控定位。首页「数据更新」行会显示状态徽标（数据新鲜 / 待更新 / 暂无数据）与判定理由、距最近开奖天数。
 
 Web 服务另有一个后台守护线程，启动即检测一次、之后每 600 秒检测一次，**不依赖页面访问**：判定为 `stale` 时会触发一次受冷却期约束的在线同步（与访问触发共用同一并发锁），因此长时间无人访问也能保持数据新鲜。检测结果写入 `freshness_status/checked_at/reason/latest_issue` 状态，可通过 `/api/freshness` 只读端点（含监控线程 `checks`、`sync_triggered`、`running` 快照）或 `python3 marksix_local.py freshness --strict` 供外部监控使用；`--strict` 在 `stale`/`unknown` 时返回非零。
+
+**期号完整性审计（`audit-issues`）**：`python3 marksix_local.py audit-issues [--sql-limit N] [--probe-sources]` 对整个 `draws` 表做期号级审计并输出 JSON：期号格式（`YY/NNN`）、年份前缀与开奖日期一致、期号严格递增、开奖日期非递减、年度连续性（`001..N` 无缺号）、重复期号、**重复开奖日期**、号码合法性（6 个不重复主号∈[1,49]、特别号合法且不重复）、主号升序规范化计数，外加严格 SQL 行不变量审计（`--probe-sources` 时附带全部远程源健康探测）。发现异常时命令以非零退出，可直接接入 CI/定时巡检；异常属"告警级"，不影响同步写事务（commit 的硬审计只拦截致命错误）。已知的 2 组源数据重复日期（21/050 与 21/051 同为 2021-06-27、21/073 与 21/074 同为 2021-08-28）会持续被报告，待权威源核实后修正。
 
 如需关闭自动同步、调整冷却时间或调整检测周期：
 
@@ -281,15 +288,21 @@ python3 marksix_local.py maintain --vacuum
 
 ## 算法评估（随机基准与 walk-forward 寻优）
 - 6/49 随机选 6 个号的理论基准：主号命中率 6/49 = 12.24%（0.7347 个/期）、特别号 1/49 = 2.04%、N 号池 N/49。复盘看板与 `show` 会给出随机基准及每策略的 z 值/判定（8 策略多重比较需 |z| ≥ 2.73 才判显著）。
-- 全量 2,603 期 × 8 策略回测：各策略 z 在 -0.30 ~ +1.48 之间，均无显著优于随机的证据；各号池命中率与特别号命中率也落在理论覆盖率上。
-- `analyze_adaptive.py` 对 `ADAPTIVE_*` 四个超参做严格样本外网格寻优：权重只用目标期之前的复盘结果，融合用当期各专家预测号码，参数在 TRAIN 段选择、在独立的 OOS 段验证；并用当前参数复现 `coherence_adaptive_v3` 做近似误差校准。
+- 历史 2,603 期 × 8 策略回测（旧 2,6xx 期口径，已废弃，仅作历史留档）：各策略 z 在 -0.30 ~ +1.48 之间，均无显著优于随机的证据；各号池命中率与特别号命中率也落在理论覆盖率上。当前真实库为 821 期，以 `show` / `/review` 的实时输出为准。
+- `analyze_adaptive.py` 对 `ADAPTIVE_*` 四个超参做严格样本外网格寻优：权重只用目标期之前的复盘 `hit_rate`（与生产 `_adaptive_performance_history` 同口径），融合用当期各专家全 49 号 percentile rank map（无前视），参数在 TRAIN 段选择、在独立的 OOS 段验证；并用当前参数复现 `coherence_adaptive_v3` 做配对 TOST 校准（每段 ≥30 配对期、±0.02 命中/期、97.5% Student-t CI、生产 30 期冷启动门槛）。TRAIN 与 OOS 均使用保守的 72 组检验族门槛 z ≥ 3.39，OOS 仅确认、不参与选参。
 ```bash
 python3 analyze_adaptive.py --json /tmp/adaptive_grid.json
 ```
-- 结论（72 组参数）：TRAIN 最优组 OOS 平均命中 0.7954（z=+2.18），未达到预设的 z ≥ 2.73 阈值，且与现有自适应策略 OOS 0.7858 的差距小于评估器近似误差（±0.02）。**维持现有算法与超参，不做升级**；后续若有新证据再重新评估。
+- **当前 821 期口径的校准前置条件**：真实库仅 8 条 PENDING（26/138）、0 条 REVIEWED，无法直接校准；默认分段 `[200,572)` / `[572,821)` 会输出 `calibration unavailable / grid not identifiable` 与 `VERDICT: SKIPPED`。需先对副本执行 `backtest --rebuild` 生成完整复盘：
+```bash
+cp -r parquet_data /tmp/marksix_cal
+python3 marksix_local.py --db /tmp/marksix_cal backtest --rebuild
+python3 analyze_adaptive.py --db /tmp/marksix_cal --warmup 200 --train 550 --json /tmp/adaptive_grid.json
+```
+- 801 期完整回测副本（6,408 条 REVIEWED，TRAIN `[200,550)` / OOS `[550,821)`）实测：配对校准通过（TRAIN 差 -0.0029，97.5% CI [-0.0093,+0.0036]、TOST90 [-0.0076,+0.0019]；OOS 差 0.0000）；TRAIN 最优组 `window=60, decay=0.98, prior=50, beta=0.0` 的 OOS 配对增益 -0.0031（z=-0.87）；真实自适应策略 OOS 0.8450（z=+2.39，精确超几何方差）。**维持现有算法与超参，不做升级**。历史「TRAIN 最优组 OOS 0.7954（z=+2.18）vs 现有 0.7858」对应旧稀疏 picks 评估器与 2,6xx 期库，已不可复现，仅作历史留档。
 
 ### 精确零假设的蒙特卡洛诊断
-`strategy_significance()` 将每期命中近似为 6 次独立 Bernoulli(6/49)，方差 0.6447；真实零假设是超几何分布 `Hypergeometric(N=49, K=6, n=6)`，方差 `n*(K/N)*(1-K/N)*(N-n)/(N-1) = 0.5776`，旧近似的 z 值系统性偏低约 5.6%（修正系数 `sqrt(48/43) = 1.0565`）。
+旧版 `strategy_significance()` 曾将每期命中近似为 6 次独立 Bernoulli(6/49)，方差 0.6447；真实零假设是超几何分布 `Hypergeometric(N=49, K=6, n=6)`，方差 `n*(K/N)*(1-K/N)*(N-n)/(N-1) = 0.5776`，旧近似的 z 值系统性偏低约 5.6%（修正系数 `sqrt(48/43) = 1.0565`）。现已统一为精确超几何方差 `NULL_HIT_VARIANCE`，生产与全部 `analyze_*.py` 共享同一口径。
 
 ```bash
 python3 marksix_local.py mc --runs 10000 --seed 42
@@ -365,13 +378,16 @@ python3 analyze_meta.py --json /tmp/meta.json
 ```
 
 ### 一致性自适应集成的结构验证
-`coherence_adaptive_v3` 的权重 = performance + coherence，融合公式 `score = mean − 0.15×variance + 0.05×consensus`。权重方向与融合系数此前从未做过 walk-forward 验证。`analyze_coherence.py` 用当期专家 picks 重建稀疏排名图（无前视），TRAIN [200,1800) / OOS [1800,2631) 检验两者：
+`coherence_adaptive_v3` 的权重 = performance + coherence，融合公式 `score = mean − 0.15×variance + 0.05×consensus`。`analyze_coherence.py` 用当期各专家全 49 号 percentile rank map 重建一致性（无前视，不再使用旧版稀疏 picks 近似），与生产 `generate_adaptive_strategy` 同口径；同样受配对 TOST 校准与 30 期冷启动门槛约束，并复用性能权重缓存。TRAIN / OOS 分段默认按 60% 自动取值，显式参数保持历史行为。
 
-- **coherence 方向**：当前"从众"（奖励与其它专家高度相关者，balanced 0.33 / hot 0.31 / momentum 0.23 / cold 0.14）在 OOS 命中 0.8002（z=+2.35）；反转成"奖励多样性"掉到 0.7750（配对 z=**−2.00**，显著更差），等权 0.7978。两个算法专家集不同，上一轮 ensemble 的"去相关"结论不能照搬——**当前从众方向是对的**。
-- **融合系数**：当前 `−0.15v+0.05c` 在 7 个变体里 OOS 最高；variance 项单独看在损伤性能（var_only 配对 z=−1.81），consensus 项几乎无贡献（gain=0.0000），但组合起来恰好最好。
-- **校准**：评估器对当前参数 OOS z=+2.35、真实策略仅 +2.01，近似器有约 +0.34 乐观偏差，且未达 2.73 门槛，故不声称"高命中"。
+**当前 821 期口径**（真实库 0 REVIEWED → `VERDICT: SKIPPED`；在完整回测副本上执行 `python3 analyze_coherence.py --db /tmp/marksix_cal --warmup 200 --train 550`）：
+- **校准**：评估器 TRAIN 0.7857 vs 真实 0.7886（配对差 -0.0029，97.5% CI [-0.0093,+0.0036]），OOS 0.8450 vs 真实 0.8450（差 0.0000），`calibration_ok=True`。
+- **coherence 方向**：当前"从众"OOS 0.8450（z=+2.39）；`diverse` 与 `uniform` 的 OOS 均为 0.8413（配对 z=-0.20 / -0.24），未通过门槛。
+- **融合系数**：`mean_only(+0.00v,+0.00c)` 与 `reversed(-0.15v,-0.05c)` 的 OOS 0.8598 高于当前 0.8450（配对 z=+1.16 / +0.69，未达门槛），即**「当前在 7 个变体里 OOS 最高」的历史结论已反转**；因不显著，维持现状的结论不变。
 
-结论：**算法结构已是局部最优，无样本外证据支持改动，维持现状**。`show` 与复盘看板新增"一致性自适应结构诊断"（当期 picks 重建、无前视），展示 coherence 实际奖励哪些专家；样本外方向/系数检验由 `analyze_coherence.py` 复现。
+历史 2,631 期稀疏 picks 评估器结论（已废弃，仅作留档）：从众方向 OOS 0.8002（z=+2.35）、反转成多样性 0.7750（配对 z=−2.00）；当前 `−0.15v+0.05c` 在 7 个变体里 OOS 最高；评估器 OOS z=+2.35、真实 +2.01，约 +0.34 乐观偏差。按精确超几何方差折算后历史 z 约 +2.48 / +2.12，仍不显著。
+
+结论：**无样本外证据支持改动结构，维持现状**。`show` 与复盘看板新增"一致性自适应结构诊断"（当期 picks 重建、无前视），展示 coherence 实际奖励哪些专家；样本外方向/系数检验由 `analyze_coherence.py` 复现。
 
 ```bash
 python3 analyze_coherence.py --json /tmp/coherence.json

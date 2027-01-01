@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import logging
 import math
 import os
 import re
@@ -31,12 +32,20 @@ from marksix_local import (
     MC_DEFAULT_SEED,
     MINED_SELECTION_Z,
     NULL_HIT_VARIANCE,
+    MINED_CONFIG_KEY,
     OFFICIAL_URL_DEFAULT,
+    PERIOD_STRATA,
+    POOL_BASELINE_HITS,
+    PRIZE3_BASELINE,
+    RANDOM_MAIN_HITS,
     RANDOM_MAIN_RATE,
     RANDOM_SPECIAL_RATE,
     SIGNIFICANCE_Z_THRESHOLD,
+    SPECIAL_REFERENCE_NOTE,
+    STRATEGY_IDS,
     STRATEGY_LABELS,
     THIRD_PARTY_MAX_PAGES_DEFAULT,
+    adaptive_cold_start_report,
     assess_freshness,
     bayes_decision_diagnostics,
     bayes_strategy_shrinkage,
@@ -57,6 +66,7 @@ from marksix_local import (
     get_reviewed_runs_for_issue,
     get_review_stats,
     get_freshness_state,
+    get_model_state,
     get_sync_state,
     mc_bankroll_diagnostics,
     mc_null_diagnostics,
@@ -65,16 +75,20 @@ from marksix_local import (
     mining_diagnostics,
     momentum_diagnostics,
     meta_ensemble_diagnostics,
+    special_rate_diagnostics,
+    strategy_display_label,
     strategy_significance,
+    summary_stats,
     sync_latest_once,
     vote_aggregation_diagnostics,
 )
 
 
 ISSUE_PICKER_LIMIT = 400
+LOGGER = logging.getLogger(__name__)
 # Keep page-level MC modest; full-precision diagnostics stay in `marksix_local.py mc`.
 PAGE_MC_RUNS = 1000
-PAGE_DIAGNOSTICS_CACHE: dict[str, tuple[int, dict[str, object]]] = {}
+PAGE_DIAGNOSTICS_CACHE: dict[str, tuple[int, dict[str, object], tuple]] = {}
 _PAGE_DIAGNOSTICS_LOCK = threading.Lock()
 
 # Visit-triggered sync: keep at most one sync in flight and avoid re-hitting
@@ -848,6 +862,14 @@ def render_home(
         pending_all = get_pending_runs(conn, limit=40)
         next_issue = str(pending_all[0]["issue_no"]) if pending_all else ""
         next_runs = [r for r in pending_all if str(r["issue_no"]) == next_issue]
+        mining_diag = mining_diagnostics(conn)
+        adaptive_status = adaptive_cold_start_report(conn)
+        special_note_html = f"<div class='muted' style='margin:0 0 12px'>{html.escape(SPECIAL_REFERENCE_NOTE)}</div>"
+        adaptive_note_html = (
+            f"<div class='muted' style='margin:0 0 12px'>{html.escape(str(adaptive_status['note']))}</div>"
+            if not adaptive_status.get("enabled", False)
+            else ""
+        )
 
         latest_html = "<p class='muted'>暂无开奖数据</p>"
         if latest:
@@ -956,7 +978,7 @@ def render_home(
             pool10 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 10) or pool6)]
             pool14 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 14) or pool6)]
             pool20 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 20) or pool6)]
-            strategy_name = STRATEGY_LABELS.get(r["strategy"], r["strategy"])
+            strategy_name = strategy_display_label(str(r["strategy"]), mining_diag, adaptive_status)
             # 排序键：依次为 6/10/14/20 号池命中率；-1 表示暂无命中率数据。
             rates: list[float | None] = [-1.0, -1.0, -1.0, -1.0]
             matched = sorted([int(n) for n in pool6 if int(n) in winning_main])
@@ -1089,7 +1111,7 @@ def render_home(
             pool10 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 10) or pool6)]
             pool14 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 14) or pool6)]
             pool20 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 20) or pool6)]
-            strategy_name = STRATEGY_LABELS.get(r["strategy"], r["strategy"])
+            strategy_name = strategy_display_label(str(r["strategy"]), mining_diag, adaptive_status)
             pool_rows = (
                 _pool_line("6号池", pool6, special=special, special_text="待开奖")
                 + _pool_line("10号池", pool10, special=special, special_text="待开奖")
@@ -1109,6 +1131,8 @@ def render_home(
     if next_cards:
         next_section = (
             _section("下期预测", f"期号 {display_issue(next_issue)}")
+            + adaptive_note_html
+            + special_note_html
             + "<div class='grid'>"
             + "".join(next_cards)
             + "</div>"
@@ -1120,6 +1144,8 @@ def render_home(
         + freshness_html
         + draw_html
         + _section("本期回测结果", selected_date_text or "")
+        + adaptive_note_html
+        + special_note_html
         + sort_html
         + "<div class='grid' id='strategy-grid'>"
         + cards_html
@@ -1271,26 +1297,77 @@ def _compute_review_diagnostics(conn: DuckDBDatabase) -> dict[str, object]:
     }
 
 
-def _review_diagnostics(conn: DuckDBDatabase, db_path: str) -> dict[str, object]:
-    """Cached review diagnostics invalidated by the database revision.
+def _review_data_signature(conn: DuckDBDatabase) -> tuple:
+    """Cheap fingerprint of the data that the review diagnostics actually read.
 
-    ``db_revision`` is bumped inside every committed write transaction in
-    ``marksix_db.py``, so a single integer invalidates all derived diagnostics
-    atomically across processes. Computation runs outside the lock (double-
-    checked) so a cold render cannot block concurrent readers.
+    Any committed write bumps ``db_revision`` (including ``model_state``
+    bookkeeping such as sync timestamps/freshness), but the heavy diagnostics
+    only depend on draws, prediction runs and the mined-strategy config. Keying
+    the cache by this signature avoids recomputing everything on unrelated
+    writes while still invalidating immediately when inputs change.
     """
+    draws_row = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), '') AS updated, "
+        "COALESCE(MAX(draw_date), '') AS last_date, "
+        "COALESCE(SUM(special_number), 0) AS special_sum, "
+        "COALESCE(SUM(LENGTH(numbers_json)), 0) AS numbers_len "
+        "FROM draws"
+    ).fetchone()
+    runs_row = conn.execute(
+        "SELECT COUNT(*) AS n, "
+        "COALESCE(SUM(CASE WHEN status='REVIEWED' THEN 1 ELSE 0 END), 0) AS reviewed, "
+        "COALESCE(SUM(hit_count), 0) AS hit_sum, COALESCE(MAX(id), 0) AS max_id, "
+        "COALESCE(MAX(reviewed_at), '') AS last_review "
+        "FROM prediction_runs"
+    ).fetchone()
+    mined = get_model_state(conn, MINED_CONFIG_KEY) or ""
+
+    def _val(row, key: str) -> str:
+        if row is None:
+            return ""
+        try:
+            return str(row[key])
+        except (KeyError, IndexError, TypeError):
+            return ""
+
+    return (
+        _val(draws_row, "n"),
+        _val(draws_row, "updated"),
+        _val(draws_row, "last_date"),
+        _val(draws_row, "special_sum"),
+        _val(draws_row, "numbers_len"),
+        _val(runs_row, "n"),
+        _val(runs_row, "reviewed"),
+        _val(runs_row, "hit_sum"),
+        _val(runs_row, "max_id"),
+        _val(runs_row, "last_review"),
+        mined,
+    )
+
+
+def _review_diagnostics(conn: DuckDBDatabase, db_path: str) -> dict[str, object]:
+    """Cached review diagnostics keyed by the reviewed data signature.
+
+    ``db_revision`` still guards against caching a payload computed from a
+    concurrently changed database, but unchanged inputs (draws, reviewed runs,
+    mined config) reuse the previous payload even if unrelated model_state
+    bookkeeping bumped the revision. Computation runs outside the lock
+    (double-checked) so a cold render cannot block concurrent readers.
+    """
+    payload: dict[str, object] = {}
     for _ in range(3):
         key = conn.db_revision
+        signature = _review_data_signature(conn)
         with _PAGE_DIAGNOSTICS_LOCK:
             cached = PAGE_DIAGNOSTICS_CACHE.get(db_path)
-            if cached is not None and cached[0] == key:
+            if cached is not None and len(cached) >= 3 and cached[2] == signature:
                 return cached[1]
         payload = _compute_review_diagnostics(conn)
         with _PAGE_DIAGNOSTICS_LOCK:
             if conn.db_revision == key:
                 if len(PAGE_DIAGNOSTICS_CACHE) > 8:
                     PAGE_DIAGNOSTICS_CACHE.clear()
-                PAGE_DIAGNOSTICS_CACHE[db_path] = (key, payload)
+                PAGE_DIAGNOSTICS_CACHE[db_path] = (key, payload, signature)
                 return payload
     return payload
 
@@ -1449,19 +1526,27 @@ def render_review(
         hot_diag = diag["hot"]
         vote_diag = diag["vote"]
         issues = get_draw_issues_desc(conn, limit=ISSUE_PICKER_LIMIT)
+        adaptive_status = adaptive_cold_start_report(conn)
+        summary = summary_stats(conn)
+        summary_by = {str(item["strategy"]): item for item in summary["strategies"]}
 
         stat_rows = "".join(
             (
                 "<tr>"
-                f"<td><b>{html.escape(STRATEGY_LABELS.get(s['strategy'], s['strategy']))}</b></td>"
+                f"<td><b>{html.escape(strategy_display_label(str(s['strategy']), mining_diag, adaptive_status))}</b></td>"
                 f"<td>{int(s['c'])}</td>"
                 f"<td>{float(s['avg_hit'] or 0):.2f}</td>"
                 f"<td>{_rate_bar(float(s['avg_rate'] or 0))} {float(s['avg_rate'] or 0) * 100:.2f}%</td>"
                 f"<td>{float(s['avg_rate_10'] or 0) * 100:.2f}%</td>"
                 f"<td>{float(s['avg_rate_14'] or 0) * 100:.2f}%</td>"
                 f"<td>{float(s['avg_rate_20'] or 0) * 100:.2f}%</td>"
-                f"<td>{float(s['special_rate'] or 0) * 100:.2f}%</td>"
-                f"<td>{float(s['hit1_rate'] or 0) * 100:.2f}%</td>"
+                + (
+                    lambda sp: (
+                        f"<td>{float(s['special_rate'] or 0) * 100:.2f}% "
+                        f"<span class='muted'>(偏差 {sp['deviation'] * 100:+.2f}%, z={sp['z']:+.2f})</span></td>"
+                    )
+                )(special_rate_diagnostics(int(s["c"]), float(s["special_rate"] or 0)))
+                + f"<td>{float(s['hit1_rate'] or 0) * 100:.2f}%</td>"
                 f"<td>{float(s['hit2_rate'] or 0) * 100:.2f}%</td>"
                 "</tr>"
             )
@@ -1472,7 +1557,7 @@ def render_review(
             (
                 "<tr>"
                 f"<td>{html.escape(display_issue(r['issue_no']))}</td>"
-                f"<td>{html.escape(STRATEGY_LABELS.get(r['strategy'], r['strategy']))}</td>"
+                f"<td>{html.escape(strategy_display_label(str(r['strategy']), mining_diag, adaptive_status))}</td>"
                 f"<td>{int(r['hit_count'] or 0)}</td>"
                 f"<td>{float(r['hit_rate'] or 0) * 100:.2f}%</td>"
                 f"<td>{'命中' if int(r['special_hit'] or 0) == 1 else '未中'}</td>"
@@ -1484,18 +1569,30 @@ def render_review(
         sig_rows = "".join(
             (
                 "<tr>"
-                f"<td>{html.escape(STRATEGY_LABELS.get(str(s['strategy']), str(s['strategy'])))}</td>"
+                f"<td>{html.escape(strategy_display_label(str(s['strategy']), mining_diag, adaptive_status))}</td>"
                 f"<td>{int(s['count'])}</td>"
-                f"<td>{float(s['avg_hit']):.3f}</td>"
+                f"<td>{float(s['avg_hit']):.3f} "
+                f"<span class='muted'>[{float(summary_by.get(str(s['strategy']), {}).get('ci95_low', 0)):.3f}, "
+                f"{float(summary_by.get(str(s['strategy']), {}).get('ci95_high', 0)):.3f}]</span></td>"
                 f"<td>{float(s['excess']):+.3f}</td>"
                 f"<td>{float(s['z']):+.2f}</td>"
                 f"<td>{html.escape(str(s['verdict']))}</td>"
-                "</tr>"
+                + "".join(
+                    "<td>"
+                    + (
+                        "n/a"
+                        if summary_by.get(str(s["strategy"]), {}).get("period_z", {}).get(label) is None
+                        else f"{float(summary_by[str(s['strategy'])]['period_z'][label]):+.2f}"
+                    )
+                    + "</td>"
+                    for _, _, label in PERIOD_STRATA
+                )
+                + "</tr>"
             )
             for s in significance
         )
         if not sig_rows:
-            sig_rows = "<tr><td colspan='6'>暂无复盘数据</td></tr>"
+            sig_rows = "<tr><td colspan='9'>暂无复盘数据</td></tr>"
 
         if not stat_rows:
             stat_rows = "<tr><td colspan='10'>暂无复盘数据</td></tr>"
@@ -1513,7 +1610,7 @@ def render_review(
         "<div class='kpi-grid'>"
         + _kpi("策略数量", str(len(stats)), "参与复盘的策略", tone="teal")
         + _kpi("复盘总次数", str(total_reviews), "累计复盘记录", tone="")
-        + _kpi("最优策略", STRATEGY_LABELS.get(best["strategy"], best["strategy"]) if best else "--",
+        + _kpi("最优策略", strategy_display_label(str(best["strategy"]), mining_diag, adaptive_status) if best else "--",
                f"命中率 {float(best['avg_rate'] or 0) * 100:.2f}%" if best else "暂无数据", tone="amber")
         + _kpi("可复盘期数", str(len(issues)), "已开奖期号", tone="")
         + "</div>"
@@ -1705,9 +1802,14 @@ def render_review(
         + "</tbody></table></div></div>"
         + "<div class='card'><div class='card-head'><span class='card-title'>随机基准与显著性检验</span>"
         f"<span class='muted'>6 号池理论命中率 {RANDOM_MAIN_RATE * 100:.2f}%｜特别号 {RANDOM_SPECIAL_RATE * 100:.2f}%｜N 号池 = N/49</span></div>"
-        f"<div class='muted'>随机基准平均命中 {6 * RANDOM_MAIN_RATE:.4f} 个/期；8 策略多重比较需 |z| ≥ 2.73 才判显著。</div>"
+        f"<div class='muted'>精确基线：平均命中 {RANDOM_MAIN_HITS:.4f}（方差 {NULL_HIT_VARIANCE:.4f}）｜"
+        f"池 10/14/20 = {POOL_BASELINE_HITS[10]:.3f}/{POOL_BASELINE_HITS[14]:.3f}/{POOL_BASELINE_HITS[20]:.3f}｜"
+        f"P(X≥3) = {PRIZE3_BASELINE * 100:.3f}%｜特别号 {RANDOM_SPECIAL_RATE:.4f}｜"
+        f"Bonferroni（{len(STRATEGY_IDS)} 策略）门槛 |z| ≥ {SIGNIFICANCE_Z_THRESHOLD:g}。</div>"
+        f"<div class='muted'>{html.escape(SPECIAL_REFERENCE_NOTE)}。</div>"
         "<div class='table-wrap'><table><thead><tr>"
-        "<th>策略</th><th>期数</th><th>平均命中</th><th>超额</th><th>z 值</th><th>判定</th>"
+        "<th>策略</th><th>期数</th><th>平均命中（95% CI）</th><th>超额</th><th>z 值</th><th>校正后判定</th>"
+        "<th>2020-22 z</th><th>2023-24 z</th><th>2025-26 z</th>"
         "</tr></thead><tbody>"
         + sig_rows
         + "</tbody></table></div></div>"
@@ -1763,10 +1865,12 @@ def render_issue_review(
                 + "</div>"
             )
 
+        mining_diag = mining_diagnostics(conn)
+        adaptive_status = adaptive_cold_start_report(conn)
         cards: list[str] = []
         for run in reviewed_runs:
             mains, special = get_picks_for_run(conn, int(run["id"]))
-            strategy_name = STRATEGY_LABELS.get(run["strategy"], run["strategy"])
+            strategy_name = strategy_display_label(str(run["strategy"]), mining_diag, adaptive_status)
             hit_rate = float(run["hit_rate"] or 0)
             special_hit = int(run["special_hit"] or 0) == 1
             cards.append(
@@ -1831,7 +1935,8 @@ class Handler(BaseHTTPRequestHandler):
                 page = int((query.get("page") or ["1"])[0])
             except ValueError:
                 page = 1
-            sort_mode = (query.get("sort") or ["rate"])[0]
+            raw_sort = (query.get("sort") or ["rate"])[0]
+            sort_mode = "number" if raw_sort == "number" else "rate"
             self._send_html(render_history(self.db_path, page=page, sort_mode=sort_mode))
             return
         if parsed.path == "/assessment":
@@ -1845,6 +1950,7 @@ class Handler(BaseHTTPRequestHandler):
                 with closing(connect_db(self.db_path)) as conn:
                     payload = assess_freshness(conn)
             except Exception:
+                LOGGER.warning("freshness check failed for %s", self.db_path, exc_info=True)
                 self._send_json(503, {"status": "error"})
                 return
             monitor = self.freshness_monitor
@@ -1860,6 +1966,7 @@ class Handler(BaseHTTPRequestHandler):
                 with closing(connect_db(self.db_path)) as conn:
                     conn.execute("SELECT 1").fetchone()
             except Exception:
+                LOGGER.warning("health check failed for %s", self.db_path, exc_info=True)
                 self._send_json(503, {"status": "error"})
             else:
                 self._send_json(200, {"status": "ok"})

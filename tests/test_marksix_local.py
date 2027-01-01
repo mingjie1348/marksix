@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import sqlite3
 import sys
@@ -19,6 +20,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
+import analyze_common as ac
 import marksix_local as marksix
 import web_app
 
@@ -45,6 +47,24 @@ class MarkSixLocalTests(unittest.TestCase):
                 special = (numbers[0] % 49) + 1
                 while special in numbers:
                     special = special % 49 + 1
+            records.append(
+                marksix.DrawRecord(
+                    issue_no=f"26/{seq:03d}",
+                    draw_date=(date(2026, 1, 1) + timedelta(days=seq - 1)).isoformat(),
+                    numbers=numbers,
+                    special_number=special,
+                )
+            )
+        marksix.sync_from_records(self.conn, records, source="test")
+
+    def add_random_draws(self, count: int, seed: int = 20260101, start: int = 1) -> None:
+        """Add pseudo-random draws (unbiased under fair-draw diagnostics)."""
+        rng = random.Random(seed)
+        records = []
+        pool = list(range(1, 50))
+        for seq in range(start, start + count):
+            numbers = sorted(rng.sample(pool, 6))
+            special = rng.choice([n for n in pool if n not in numbers])
             records.append(
                 marksix.DrawRecord(
                     issue_no=f"26/{seq:03d}",
@@ -292,6 +312,31 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(source, "github_dataset_api")
         self.assertEqual(url, "github-url")
         self.assertEqual([r.issue_no for r in records], ["26/026", "26/027"])
+
+    def test_bootstrap_fallback_prefers_full_history_github_dataset(self) -> None:
+        full_records = [
+            self.make_draw("20/001", "2020-01-02", seed=1),
+            self.make_draw("26/001", "2026-01-03", seed=2),
+        ]
+        with patch.object(marksix, "fetch_records_from_url", side_effect=RuntimeError("blocked")) as official:
+            with patch.object(marksix, "fetch_lottery_hk_records", side_effect=RuntimeError("blocked")) as lottery:
+                with patch.object(
+                    marksix, "fetch_github_dataset_records", return_value=full_records
+                ) as github:
+                    records, source, url = marksix.fetch_online_records_with_multi_fallback(
+                        "official-url",
+                        [],
+                        marksix6_url="marksix6-url",
+                        lottery_hk_url="lottery-hk-url",
+                        github_dataset_url="github-url",
+                        prefer_full_history=True,
+                    )
+        github.assert_called_once_with("github-url")
+        official.assert_not_called()
+        lottery.assert_not_called()
+        self.assertEqual(source, "github_dataset_api")
+        self.assertEqual(url, "github-url")
+        self.assertEqual([r.issue_no for r in records], ["20/001", "26/001"])
 
     def test_github_dataset_can_be_disabled(self) -> None:
         self.add_draws(1, 25)
@@ -595,6 +640,127 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(report["status"], "stale")
         self.assertEqual(report["reasons"], ["no_check_signal"])
         self.assertEqual(report["checked_at"], "")
+
+    def test_assess_freshness_year_end_season_break_not_overdue(self) -> None:
+        # 26/137 (2026-12-27) is the last draw of the season; before the Jan 10
+        # new-season due date the calendar model must not raise draw_overdue.
+        marksix.upsert_draw(
+            self.conn,
+            marksix.DrawRecord(issue_no="26/137", draw_date="2026-12-27", numbers=[1, 2, 3, 4, 5, 6], special_number=7),
+            "test",
+        )
+        marksix.set_model_state(self.conn, "last_sync_at", "2027-01-01T00:00:00+00:00")
+        self.conn.commit()
+        report = marksix.assess_freshness(
+            self.conn, now=datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        )
+        self.assertEqual(report["status"], "fresh")
+        self.assertEqual(report["reasons"], [])
+        self.assertEqual(report["expected_next_draw_date"], "2027-01-10")
+        self.assertEqual(report["overdue_due_date"], "2027-01-10")
+
+    def test_assess_freshness_overdue_after_season_due_date(self) -> None:
+        marksix.upsert_draw(
+            self.conn,
+            marksix.DrawRecord(issue_no="26/137", draw_date="2026-12-27", numbers=[1, 2, 3, 4, 5, 6], special_number=7),
+            "test",
+        )
+        marksix.set_model_state(self.conn, "last_sync_at", "2027-01-01T00:00:00+00:00")
+        self.conn.commit()
+        report = marksix.assess_freshness(
+            self.conn, now=datetime(2027, 1, 15, tzinfo=timezone.utc)
+        )
+        self.assertEqual(report["status"], "stale")
+        self.assertIn("draw_overdue", report["reasons"])
+
+    def test_assess_freshness_regular_draw_uses_calendar_grace(self) -> None:
+        # Sunday draw: modal next gap is 2 days, plus 2 grace days -> due Jan 29.
+        self.add_draws(1, 25)  # latest 26/025 on 2026-01-25
+        marksix.set_model_state(self.conn, "last_sync_at", "2026-01-28T00:00:00+00:00")
+        self.conn.commit()
+        report = marksix.assess_freshness(
+            self.conn, now=datetime(2026, 1, 28, 12, tzinfo=timezone.utc)
+        )
+        self.assertEqual(report["status"], "fresh")
+        self.assertNotIn("draw_overdue", report["reasons"])
+        self.assertEqual(report["expected_next_draw_date"], "2026-01-27")
+        report = marksix.assess_freshness(
+            self.conn, now=datetime(2026, 1, 30, tzinfo=timezone.utc)
+        )
+        self.assertEqual(report["status"], "stale")
+        self.assertIn("draw_overdue", report["reasons"])
+
+    def _insert_raw_draw(self, issue_no: str, draw_date: str, numbers_json: str, special: int) -> None:
+        self.conn.execute(
+            "INSERT INTO draws(issue_no, draw_date, numbers_json, special_number, source, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'test', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+            (issue_no, draw_date, numbers_json, special),
+        )
+
+    def test_audit_issue_continuity_reports_gaps_duplicates_and_mismatch(self) -> None:
+        marksix.upsert_draw(
+            self.conn,
+            marksix.DrawRecord(issue_no="26/001", draw_date="2026-01-01", numbers=[1, 2, 3, 4, 5, 6], special_number=7),
+            "test",
+        )
+        marksix.upsert_draw(
+            self.conn,
+            marksix.DrawRecord(issue_no="26/003", draw_date="2026-01-04", numbers=[2, 3, 4, 5, 6, 7], special_number=8),
+            "test",
+        )
+        marksix.upsert_draw(
+            self.conn,
+            marksix.DrawRecord(issue_no="26/005", draw_date="2026-01-04", numbers=[3, 4, 5, 6, 7, 8], special_number=9),
+            "test",
+        )
+        # non-canonical (descending) main numbers: valid set, stored unsorted
+        marksix.upsert_draw(
+            self.conn,
+            marksix.DrawRecord(issue_no="26/008", draw_date="2026-01-10", numbers=[6, 5, 4, 3, 2, 1], special_number=7),
+            "test",
+        )
+        self._insert_raw_draw("26/007", "2026-01-07", "[1, 1, 2, 3, 4, 5]", 2)  # duplicate main
+        self._insert_raw_draw("25/006", "2026-01-06", "[1, 2, 3, 4, 5, 6]", 7)  # year mismatch
+        report = marksix.audit_issue_continuity(self.conn)
+        self.assertEqual(report["total"], 6)
+        anomalies = report["anomalies"]
+        self.assertIn("26/002: missing issue", anomalies)
+        self.assertIn("26/004: missing issue", anomalies)
+        self.assertTrue(any("duplicate draw date" in a for a in anomalies))
+        self.assertIn("25/006: year prefix 25 mismatches draw date 2026-01-06", anomalies)
+        self.assertIn("26/007: invalid numbers/special", anomalies)
+        stats = report["stats"]
+        self.assertEqual(stats["missing_issues_by_year"], {"25": [1, 2, 3, 4, 5], "26": [2, 4, 6]})
+        self.assertEqual(stats["invalid_number_records"], 1)
+        self.assertEqual(stats["non_canonical_number_order"], 1)
+        self.assertEqual(stats["year_prefix_mismatches"], 1)
+
+    def test_audit_issue_continuity_clean_fixture_has_no_anomalies(self) -> None:
+        self.add_random_draws(30)
+        report = marksix.audit_issue_continuity(self.conn)
+        self.assertEqual(report["anomalies"], [])
+        self.assertEqual(report["stats"]["missing_issues_by_year"], {})
+
+    def test_same_day_draws_still_commit_and_audit_clean(self) -> None:
+        # Advisory checks (duplicate dates, year mismatches) live in
+        # audit_issue_continuity only; the hard-fail commit audit must not
+        # reject records that share a draw date or use a mismatched year
+        # prefix (both occur legitimately in tests and source data).
+        self._insert_raw_draw("26/001", "2026-01-01", "[1, 2, 3, 4, 5, 6]", 7)
+        self._insert_raw_draw("26/002", "2026-01-01", "[2, 3, 4, 5, 6, 7]", 8)
+        self._insert_raw_draw("25/003", "2026-01-04", "[3, 4, 5, 6, 7, 8]", 9)
+        self.conn.commit()  # must not raise DuckDBAuditError
+        self.assertEqual(marksix.audit_legacy_tables(self.conn, strict=False, limit=20), [])
+
+    def test_audit_issues_cli_clean_database(self) -> None:
+        self.add_random_draws(30)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            marksix.cmd_audit_issues(SimpleNamespace(db=self.db_path, sql_limit=20, probe_sources=False))
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["anomalies"], [])
+        self.assertEqual(payload["sql_audit"], [])
+        self.assertEqual(payload["total"], 30)
 
     def test_record_freshness_state_persists_verdict(self) -> None:
         self.add_draws(1, 25)
@@ -1315,10 +1481,22 @@ class MarkSixLocalTests(unittest.TestCase):
                 marksix.ADAPTIVE_ENSEMBLE_STRATEGY_ID,
                 adaptive_score_map=adaptive_score_map,
             )
-        self.assertEqual(len(vote.call_args.args[0]), 6)
+        # P0-1: default mined config is deduplicated against balanced_v1.
+        self.assertEqual(len(vote.call_args.args[0]), 5)
         self.assertIs(vote.call_args.args[0][-1], adaptive_score_map)
         self.assertEqual(len(picks), 6)
         self.assertNotIn(special_number, {number for number, _, _, _ in picks})
+        distinct_cfg = dict(marksix._default_mined_config(), window=40.0, w_freq=0.8)
+        with patch.object(
+            marksix, "_rank_vote_score", wraps=marksix._rank_vote_score
+        ) as vote2:
+            marksix.generate_strategy(
+                draws,
+                marksix.ADAPTIVE_ENSEMBLE_STRATEGY_ID,
+                mined_config=distinct_cfg,
+                adaptive_score_map=adaptive_score_map,
+            )
+        self.assertEqual(len(vote2.call_args.args[0]), 6)
 
     def test_adaptive_ensemble_prediction_has_valid_pools_and_special(self) -> None:
         self.add_draws(1, 25)
@@ -1424,7 +1602,7 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual((issues, runs), (2, 2))
 
     def test_mined_config_cache_tracks_latest_issue(self) -> None:
-        self.add_draws(1, 25)
+        self.add_draws(1, 150)  # refit_count=150 (50-issue bucket, >=120 min)
         first_cfg = dict(marksix._default_mined_config(), window=40.0)
         second_cfg = dict(marksix._default_mined_config(), window=60.0)
         with patch.object(
@@ -1434,7 +1612,10 @@ class MarkSixLocalTests(unittest.TestCase):
         ) as build:
             self.assertEqual(marksix.ensure_mined_pattern_config(self.conn), first_cfg)
             self.assertEqual(marksix.ensure_mined_pattern_config(self.conn), first_cfg)
-            self.add_draws(26, 1)
+            self.add_draws(151, 1)  # still inside the 150-issue bucket -> cached
+            self.assertEqual(marksix.ensure_mined_pattern_config(self.conn), first_cfg)
+            self.assertEqual(build.call_count, 1)
+            self.add_draws(152, 49)  # crosses the next 50-issue bucket (refit_count=200)
             self.assertEqual(marksix.ensure_mined_pattern_config(self.conn), second_cfg)
         self.assertEqual(build.call_count, 2)
 
@@ -1678,7 +1859,7 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(marksix.cold_rebound_diagnostics(self.conn), {})
 
     def test_cold_rebound_diagnostics_random(self) -> None:
-        self.add_draws(1, 200)
+        self.add_random_draws(200)
         diag = marksix.cold_rebound_diagnostics(self.conn)
         self.assertGreater(diag["issues"], 0)
         self.assertEqual(diag["null_rank"], 24.0)
@@ -1699,7 +1880,7 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(marksix.momentum_diagnostics(self.conn), {})
 
     def test_momentum_diagnostics_random(self) -> None:
-        self.add_draws(1, 200)
+        self.add_random_draws(200)
         diag = marksix.momentum_diagnostics(self.conn)
         self.assertGreater(diag["issues"], 0)
         self.assertEqual(diag["null_rank"], 24.0)
@@ -1760,7 +1941,7 @@ class MarkSixLocalTests(unittest.TestCase):
         for d in diag:
             self.assertGreater(int(d["n"]), 0)
             self.assertIn("verdict", d)
-            self.assertLess(abs(float(d["z"])), 1e9)
+            self.assertLessEqual(abs(float(d["z"])), 1e9)
 
     def test_vote_score_by_rule_borda_is_live_rule(self) -> None:
         scores_a = {n: float(n) for n in marksix.ALL_NUMBERS}
@@ -2615,12 +2796,23 @@ class CacheLayerTests(unittest.TestCase):
     def fresh_conn_for(db_path: str):
         return marksix.connect_db(db_path)
 
-    def test_review_cache_invalidates_on_model_state_only_write(self) -> None:
+    def test_review_cache_reuses_on_unrelated_model_state_write(self) -> None:
         with patch.object(web_app, "PAGE_MC_RUNS", 100):
             web_app.render_review(self.db_path)
             first = web_app.PAGE_DIAGNOSTICS_CACHE[self.db_path]
             self.assertIs(web_app._review_diagnostics(self.conn, self.db_path), first[1])
             marksix.set_model_state(self.conn, "cache_probe", "1")
+            self.conn.commit()
+            web_app.render_review(self.db_path)
+            second = web_app.PAGE_DIAGNOSTICS_CACHE[self.db_path]
+        # Unrelated model_state bookkeeping does not change any diagnostic input.
+        self.assertIs(first[1], second[1])
+
+    def test_review_cache_invalidates_on_mined_config_write(self) -> None:
+        with patch.object(web_app, "PAGE_MC_RUNS", 100):
+            web_app.render_review(self.db_path)
+            first = web_app.PAGE_DIAGNOSTICS_CACHE[self.db_path]
+            marksix.set_model_state(self.conn, marksix.MINED_CONFIG_KEY, "cache_probe")
             self.conn.commit()
             web_app.render_review(self.db_path)
             second = web_app.PAGE_DIAGNOSTICS_CACHE[self.db_path]
@@ -2658,6 +2850,773 @@ class CacheLayerTests(unittest.TestCase):
                 self.db_path, web_app.build_sync_args(self.db_path), 300.0
             )
         self.assertEqual(calls, [self.db_path, other_path])
+
+
+class StrategyRegressionTests(unittest.TestCase):
+    """Regression coverage for the strategy-review fixes (F1-F15)."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.temp_dir.name) / "regression")
+        self.conn = marksix.connect_db(self.db_path)
+        marksix.init_db(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self.temp_dir.cleanup()
+
+    def add_random_draws(self, count: int, seed: int = 20260101) -> None:
+        rng = random.Random(seed)
+        records = []
+        pool = list(range(1, 50))
+        for seq in range(1, count + 1):
+            numbers = sorted(rng.sample(pool, 6))
+            special = rng.choice([n for n in pool if n not in numbers])
+            records.append(
+                marksix.DrawRecord(
+                    issue_no=f"26/{seq:03d}",
+                    draw_date=(date(2026, 1, 1) + timedelta(days=seq - 1)).isoformat(),
+                    numbers=numbers,
+                    special_number=special,
+                )
+            )
+        marksix.sync_from_records(self.conn, records, source="test")
+
+    def _picks_snapshot(self, issue_no: str) -> dict:
+        rows = self.conn.execute(
+            "SELECT id, strategy FROM prediction_runs WHERE issue_no = ?", (issue_no,)
+        ).fetchall()
+        return {
+            str(row["strategy"]): marksix.get_picks_for_run(self.conn, int(row["id"]))
+            for row in rows
+        }
+
+    def test_live_prediction_matches_backtest_for_same_issue(self) -> None:
+        self.add_random_draws(21)
+        marksix.run_historical_backtest(
+            self.conn, min_history=20, rebuild=True, progress_every=0
+        )
+        backtest = self._picks_snapshot("26/021")
+        self.assertEqual(set(backtest), set(marksix.STRATEGY_IDS))
+        marksix.generate_predictions(self.conn, "26/021")
+        live = self._picks_snapshot("26/021")
+        for strategy in marksix.STRATEGY_IDS:
+            self.assertEqual(
+                live[strategy], backtest[strategy], msg=f"{strategy} live/backtest mismatch"
+            )
+
+    def test_ensemble_uses_supplied_mined_config(self) -> None:
+        rng = random.Random(7)
+        history = [sorted(rng.sample(range(1, 50), 6)) for _ in range(25)]
+        cfg = dict(marksix._default_mined_config(), window=40.0, w_freq=0.8, w_zone=0.1)
+        ensemble = marksix.generate_strategy(history, "ensemble_v2", mined_config=cfg)[3]
+        member_scores = [
+            marksix.generate_strategy(history, s, mined_config=cfg)[3]
+            for s in (
+                "hot_v1",
+                "cold_rebound_v1",
+                "momentum_v1",
+                "balanced_v1",
+                "pattern_mined_v1",
+            )
+        ]
+        expected = marksix._rank_vote_score(member_scores)
+        for number in marksix.ALL_NUMBERS:
+            self.assertAlmostEqual(ensemble[number], expected[number], places=9)
+
+    def test_pair_affinity_is_not_frequency_clone(self) -> None:
+        rng = random.Random(11)
+        history = [sorted(rng.sample(range(1, 50), 6)) for _ in range(30)]
+        pair = marksix._pair_affinity_map(history)
+        freq = marksix._normalize(marksix._freq_map(history))
+        self.assertEqual(set(pair), set(marksix.ALL_NUMBERS))
+        self.assertTrue(any(abs(pair[n] - freq[n]) > 1e-6 for n in marksix.ALL_NUMBERS))
+        self.assertGreater(max(pair.values()) - min(pair.values()), 1e-6)
+
+    def test_pick_top_six_respects_constraints_and_rejects_small_maps(self) -> None:
+        with self.assertRaises(ValueError):
+            marksix._pick_top_six({1: 1.0, 2: 2.0, 3: 3.0, 4: 4.0, 5: 5.0}, "test")
+        rng = random.Random(3)
+        for _ in range(300):
+            scores = {n: rng.random() for n in marksix.ALL_NUMBERS}
+            picks = marksix._pick_top_six(scores, "test")
+            self.assertEqual(len(picks), 6)
+            numbers = [n for n, _, _, _ in picks]
+            self.assertTrue(marksix._satisfies_constraints(numbers), msg=str(numbers))
+            ranks = [rank for _, rank, _, _ in picks]
+            self.assertEqual(ranks, [1, 2, 3, 4, 5, 6])
+            values = [s for _, _, s, _ in picks]
+            self.assertEqual(values, sorted(values, reverse=True))
+
+    def test_zone_semantics_and_shared_constants(self) -> None:
+        self.assertIs(marksix._zone_heat_map, marksix._zone_cold_map)
+        self.assertEqual(marksix.RANK_VAR, 200.0)
+        self.assertAlmostEqual(
+            marksix.NULL_HIT_VARIANCE,
+            marksix.LEGACY_HIT_VARIANCE * (43.0 / 48.0),
+            places=12,
+        )
+        history = [[1, 2, 3, 4, 5, 6]] + [[10, 11, 12, 13, 14, 15]] * 10
+        zone = marksix._zone_cold_map(history, window=11)
+        # Zone 0 (1..10) appeared heavily -> coldness score should be negative.
+        self.assertLess(zone[1], 0.0)
+        self.assertGreater(zone[49], 0.0)
+
+    def test_unknown_strategy_and_adaptive_dispatch(self) -> None:
+        with self.assertRaises(ValueError):
+            marksix.get_strategy_spec("does_not_exist")
+        history = [list(range(1, 7)) for _ in range(25)]
+        with self.assertRaises(ValueError):
+            marksix.generate_strategy(history, "does_not_exist")
+        with self.assertRaises(ValueError):
+            marksix.generate_strategy(history, marksix.ADAPTIVE_STRATEGY_ID)
+        self.assertEqual(marksix.STRATEGY_IDS, list(dict.fromkeys(marksix.STRATEGY_IDS)))
+        cfg = dict(marksix._default_mined_config(), window=40.0)
+        self.assertEqual(marksix._vote_member_configs(cfg)[-1], cfg)
+        maps = [{n: float(n) for n in marksix.ALL_NUMBERS} for _ in marksix._VOTE_MEMBER_ORDER]
+        self.assertEqual(
+            marksix._rank_vote_score(maps),
+            marksix._vote_score_by_rule(maps, "borda_full"),
+        )
+
+    def test_backfill_special_picks_for_all_strategies(self) -> None:
+        self.add_random_draws(25)
+        now = marksix.utc_now()
+        run_ids = []
+        for strategy in marksix.STRATEGY_IDS:
+            cursor = self.conn.execute(
+                "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) "
+                "VALUES ('26/026', ?, 'PENDING', ?)",
+                (strategy, now),
+            )
+            run_id = int(cursor.lastrowid)
+            run_ids.append(run_id)
+            self.conn.executemany(
+                "INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason) "
+                "VALUES (?, 'MAIN', ?, ?, 0.0, 'test')",
+                [(run_id, n, rank) for rank, n in enumerate(range(1, 7), 1)],
+            )
+        self.conn.commit()
+        patched = marksix.backfill_missing_special_picks(self.conn)
+        self.assertEqual(patched, len(marksix.STRATEGY_IDS))
+        for run_id in run_ids:
+            mains, special = marksix.get_picks_for_run(self.conn, run_id)
+            self.assertEqual(len(mains), 6)
+            self.assertIsNotNone(special)
+            self.assertNotIn(special, mains)
+
+    def test_duckdb_mining_memory_error_falls_back_and_bad_input_propagates(self) -> None:
+        self.add_random_draws(130)
+        rows = marksix._draws_ordered_asc(self.conn)
+        candidates = marksix._candidate_mined_configs()
+        flat = [0.2] * len(candidates)
+        with (
+            patch.object(marksix, "_duckdb_candidate_scores", side_effect=MemoryError("oom")),
+            patch.object(marksix, "_python_candidate_scores", return_value=flat) as fallback,
+        ):
+            cfg, diag = marksix.mine_pattern_result(rows)
+        fallback.assert_called_once()
+        self.assertEqual(cfg, marksix._default_mined_config())
+        self.assertEqual(diag["scoring_engine"], "python")
+        self.assertIn("fallback_reason", diag)
+        with patch.object(
+            marksix, "_duckdb_candidate_scores", side_effect=ValueError("corrupt input")
+        ):
+            with self.assertRaises(ValueError):
+                marksix.mine_pattern_result(rows)
+
+
+class AnalyzeCommonTests(unittest.TestCase):
+    """Shared validation-statistics helpers (F6/F8/F14)."""
+
+    def test_paired_stats_edge_cases(self) -> None:
+        self.assertEqual(ac.family_z(0), 0.0)
+        self.assertGreater(ac.family_z(8), ac.family_z(1))
+        single = ac.paired_stats([1], [2])
+        self.assertEqual((single["n"], single["status"], single["z"]), (1, "insufficient", 0.0))
+        zero_var_zero_mean = ac.paired_stats([1, 2, 3], [1, 2, 3])
+        self.assertEqual((zero_var_zero_mean["z"], zero_var_zero_mean["exact"]), (0.0, False))
+        exact = ac.paired_stats([1, 1, 1], [2, 2, 2])
+        self.assertEqual(exact["mean_diff"], 1.0)
+        self.assertTrue(exact["exact"])
+        self.assertEqual(abs(float(exact["z"])), ac.EXACT_Z)
+        self.assertEqual(ac.RANK_VAR, 200.0)
+
+    def test_chi2_helpers_are_scipy_free(self) -> None:
+        chi2, p, df = ac.chi2_uniform([10, 10, 10])
+        self.assertAlmostEqual(chi2, 0.0, places=12)
+        self.assertAlmostEqual(p, 1.0, places=12)
+        self.assertEqual(df, 2)
+        self.assertAlmostEqual(ac.chi2_sf(3.841458820694124, 1), 0.05, places=6)
+        chi2, p, df, status = ac.chi2_contingency([[0, 0], [5, 5]])
+        self.assertEqual(status, "insufficient")
+        chi2, p, df, status = ac.chi2_contingency([[10, 10], [10, 10]])
+        self.assertEqual(status, "ok")
+        self.assertAlmostEqual(chi2, 0.0, places=12)
+        self.assertEqual(df, 1)
+
+    def test_resolve_split_requires_nonempty_train_and_oos(self) -> None:
+        self.assertEqual(ac.resolve_split(130, 0, 80), (0, 80, True))
+        self.assertEqual(ac.resolve_split(137, 20, 80), (20, 80, True))
+        # Empty OOS must fail instead of producing a zero-length paired test.
+        self.assertEqual(ac.resolve_split(100, 0, 100), (0, 100, False))
+        oos_msg = ac.split_problem(100, 0, 100)
+        self.assertIn("OOS size = 0 < 2", oos_msg)
+        self.assertIn("INSUFFICIENT SAMPLE", oos_msg)
+        # train before warmup is clamped, leaving an empty TRAIN segment.
+        self.assertEqual(ac.resolve_split(100, 50, 10), (50, 50, False))
+        self.assertIn("TRAIN size = 0 < 2", ac.split_problem(100, 50, 50))
+        self.assertFalse(ac.resolve_split(10, 0, 5)[2])
+        self.assertIn("n - warmup = 10 < 30", ac.split_problem(10, 0, 5))
+
+    def test_validation_helpers_reject_invalid_inputs(self) -> None:
+        with self.assertRaises(ValueError):
+            ac.paired_stats([1, 2], [1])
+        with self.assertRaises(ValueError):
+            ac.paired_stats([1, float("nan")], [2, 3])
+        with self.assertRaises(ValueError):
+            ac.summarize([1, 2], 0.0, -1.0)
+        with self.assertRaises(ValueError):
+            ac.summarize([1, 2], 0.0, "bad")
+        self.assertEqual(ac.summarize([], 0.0, 1.0)["status"], "insufficient")
+        with self.assertRaises(ValueError):
+            ac.chi2_uniform([1, -1])
+        with self.assertRaises(ValueError):
+            ac.chi2_contingency([[1, 2], [3]])
+        with self.assertRaises(ValueError):
+            ac.chi2_contingency([[1, -1], [2, 3]])
+
+    def test_rank_summary_uses_six_pick_variance(self) -> None:
+        self.assertAlmostEqual(ac.sampled_rank_variance(), 29.8611111111, places=6)
+        info = ac.rank_summary([25.0] * 10)
+        expected_z = 1.0 / math.sqrt(ac.sampled_rank_variance() / 10)
+        self.assertAlmostEqual(float(info["z"]), expected_z, places=9)
+        # The old single-rank variance (200) understated z by ~2.59x.
+        old_z = 1.0 / math.sqrt(ac.RANK_VAR / 10)
+        self.assertAlmostEqual(float(info["z"]) / old_z, math.sqrt(ac.RANK_VAR / ac.sampled_rank_variance()), places=6)
+
+    def test_weighted_score_map_matches_apply_weight_config(self) -> None:
+        rng = random.Random(7)
+        history = [rng.sample(range(1, 50), 6) for _ in range(30)]
+        cfg = {"window": 40, "w_freq": 0.3, "w_omit": 0.25, "w_mom": 0.15, "w_pair": 0.2, "w_zone": 0.1}
+        features = marksix._compute_feature_maps(history, 40)
+        expected = marksix._weighted_score_map(features, cfg)
+        _, _, _, scores = marksix._apply_weight_config(history, cfg, "test")
+        self.assertEqual(set(scores), set(expected))
+        for n in marksix.ALL_NUMBERS:
+            self.assertAlmostEqual(scores[n], expected[n], places=12)
+        cache: Dict[int, Dict[str, Dict[int, float]]] = {}
+        _, _, _, cached = marksix._apply_weight_config(history, cfg, "test", feature_cache=cache)
+        self.assertIn(40, cache)
+        self.assertEqual(cached, scores)
+
+    def test_issue_and_draw_validation_rejects_malformed_values(self) -> None:
+        self.assertIsNone(marksix.parse_issue("12345/001"))
+        self.assertIsNone(marksix.parse_issue("26/1"))
+        self.assertIsNone(marksix.parse_issue("26/000"))
+        self.assertIsNone(marksix.parse_issue("26/367"))
+        self.assertEqual(marksix.parse_issue("26/025"), ("26", 25, 3))
+        self.assertEqual(marksix.parse_issue("2026/133"), ("2026", 133, 3))
+        bool_main = marksix.DrawRecord(
+            issue_no="26/001", draw_date="2026-01-01", numbers=[True, 2, 3, 4, 5, 6], special_number=7
+        )
+        with self.assertRaises(ValueError):
+            marksix.validate_draw_record(bool_main)
+        bool_special = marksix.DrawRecord(
+            issue_no="26/001", draw_date="2026-01-01", numbers=[2, 3, 4, 5, 6, 7], special_number=True
+        )
+        with self.assertRaises(ValueError):
+            marksix.validate_draw_record(bool_special)
+        payload = [
+            {"issueNo": "26/101", "date": "2026-01-01", "n1": 1, "n2": 2, "n3": 3, "n4": 4, "n5": 5, "n6": 6, "special": 7},
+            {"issueNo": "26/102", "date": "2026-01-02", "n1": 1, "n2": 2, "n3": 3, "n4": 4, "n5": 5, "n6": 6, "special": 1},
+        ]
+        parsed = marksix.parse_official_json(payload)
+        self.assertEqual([r.issue_no for r in parsed], ["26/101"])
+
+    def test_analyze_script_input_validation(self) -> None:
+        import analyze_adaptive as aa
+        import analyze_ensemble as ae
+        import analyze_vote as av
+
+        for mod in (av, ae):
+            self.assertEqual(mod.parse_span("20:80"), (20, 80))
+            for bad in ("bad", "20", "20:", "a:b", "-1:20", "20:20", "30:20"):
+                with self.assertRaises(ValueError):
+                    mod.parse_span(bad)
+            self.assertEqual(mod.clamp_span((20, 80), 10), (10, 10))
+            self.assertEqual(mod.clamp_span((20, 80), 100), (20, 80))
+            self.assertEqual(mod.clamp_span((0, 5), 100), (20, 20))
+        with self.assertRaises(ValueError):
+            av.aggregate({}, "borda_full")
+        with self.assertRaises(ValueError):
+            av.aggregate({"hot": {}}, "borda_full", ["missing"])
+        with self.assertRaises(ValueError):
+            aa.calibration_report([1, 2], [1])
+        with self.assertRaises(ValueError):
+            ae.weights_for({}, "equal", None)
+        with self.assertRaises(ValueError):
+            ae.weights_for({"a": {}}, "unknown", None)
+
+    def test_member_score_maps_honours_each_member_window(self) -> None:
+        import analyze_ensemble as ae
+
+        rng = random.Random(13)
+        main = [sorted(rng.sample(range(1, 50), 6)) for _ in range(130)]
+        members = {
+            "narrow": {"window": 40, "w_freq": 0.5, "w_omit": 0.3, "w_mom": 0.2},
+            "wide": {"window": 160, "w_freq": 0.5, "w_omit": 0.3, "w_mom": 0.2},
+        }
+        maps = ae.member_score_maps(main, 120, members)
+        self.assertIsNotNone(maps)
+        assert maps is not None
+        hist_wide = [main[j] for j in range(119, max(-1, 119 - 160), -1)]
+        expected_wide = marksix._weighted_score_map(
+            marksix._compute_feature_maps(hist_wide, 160), members["wide"]
+        )
+        for n in marksix.ALL_NUMBERS:
+            self.assertAlmostEqual(maps["wide"][n], expected_wide[n], places=12)
+        self.assertEqual(ae.member_score_maps(main, 5, members), None)
+
+
+class PredictionOptimizationTests(unittest.TestCase):
+    """Regression coverage for the P0/P1/P2 prediction optimization recommendations."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.temp_dir.name) / "pred_opt")
+        self.conn = marksix.connect_db(self.db_path)
+        marksix.init_db(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self.temp_dir.cleanup()
+
+    def add_random_draws(self, count: int, seed: int = 20260101) -> None:
+        rng = random.Random(seed)
+        pool = list(range(1, 50))
+        records = []
+        for seq in range(1, count + 1):
+            numbers = sorted(rng.sample(pool, 6))
+            special = rng.choice([n for n in pool if n not in numbers])
+            records.append(
+                marksix.DrawRecord(
+                    issue_no=f"26/{seq:03d}",
+                    draw_date=(date(2026, 1, 1) + timedelta(days=seq - 1)).isoformat(),
+                    numbers=numbers,
+                    special_number=special,
+                )
+            )
+        marksix.sync_from_records(self.conn, records, source="test")
+
+    def test_p0_1_ensemble_member_dedup_by_config_hash(self) -> None:
+        default_cfg = marksix._default_mined_config()
+        self.assertTrue(marksix.mined_config_is_default(default_cfg))
+        self.assertEqual(
+            marksix.effective_ensemble_member_ids(default_cfg),
+            ["balanced_v1", "hot_v1", "cold_rebound_v1", "momentum_v1"],
+        )
+        distinct_cfg = dict(default_cfg, window=40.0, w_freq=0.8)
+        self.assertEqual(
+            marksix.effective_ensemble_member_ids(distinct_cfg),
+            list(marksix.ENSEMBLE_MEMBER_IDS),
+        )
+        self.assertIn(
+            "默认配置，挖掘未采纳",
+            marksix.strategy_display_label("pattern_mined_v1", {"adopted": False}),
+        )
+        rng = random.Random(19)
+        history = [sorted(rng.sample(range(1, 50), 6)) for _ in range(25)]
+        expected = marksix._rank_vote_score(
+            [
+                marksix.generate_strategy(history, sid, mined_config=default_cfg)[3]
+                for sid in ("hot_v1", "cold_rebound_v1", "momentum_v1", "balanced_v1")
+            ]
+        )
+        actual = marksix.generate_strategy(history, "ensemble_v2", mined_config=default_cfg)[3]
+        for number in marksix.ALL_NUMBERS:
+            self.assertAlmostEqual(actual[number], expected[number], places=9)
+
+    def test_p0_2_special_reference_disclosure_and_review_stats(self) -> None:
+        self.assertIn("1/49", marksix.SPECIAL_REFERENCE_NOTE)
+        self.assertIn("无预测信号", marksix.SPECIAL_PICK_REASON)
+        self.add_random_draws(25)
+        marksix.generate_predictions(self.conn, "26/026")
+        reason = self.conn.execute(
+            """
+            SELECT p.reason FROM prediction_picks p
+            JOIN prediction_runs r ON r.id = p.run_id
+            WHERE r.issue_no = '26/026' AND p.pick_type = 'SPECIAL' LIMIT 1
+            """
+        ).fetchone()[0]
+        self.assertEqual(reason, marksix.SPECIAL_PICK_REASON)
+        diag = marksix.special_rate_diagnostics(1000, marksix.RANDOM_SPECIAL_RATE)
+        self.assertAlmostEqual(diag["deviation"], 0.0, places=12)
+        self.assertAlmostEqual(diag["z"], 0.0, places=12)
+        html = web_app.render_home(self.db_path)
+        self.assertIn(marksix.SPECIAL_REFERENCE_NOTE, html)
+
+    def test_p0_3_summary_stats_baselines_ci_and_strata(self) -> None:
+        self.assertAlmostEqual(marksix.PRIZE3_BASELINE, 0.01864, places=4)
+        self.assertAlmostEqual(marksix.POOL_BASELINE_HITS[10], 1.22449, places=4)
+        self.assertAlmostEqual(marksix.POOL_BASELINE_HITS[14], 1.71429, places=4)
+        self.assertAlmostEqual(marksix.POOL_BASELINE_HITS[20], 2.44898, places=4)
+        self.add_random_draws(25)
+        marksix.run_historical_backtest(self.conn, min_history=20, rebuild=True, progress_every=0)
+        summary = marksix.summary_stats(self.conn)
+        self.assertAlmostEqual(float(summary["baselines"]["avg_hits"]), 0.73469, places=4)
+        self.assertEqual(float(summary["baselines"]["bonferroni_z"]), 2.73)
+        self.assertTrue(summary["strategies"])
+        for item in summary["strategies"]:
+            self.assertLess(float(item["ci95_low"]), float(item["ci95_high"]))
+            self.assertIn("2020-22", item["period_z"])
+        html = web_app.render_review(self.db_path)
+        self.assertIn("95% CI", html)
+        self.assertIn("2020-22 z", html)
+        self.assertIn("P(X≥3)", html)
+
+    def test_p1_1_mined_config_requires_stable_oos_folds(self) -> None:
+        candidates = marksix._candidate_mined_configs()
+        base = len(candidates) - 1
+        scores = [[0.12] * 3 for _ in candidates]
+        scores[7] = [0.15, 0.18, 0.11]  # unstable: gain flips sign on fold 2
+        cfg, diag = marksix._select_mined_config(candidates, scores, 3, base)
+        self.assertEqual(cfg, marksix._default_mined_config())
+        self.assertFalse(diag["adopted"])
+        self.assertFalse(diag["stable"])
+        self.assertIn("折间不稳定", str(diag["verdict"]))
+        scores[7] = [0.15, 0.18, 0.19]  # consistent positive gain across folds
+        cfg2, diag2 = marksix._select_mined_config(candidates, scores, 3, base)
+        self.assertTrue(diag2["stable"])
+        self.assertTrue(diag2["adopted"])
+        self.assertEqual(cfg2, candidates[7])
+
+    def test_p1_2_bounded_optimal_pick_and_constraint_loss(self) -> None:
+        import itertools
+
+        rng = random.Random(29)
+        diag: dict = {}
+        for _ in range(300):
+            scores = {n: rng.random() for n in marksix.ALL_NUMBERS}
+            picks = marksix._pick_top_six(scores, "test", diagnostics=diag)
+            numbers = [n for n, _, _, _ in picks]
+            self.assertTrue(marksix._satisfies_constraints(numbers), msg=str(numbers))
+            self.assertGreaterEqual(float(diag["constraint_score_loss"]), 0.0)
+        # Force a low-sum top-6 whose top-20 pool still contains feasible sets.
+        scores_low = {
+            n: (100.0 - n if n <= 10 else (50.0 - (n - 40) if n >= 40 else 30.0 - n / 10.0))
+            for n in marksix.ALL_NUMBERS
+        }
+        diag.clear()
+        picks = marksix._pick_top_six(scores_low, "test", diagnostics=diag)
+        chosen = [n for n, _, _, _ in picks]
+        chosen_total = sum(scores_low[n] for n in chosen)
+        pool = sorted(marksix.ALL_NUMBERS, key=lambda n: (-scores_low[n], n))[:marksix.PICK_TOP_N_CANDIDATES]
+        brute_best = max(
+            sum(scores_low[n] for n in combo)
+            for combo in itertools.combinations(pool, 6)
+            if marksix._satisfies_constraints(combo)
+        )
+        self.assertAlmostEqual(chosen_total, brute_best, places=9)
+        self.assertAlmostEqual(
+            float(diag["constraint_score_loss"]),
+            sum(sorted(scores_low.values(), reverse=True)[:6]) - chosen_total,
+            places=9,
+        )
+
+    def test_p1_3_adaptive_cold_start_and_same_date_order(self) -> None:
+        status = marksix.adaptive_cold_start_report(self.conn)
+        self.assertFalse(status["enabled"])
+        self.assertIn("性能权重未启用，仅一致性权重", str(status["note"]))
+        self.assertNotIn(
+            "自适应",
+            marksix.strategy_display_label(
+                marksix.ADAPTIVE_STRATEGY_ID, adaptive_status=status
+            ),
+        )
+        records = [
+            marksix.DrawRecord("26/005", "2026-01-05", [1, 2, 3, 4, 5, 6], 7),
+            marksix.DrawRecord("26/006", "2026-01-05", [7, 8, 9, 10, 11, 12], 13),
+            marksix.DrawRecord("26/007", "2026-01-06", [13, 14, 15, 16, 17, 18], 19),
+        ]
+        marksix.sync_from_records(self.conn, records, source="test")
+        for issue in ("26/005", "26/006"):
+            cursor = self.conn.execute(
+                "INSERT INTO prediction_runs(issue_no, strategy, status, created_at) VALUES (?, 'balanced_v1', 'PENDING', ?)",
+                (issue, marksix.utc_now()),
+            )
+            run_id = int(cursor.lastrowid)
+            main_numbers = [1, 3, 5, 7, 9, 11]
+            self.conn.executemany(
+                "INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason) VALUES (?, 'MAIN', ?, ?, 0.0, 'test')",
+                [(run_id, n, rank) for rank, n in enumerate(main_numbers, 1)],
+            )
+            self.conn.execute(
+                "INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason) VALUES (?, 'SPECIAL', 13, 1, 0.0, 'test')",
+                (run_id,),
+            )
+            marksix._save_prediction_pools(
+                self.conn,
+                run_id,
+                marksix._build_candidate_pools({n: float(n) for n in marksix.ALL_NUMBERS}, main_numbers),
+            )
+            marksix.review_issue(self.conn, issue)
+        hist_before_second = marksix._adaptive_performance_history(self.conn, "26/006")
+        self.assertEqual(len(hist_before_second["main"]["balanced_v1"]), 1)
+        hist_after_both = marksix._adaptive_performance_history(self.conn, "26/007")
+        self.assertEqual(len(hist_after_both["main"]["balanced_v1"]), 2)
+
+    def test_p2_verify_predictions_command(self) -> None:
+        import argparse
+        import contextlib
+
+        self.add_random_draws(25)
+        marksix.run_historical_backtest(self.conn, min_history=20, rebuild=True, progress_every=0)
+        marksix.generate_predictions(self.conn, "26/026")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            marksix.cmd_verify_predictions(
+                argparse.Namespace(db=self.db_path, issue=None, sql_limit=20)
+            )
+        text = output.getvalue()
+        self.assertIn("可复现 8/8", text)
+        self.assertIn("复盘差异 0", text)
+        self.assertIn("基线对比表", text)
+        self.assertIn("约束覆盖", text)
+
+
+class CalibrationC1C4Tests(unittest.TestCase):
+    """Regression coverage for high-priority calibration fixes C1-C4."""
+
+    def test_c1_shared_null_hit_variance(self) -> None:
+        import analyze_adaptive as aa
+        import analyze_coherence as aco
+        import analyze_cold as acd
+        import analyze_common as ac
+        import analyze_hot as ah
+        import analyze_meta as ame
+        import analyze_momentum as am
+
+        self.assertAlmostEqual(ac.NULL_HIT_VARIANCE, marksix.NULL_HIT_VARIANCE, places=15)
+        sample = [1, 2, 3, 4, 5, 6, 2, 3, 4, 5]
+        expected_z = ac.summarize(sample, marksix.RANDOM_MAIN_HITS, marksix.NULL_HIT_VARIANCE)["z"]
+        for mod in (aa, aco, acd, ah, ame, am):
+            _, z = mod.stats(sample)
+            self.assertAlmostEqual(z, float(expected_z), places=12)
+
+    def test_c2_cold_start_gate_matches_production(self) -> None:
+        import analyze_adaptive as aa
+
+        empty = [{} for _ in range(marksix.ADAPTIVE_PERFORMANCE_MIN_REVIEWED)]
+        cold = aa.performance_status(empty, len(empty))
+        self.assertFalse(cold["enabled"])
+        self.assertEqual(cold["reviewed_issues"], 0)
+        self.assertEqual(cold["min_required"], marksix.ADAPTIVE_PERFORMANCE_MIN_REVIEWED)
+        reviewed = [
+            {strategy: 3 for strategy in marksix.ADAPTIVE_EXPERT_IDS}
+            for _ in range(marksix.ADAPTIVE_PERFORMANCE_MIN_REVIEWED)
+        ]
+        ready = aa.performance_status(reviewed, len(reviewed))
+        self.assertTrue(ready["enabled"])
+        self.assertEqual(ready["reviewed_issues"], marksix.ADAPTIVE_PERFORMANCE_MIN_REVIEWED)
+        # At the exact gate, beta must be forced to 1.0 (coherence-only) so
+        # distinct beta values in the grid cannot produce distinct cold-start hits.
+        enabled = aa.performance_enabled_by_issue(reviewed + [reviewed[0]])
+        self.assertFalse(enabled[marksix.ADAPTIVE_PERFORMANCE_MIN_REVIEWED - 1])
+        self.assertTrue(enabled[marksix.ADAPTIVE_PERFORMANCE_MIN_REVIEWED])
+
+    def test_c3_calibration_t_ci_min_n_and_tost(self) -> None:
+        import analyze_adaptive as aa
+        import analyze_common as ac
+
+        self.assertAlmostEqual(ac.student_t_ppf(0.975, 1), 12.7062, places=3)
+        self.assertAlmostEqual(ac.student_t_critical(0.95, 29), 2.0452, places=3)
+        self.assertAlmostEqual(ac.student_t_critical(0.975, 29), 2.3642, places=3)
+        n = aa.CALIBRATION_MIN_N
+        real = [3] * n
+        evaluated = [3] * n
+        report = aa.calibration_report(real, evaluated, issues=[f"26/{i:03d}" for i in range(n)])
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["n_paired"], n)
+        self.assertEqual(report["n_segment"], n)
+        self.assertEqual(len(report["aligned_issues"]), n)
+        self.assertTrue(report["calibrated"])
+
+        short = aa.calibration_report(real[: n - 1], evaluated[: n - 1])
+        self.assertEqual(short["status"], "insufficient")
+        self.assertFalse(short["calibrated"])
+
+        # Small but non-zero systematic bias within ±0.02 tolerance passes TOST.
+        biased_ok = aa.calibration_report(real, [3.01] * n)
+        self.assertTrue(biased_ok["calibrated"])
+        self.assertGreater(biased_ok["ci_low"], -aa.CALIBRATION_TOLERANCE)
+
+        # Bias above tolerance must fail equivalence.
+        biased_bad = aa.calibration_report(real, [3.5] * n)
+        self.assertFalse(biased_bad["calibrated"])
+        self.assertAlmostEqual(biased_bad["ci_low"], 0.5, places=9)
+        self.assertAlmostEqual(biased_bad["ci_high"], 0.5, places=9)
+
+        # Missing real values are dropped from pairing, not treated as zero.
+        partial = aa.calibration_report([None] * 5 + real, [9] * 5 + evaluated)
+        self.assertEqual(partial["n_paired"], n)
+        self.assertEqual(partial["n_segment"], 5 + n)
+        self.assertTrue(partial["calibrated"])
+        self.assertTrue(aa.calibration_ok(report, partial))
+
+    def test_c4_default_train_end_and_split_hint(self) -> None:
+        import analyze_common as ac
+
+        self.assertEqual(ac.default_train_end(821, 200), 572)
+        self.assertEqual(ac.default_train_end(100, 100), 100)
+        self.assertEqual(ac.default_train_end(0, 50), 0)
+        hint = ac.split_problem(821, 200, 821)
+        self.assertIn("OOS size = 0 < 2", hint)
+        self.assertIn("suggest --train <= 819", hint)
+
+
+class CalibrationC5C10Tests(unittest.TestCase):
+    """Regression coverage for remaining calibration issues C5-C10."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.temp_dir.name) / "test_parquet")
+        self.conn = marksix.connect_db(self.db_path)
+        marksix.init_db(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self.temp_dir.cleanup()
+
+    def add_draws(self, start: int, count: int) -> None:
+        records = []
+        for seq in range(start, start + count):
+            numbers = [((seq * 3 + index * 7) % 49) + 1 for index in range(6)]
+            special = (numbers[0] % 49) + 1
+            while special in numbers:
+                special = special % 49 + 1
+            records.append(
+                marksix.DrawRecord(
+                    issue_no=f"26/{seq:03d}",
+                    draw_date=(date(2026, 1, 1) + timedelta(days=seq - 1)).isoformat(),
+                    numbers=sorted(numbers),
+                    special_number=special,
+                )
+            )
+        marksix.sync_from_records(self.conn, records, source="test")
+
+    def test_c6_evaluator_rates_match_production_history(self) -> None:
+        import analyze_adaptive as aa
+
+        self.add_draws(1, 40)
+        marksix.run_historical_backtest(
+            self.conn, min_history=20, rebuild=True, progress_every=0
+        )
+        target_issue = "26/040"
+        history = marksix._adaptive_performance_history(self.conn, target_issue)
+        prod = marksix._adaptive_performance_weights_from_history(
+            history["main"], metric="main"
+        )
+        order, _, _, real_hits, real_rates = aa.load(self.db_path)
+        self.assertEqual(order[-1], target_issue)
+        t = len(order) - 1
+        base_hits = [
+            {s: float(v) for s, v in real_rates.get(issue, {}).items() if s in marksix.ADAPTIVE_EXPERT_IDS}
+            for issue in order
+        ]
+        evaluated = aa.performance_weights_from_prior_hits(
+            base_hits,
+            t,
+            window=int(marksix.ADAPTIVE_PERFORMANCE_WINDOW),
+            decay=float(marksix.ADAPTIVE_PERFORMANCE_DECAY),
+            prior=float(marksix.ADAPTIVE_PRIOR_STRENGTH),
+        )
+        # stored hit_rate is rounded to 4 decimals, so it differs from hit_count/6
+        checked = 0
+        for issue, rates in real_rates.items():
+            for strategy, rate in rates.items():
+                hit_count = real_hits.get(issue, {}).get(strategy)
+                if (strategy in marksix.ADAPTIVE_EXPERT_IDS
+                        and isinstance(hit_count, int) and hit_count % 6 != 0):
+                    self.assertNotAlmostEqual(rate, hit_count / 6.0, places=6)
+                    checked += 1
+        self.assertGreater(checked, 0)
+        for strategy in marksix.ADAPTIVE_EXPERT_IDS:
+            self.assertAlmostEqual(prod[strategy], evaluated[strategy], places=12)
+
+    def test_c8_deterministic_tie_break_and_exact_oos_gate(self) -> None:
+        import analyze_adaptive as aa
+        import analyze_coherence as aco
+        import analyze_common as ac
+
+        keys = ["window", "decay", "prior", "beta"]
+        rows = [
+            {"params": {"window": w, "decay": 0.98, "prior": 50.0, "beta": 0.25}, "train_gain": 0.0}
+            for w in (480, 60, 240, 120)
+        ]
+        ordered = aa.sort_results(rows, keys)
+        self.assertEqual([r["params"]["window"] for r in ordered], [60, 120, 240, 480])
+        self.assertEqual(aa.sort_results(list(reversed(rows)), keys), ordered)
+
+        exact_pair = {
+            "train_n": 30, "oos_n": 30,
+            "train_gain": 1.0, "train_paired_z": 1e9,
+            "oos_gain": 1.0, "oos_paired_z": 1e9,
+            "train_exact": True, "oos_exact": True,
+        }
+        self.assertFalse(aco._passes(exact_pair, 2.73))
+        finite_pair = dict(exact_pair, train_exact=False, oos_exact=False)
+        self.assertTrue(aco._passes(finite_pair, 2.73))
+        info = ac.paired_stats([2.0] * 5, [3.0] * 5)
+        self.assertTrue(info["exact"])
+        self.assertEqual(info["status"], "exact")
+
+    def test_c9_perf_cache_is_bit_identical(self) -> None:
+        import analyze_adaptive as aa
+        import analyze_coherence as aco
+
+        order = [f"26/{i:03d}" for i in range(1, 41)]
+        winning = {issue: {1, 2, 3, 4, 5, 6} for issue in order}
+        rank_maps = [
+            {s: {n: float(n) for n in marksix.ALL_NUMBERS} for s in marksix.ADAPTIVE_EXPERT_IDS}
+            for _ in order
+        ]
+        coherence = [{s: 0.25 for s in marksix.ADAPTIVE_EXPERT_IDS} for _ in order]
+        base_hits = [
+            {s: 0.2 for s in marksix.ADAPTIVE_EXPERT_IDS} for _ in range(35)
+        ] + [{} for _ in range(5)]
+        args = (0.15, 0.05, coherence, order, winning, rank_maps, base_hits, 30)
+        uncached = aco.evaluate(*args)
+        cache = {}
+        cached = aco.evaluate(*args, perf_cache=cache)
+        self.assertEqual(uncached, cached)
+        self.assertEqual(uncached, aco.evaluate(*args, perf_cache=cache))
+        self.assertGreater(len(cache), 0)
+        self.assertTrue(aa.performance_enabled_by_issue(base_hits)[30])
+
+    def test_c5_c10_no_reviewed_skips_grid_and_verdict(self) -> None:
+        import analyze_adaptive as aa
+        import analyze_coherence as aco
+
+        self.add_draws(1, 120)
+        json_path = str(Path(self.temp_dir.name) / "result.json")
+        argv = ["tool", "--db", self.db_path, "--warmup", "80", "--json", json_path]
+        for mod, expect_text in (
+            (aa, "no parameter selection or ADOPT/KEEP conclusion"),
+            (aco, "no structural verdict"),
+        ):
+            out = io.StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(out):
+                mod.main()
+            text = out.getvalue()
+            self.assertIn("calibration unavailable / grid not identifiable", text)
+            self.assertIn(expect_text, text)
+            self.assertNotIn("SELECTED on TRAIN", text)
+            self.assertNotIn("VERDICT: ADOPT", text)
+            payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "unavailable")
+            self.assertFalse(payload["calibration"]["calibrated"])
+            self.assertEqual(payload["verdict"], "SKIPPED")
 
 
 if __name__ == "__main__":

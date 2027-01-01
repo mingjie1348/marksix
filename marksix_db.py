@@ -253,7 +253,8 @@ def _legacy_audit_queries(strict: bool) -> List[str]:
         SELECT 'draw ' || COALESCE(issue_no, '<null>') || ': invalid issue/date/numbers'
         FROM draws
         WHERE issue_no IS NULL
-           OR NOT regexp_matches(issue_no, '^[0-9]{2}/[0-9]{3}$')
+           OR NOT regexp_matches(issue_no, '^([0-9]{2}|[0-9]{4})/[0-9]{3}$')
+           OR try_cast(split_part(issue_no, '/', 2) AS INTEGER) NOT BETWEEN 1 AND 366
            OR draw_date IS NULL
            OR try_cast(draw_date AS DATE) IS NULL
            OR strftime(try_cast(draw_date AS DATE), '%Y-%m-%d') <> draw_date
@@ -275,7 +276,8 @@ def _legacy_audit_queries(strict: bool) -> List[str]:
                || '): invalid issue/strategy/status or metrics'
         FROM prediction_runs
         WHERE issue_no IS NULL
-           OR NOT regexp_matches(issue_no, '^[0-9]{2}/[0-9]{3}$')
+           OR NOT regexp_matches(issue_no, '^([0-9]{2}|[0-9]{4})/[0-9]{3}$')
+           OR try_cast(split_part(issue_no, '/', 2) AS INTEGER) NOT BETWEEN 1 AND 366
            OR strategy IS NULL OR trim(strategy) = ''
            OR status IS NULL OR status NOT IN ('PENDING', 'REVIEWED')
            OR (status = 'PENDING' AND (

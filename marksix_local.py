@@ -6,14 +6,16 @@ import base64
 import csv
 import io
 import json
+import logging
 import math
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
@@ -42,12 +44,38 @@ THIRD_PARTY_MAX_PAGES_DEFAULT = 60
 THIRD_PARTY_URLS_DEFAULT: List[str] = [
     "https://lottolyzer.com/history/hong-kong/mark-six/page/1/per-page/50/summary-view",
 ]
-MINED_CONFIG_KEY = "mined_strategy_config_v2"
+MINED_CONFIG_KEY = "mined_strategy_config_v3"
 MINED_CONFIG_REBUILD_INTERVAL = 50
+# Candidate grid / feature semantics version. Stored mining caches from an
+# older version must not be reused after feature or candidate changes.
+MINED_CANDIDATE_VERSION = 3
+LOGGER = logging.getLogger(__name__)
+# Rank variance for a uniform random permutation of ranks 0..48:
+# (49^2 - 1) / 12 = 200. Ties make the normal approximation slightly
+# conservative; the permutation/paired tests remain the primary evidence.
+RANK_VAR = 200.0
+# Variance of the *mean* rank of the 6 winning numbers, drawn without
+# replacement from the 49 ranks: 200 * (49 - 6) / ((49 - 1) * 6) = 29.8611.
+# Using RANK_VAR here would inflate the standard error by sqrt(6.7) and hide
+# real hot/cold/momentum signals.
+AVG_PICK_RANK_VAR = RANK_VAR * (49.0 - 6.0) / ((49.0 - 1.0) * 6.0)
+# Shared sentinel z for a deterministic nonzero paired difference (zero SE).
+PAIRED_EXACT_Z = 1e9
 # Config selection is validated on consecutive out-of-sample folds before a
 # mined config is allowed to replace the default one.
 MINED_FOLDS = 3
 MINED_SELECTION_Z = 2.73  # same Bonferroni-aligned gate as strategy significance
+# P1-1: mined config must be stable across OOS folds before adoption.
+MINED_MAX_OOS_GAIN_STD = 0.01
+# P1-2: bounded candidate pool for constraint-optimal pick search.
+PICK_TOP_N_CANDIDATES = 20
+# P1-3: adaptive performance weights stay disabled until enough REVIEWED issues.
+ADAPTIVE_PERFORMANCE_MIN_REVIEWED = 30
+# P0-2: the special number has no independent predictive signal.
+SPECIAL_REFERENCE_NOTE = (
+    "特别号无可用预测信号，理论命中 1/49≈2.04%，所列号码仅为按主号评分顺位的参考号"
+)
+SPECIAL_PICK_REASON = "特别号参考号（无预测信号，理论命中1/49≈2.04%）"
 REFRESH_REQUIRED_KEY = "refresh_required_v1"
 SCHEMA_VERSION = 2
 # Freshness detection: Mark Six draws happen roughly every 2-3 days, so a
@@ -62,6 +90,41 @@ FRESHNESS_STATE_KEYS = (
     "freshness_reason",
     "freshness_latest_issue",
 )
+# Calendar-aware freshness (fixes year-end false alarms): the modal gap to the
+# next draw depends on the weekday of the latest draw, measured on the full
+# 2020-2026 history (821 draws, transitions <= 4 days):
+#   Mon->3, Tue->2, Wed->3, Thu->2, Fri->4, Sat->3, Sun->2  (0=Monday)
+FRESHNESS_MODAL_NEXT_GAP_DAYS = {0: 3, 1: 2, 2: 3, 4: 4, 3: 2, 5: 3, 6: 2}
+# Extra slack on top of the modal gap before "draw_overdue" is raised, so a
+# single rescheduled draw or a one-day source lag does not fire the alarm.
+FRESHNESS_CALENDAR_GRACE_DAYS = 2.0
+# Season break: the final draw of a year falls between Dec 28 and 31 and the
+# next season starts in early January, so draws from Dec 20 onward are due by
+# Jan 10 of the following year instead of the weekly pattern.
+FRESHNESS_YEAR_END_START = (12, 20)
+FRESHNESS_NEW_SEASON_DUE_MONTH = 1
+FRESHNESS_NEW_SEASON_DUE_DAY = 10
+
+
+def _freshness_due_dates(draw_dt: datetime, max_draw_age_days: float) -> Tuple[datetime, str]:
+    """Return (overdue deadline, expected next draw date) for the latest draw.
+
+    The deadline never fires earlier than the legacy fixed
+    ``max_draw_age_days`` floor, and is extended across the year-end season
+    break.
+    """
+    floor_due = draw_dt + timedelta(days=max(float(max_draw_age_days), 0.0))
+    if (draw_dt.month, draw_dt.day) >= FRESHNESS_YEAR_END_START:
+        season_due = datetime(
+            draw_dt.year + 1,
+            FRESHNESS_NEW_SEASON_DUE_MONTH,
+            FRESHNESS_NEW_SEASON_DUE_DAY,
+            tzinfo=draw_dt.tzinfo,
+        )
+        return max(floor_due, season_due), season_due.date().isoformat()
+    gap = FRESHNESS_MODAL_NEXT_GAP_DAYS.get(draw_dt.weekday(), 3)
+    next_expected = draw_dt + timedelta(days=gap)
+    return max(floor_due, next_expected + timedelta(days=FRESHNESS_CALENDAR_GRACE_DAYS)), next_expected.date().isoformat()
 ALL_NUMBERS = list(range(1, 50))
 ADAPTIVE_STRATEGY_ID = "coherence_adaptive_v3"
 ADAPTIVE_ENSEMBLE_STRATEGY_ID = "ensemble_v3"
@@ -91,6 +154,65 @@ STRATEGY_IDS = [
     ADAPTIVE_STRATEGY_ID,
     ADAPTIVE_ENSEMBLE_STRATEGY_ID,
 ]
+ENSEMBLE_MEMBER_IDS = (
+    "balanced_v1",
+    "hot_v1",
+    "cold_rebound_v1",
+    "momentum_v1",
+    "pattern_mined_v1",
+)
+
+
+SCORING_CONFIG_KEYS = ("window", "w_freq", "w_omit", "w_mom", "w_pair", "w_zone")
+
+
+def _config_signature(config: Optional[Dict[str, float]]) -> Tuple[Tuple[str, float], ...]:
+    """Canonical hashable signature of scoring weights (P0-1 dedup)."""
+    cfg = config or {}
+    return tuple(
+        (key, float(cfg.get(key, 0.0)))
+        for key in SCORING_CONFIG_KEYS
+    )
+
+
+def mined_config_is_default(config: Optional[Dict[str, float]]) -> bool:
+    """True when mining produced no distinct config (not adopted or identical)."""
+    return _config_signature(config) == _config_signature(_default_mined_config())
+
+
+def effective_ensemble_member_ids(mined_cfg: Optional[Dict[str, float]] = None) -> List[str]:
+    """P0-1: deduplicate ENSEMBLE_MEMBER_IDS by config hash, keeping first occurrence."""
+    seen: set = set()
+    members: List[str] = []
+    for sid in ENSEMBLE_MEMBER_IDS:
+        cfg = (
+            (mined_cfg or _default_mined_config())
+            if sid == "pattern_mined_v1"
+            else dict(STRATEGY_SPECS[sid].config or {})
+        )
+        signature = _config_signature(cfg)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        members.append(sid)
+    return members
+
+
+def strategy_display_label(
+    strategy: str,
+    mining_diag: Optional[Dict[str, object]] = None,
+    adaptive_status: Optional[Dict[str, object]] = None,
+) -> str:
+    """P0-1/P1-1/P1-3: truthful labels for non-adopted mining and adaptive cold start."""
+    if strategy == "pattern_mined_v1" and mining_diag is not None and not mining_diag.get("adopted", False):
+        return "规律挖掘（默认配置，挖掘未采纳）"
+    if strategy in (ADAPTIVE_STRATEGY_ID, ADAPTIVE_ENSEMBLE_STRATEGY_ID) and adaptive_status is not None:
+        if not adaptive_status.get("enabled", False):
+            return {
+                ADAPTIVE_STRATEGY_ID: "一致性集成（性能权重未启用）",
+                ADAPTIVE_ENSEMBLE_STRATEGY_ID: "一致性元集成（性能权重未启用）",
+            }[strategy]
+    return STRATEGY_LABELS.get(strategy, strategy)
 
 
 @dataclass
@@ -114,9 +236,16 @@ def validate_draw_record(record: DrawRecord) -> None:
         raise ValueError(f"Invalid draw date for {record.issue_no}: {record.draw_date}") from exc
     if len(record.numbers) != 6 or len(set(record.numbers)) != 6:
         raise ValueError(f"{record.issue_no} must contain 6 unique main numbers")
-    if any(not isinstance(n, int) or not (1 <= n <= 49) for n in record.numbers):
+    if any(
+        not isinstance(n, int) or isinstance(n, bool) or not (1 <= n <= 49)
+        for n in record.numbers
+    ):
         raise ValueError(f"{record.issue_no} contains a main number outside 1-49")
-    if not isinstance(record.special_number, int) or not (1 <= record.special_number <= 49):
+    if (
+        not isinstance(record.special_number, int)
+        or isinstance(record.special_number, bool)
+        or not (1 <= record.special_number <= 49)
+    ):
         raise ValueError(f"{record.issue_no} has an invalid special number")
     if record.special_number in record.numbers:
         raise ValueError(f"{record.issue_no} special number duplicates a main number")
@@ -276,7 +405,9 @@ def assess_freshness(
 
     Pure read: never mutates the database, so every page render and monitor
     tick sees the real current state. Two independent signals are checked:
-      * newest draw older than ``max_draw_age_days`` -> data is behind;
+      * newest draw past its calendar-based deadline (modal next-draw gap by
+        weekday + grace, extended to Jan 10 across the year-end season break;
+        never earlier than ``max_draw_age_days``) -> data is behind;
       * last sync/check older than ``max_check_age_seconds`` -> the automatic
         freshness loop is no longer running.
     """
@@ -293,6 +424,8 @@ def assess_freshness(
     latest_draw_date = str(latest["draw_date"]) if latest else ""
     draw_dt: Optional[datetime] = None
     draw_age_days: Optional[float] = None
+    expected_next_draw_date = ""
+    overdue_due_date = ""
     if latest_draw_date:
         normalized = _parse_date(latest_draw_date)
         if normalized:
@@ -305,7 +438,9 @@ def assess_freshness(
         reasons.append("invalid_draw_date")
     else:
         draw_age_days = max(0.0, (reference - draw_dt).total_seconds() / 86400.0)
-        if draw_age_days > max_draw_age_days:
+        due_dt, expected_next_draw_date = _freshness_due_dates(draw_dt, max_draw_age_days)
+        overdue_due_date = due_dt.date().isoformat()
+        if reference > due_dt:
             status = "stale"
             reasons.append("draw_overdue")
 
@@ -335,6 +470,8 @@ def assess_freshness(
         "latest_issue": latest_issue,
         "latest_draw_date": latest_draw_date,
         "draw_age_days": draw_age_days,
+        "expected_next_draw_date": expected_next_draw_date,
+        "overdue_due_date": overdue_due_date,
         "checked_at": checked_at,
         "check_age_seconds": check_age_seconds,
         "sync_at": str(state.get("last_sync_at") or ""),
@@ -364,6 +501,28 @@ def get_freshness_state(conn: sqlite3.Connection) -> Dict[str, str]:
         for key in FRESHNESS_STATE_KEYS
         if (value := get_model_state(conn, key)) is not None
     }
+
+
+def cmd_audit_issues(args: argparse.Namespace) -> None:
+    if not database_exists(args.db):
+        raise FileNotFoundError(f"Parquet database not found: {args.db}")
+    conn = connect_db(args.db)
+    try:
+        init_db(conn)
+        report: Dict[str, object] = audit_issue_continuity(conn)
+        report["sql_audit"] = audit_legacy_tables(conn, strict=True, limit=int(args.sql_limit))
+        if args.probe_sources:
+            report["source_probes"] = probe_data_sources()
+    finally:
+        conn.close()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    anomalies = report.get("anomalies") or []
+    sql_issues = report.get("sql_audit") or []
+    if anomalies or sql_issues:
+        raise RuntimeError(
+            f"Issue audit failed: {len(anomalies)} continuity anomalies, "
+            f"{len(sql_issues)} SQL audit issues"
+        )
 
 
 def cmd_freshness(args: argparse.Namespace) -> None:
@@ -565,7 +724,12 @@ def parse_official_json(payload: object) -> List[DrawRecord]:
         special = _extract_special_number(row)
         if not issue_no or not draw_date or len(numbers) != 6 or special is None:
             continue
-        out.append(DrawRecord(issue_no=issue_no, draw_date=draw_date, numbers=numbers, special_number=special))
+        record = DrawRecord(issue_no=issue_no, draw_date=draw_date, numbers=numbers, special_number=special)
+        try:
+            validate_draw_record(record)
+        except ValueError:
+            continue
+        out.append(record)
 
     dedup: Dict[str, DrawRecord] = {}
     for r in out:
@@ -768,7 +932,12 @@ def parse_lottolyzer_html(raw_html: str) -> List[DrawRecord]:
         extra = _to_int(m.group("extra").strip())
         if not draw_date or len(numbers) != 6 or extra is None:
             continue
-        out.append(DrawRecord(issue_no=issue_no, draw_date=draw_date, numbers=numbers, special_number=extra))
+        record = DrawRecord(issue_no=issue_no, draw_date=draw_date, numbers=numbers, special_number=extra)
+        try:
+            validate_draw_record(record)
+        except ValueError:
+            continue
+        out.append(record)
 
     dedup: Dict[str, DrawRecord] = {}
     for r in out:
@@ -917,8 +1086,28 @@ def fetch_online_records_with_multi_fallback(
     third_party_max_pages: int = THIRD_PARTY_MAX_PAGES_DEFAULT,
     marksix6_url: str = MARKSIX6_URL_DEFAULT,
     lottery_hk_url: str = LOTTERY_HK_URL_DEFAULT,
+    github_dataset_url: str = GITHUB_DATASET_API_DEFAULT,
+    prefer_full_history: bool = False,
 ) -> Tuple[List[DrawRecord], str, str]:
     errors: List[str] = []
+
+    def github_fallback() -> Tuple[List[DrawRecord], str, str]:
+        if not github_dataset_url.strip():
+            raise RuntimeError("github dataset disabled")
+        records = fetch_github_dataset_records(github_dataset_url)
+        if not records:
+            raise RuntimeError("github dataset parsed 0 records")
+        return records, "github_dataset_api", github_dataset_url
+
+    # Empty-database bootstrap wants the widest history available. Current-year
+    # sources (lottery.hk 137 rows) would silently cap history, so try the
+    # public full-history dataset first unless the caller opts out.
+    if prefer_full_history:
+        try:
+            return github_fallback()
+        except Exception as exc:
+            errors.append(f"github dataset failed: {exc}")
+
     if official_url.strip():
         try:
             records = fetch_records_from_url(official_url, "official source", third_party_max_pages=third_party_max_pages)
@@ -949,6 +1138,12 @@ def fetch_online_records_with_multi_fallback(
             return records, "marksix6_api", marksix6_url
         except Exception as exc:
             errors.append(f"marksix6 failed: {exc}")
+
+    if not prefer_full_history:
+        try:
+            return github_fallback()
+        except Exception as exc:
+            errors.append(f"github dataset failed: {exc}")
 
     raise RuntimeError(" | ".join(errors) if errors else "No online source configured.")
 
@@ -1067,6 +1262,16 @@ def upsert_draw(conn: sqlite3.Connection, record: DrawRecord, source: str) -> st
 
 def sync_from_records(conn: sqlite3.Connection, records: List[DrawRecord], source: str) -> Tuple[int, int, int]:
     if records:
+        date_counts: Dict[str, int] = {}
+        for r in records:
+            if r.draw_date:
+                date_counts[r.draw_date] = date_counts.get(r.draw_date, 0) + 1
+        dup_dates = sorted(date for date, count in date_counts.items() if count > 1)
+        if dup_dates:
+            print(
+                f"Warning: {source} contains duplicate draw dates "
+                f"({len(dup_dates)}): {', '.join(dup_dates[:10])}"
+            )
         latest_existing = conn.execute(
             "SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
         ).fetchone()
@@ -1095,12 +1300,186 @@ def has_any_draw(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def audit_issue_continuity(conn: sqlite3.Connection) -> Dict[str, object]:
+    """Full-dataset issue integrity audit (format/order/continuity/quality).
+
+    Read-only. Complements ``audit_legacy_tables`` (SQL row invariants) with
+    sequence-level checks that are awkward in pure SQL: per-year continuity,
+    issue/date ordering, year-prefix vs draw-date consistency, duplicate draw
+    dates and canonical number order. Returns a JSON-ready report; a healthy
+    database yields an empty ``anomalies`` list.
+    """
+    rows = conn.execute(
+        "SELECT issue_no, draw_date, numbers_json, special_number FROM draws "
+        "ORDER BY draw_date ASC, issue_no ASC"
+    ).fetchall()
+    anomalies: List[str] = []
+    issue_counts: Dict[str, int] = {}
+    date_map: Dict[str, List[str]] = {}
+    by_year: Dict[str, List[int]] = {}
+    prev_key: Optional[int] = None
+    prev_date = ""
+    invalid_format = 0
+    order_violations = 0
+    date_order_violations = 0
+    year_mismatches = 0
+    invalid_numbers = 0
+    non_canonical_order = 0
+    first_issue = ""
+    last_issue = ""
+    for row in rows:
+        issue = str(row["issue_no"])
+        date_text = str(row["draw_date"] or "")
+        if not first_issue:
+            first_issue = issue
+        last_issue = issue
+        parsed = parse_issue(issue)
+        if parsed is None:
+            invalid_format += 1
+            anomalies.append(f"{issue}: invalid issue format")
+            continue
+        year_s, seq, _ = parsed
+        by_year.setdefault(year_s, []).append(seq)
+        issue_counts[issue] = issue_counts.get(issue, 0) + 1
+        if date_text:
+            date_map.setdefault(date_text, []).append(issue)
+            date_year = date_text[:4]
+            if len(year_s) == 2 and date_year.isdigit() and int(date_year) % 100 != int(year_s):
+                year_mismatches += 1
+                anomalies.append(f"{issue}: year prefix {year_s} mismatches draw date {date_text}")
+        key = issue_sort_key(issue)
+        if key is not None:
+            if prev_key is not None and key <= prev_key:
+                order_violations += 1
+                anomalies.append(f"{issue}: issue order violation (previous sort key {prev_key})")
+            prev_key = key
+        if prev_date and date_text and date_text < prev_date:
+            date_order_violations += 1
+            anomalies.append(f"{issue}: draw date {date_text} earlier than previous {prev_date}")
+        if date_text:
+            prev_date = date_text
+        try:
+            numbers = [int(x) for x in json.loads(row["numbers_json"])]
+            special = int(row["special_number"])
+        except (TypeError, ValueError):
+            numbers, special = [], 0
+        if (
+            len(numbers) != 6
+            or len(set(numbers)) != 6
+            or any(not (1 <= n <= 49) for n in numbers)
+            or not (1 <= special <= 49)
+            or special in numbers
+        ):
+            invalid_numbers += 1
+            anomalies.append(f"{issue}: invalid numbers/special")
+        elif numbers != sorted(numbers):
+            non_canonical_order += 1
+    dup_issues = sorted(issue for issue, count in issue_counts.items() if count > 1)
+    for issue in dup_issues:
+        anomalies.append(f"{issue}: duplicate issue ({issue_counts[issue]} rows)")
+    dup_dates = {date: issues for date, issues in sorted(date_map.items()) if len(issues) > 1}
+    for date, issues in dup_dates.items():
+        anomalies.append(f"{date}: duplicate draw date ({', '.join(issues)})")
+    missing_by_year: Dict[str, List[int]] = {}
+    for year in sorted(by_year):
+        seqs = sorted(by_year[year])
+        present = set(seqs)
+        missing = [seq for seq in range(1, max(seqs) + 1) if seq not in present]
+        if missing:
+            missing_by_year[year] = missing
+        for seq in missing:
+            anomalies.append(f"{year}/{seq:03d}: missing issue")
+    return {
+        "total": len(rows),
+        "first_issue": first_issue,
+        "last_issue": last_issue,
+        "anomalies": anomalies,
+        "stats": {
+            "invalid_issue_format": invalid_format,
+            "duplicate_issues": dup_issues,
+            "duplicate_draw_dates": dup_dates,
+            "missing_issues_by_year": missing_by_year,
+            "issue_order_violations": order_violations,
+            "date_order_violations": date_order_violations,
+            "year_prefix_mismatches": year_mismatches,
+            "invalid_number_records": invalid_numbers,
+            "non_canonical_number_order": non_canonical_order,
+        },
+    }
+
+
+def probe_data_sources(
+    *,
+    official_url: str = OFFICIAL_URL_DEFAULT,
+    third_party_urls: Sequence[str] = THIRD_PARTY_URLS_DEFAULT,
+    third_party_max_pages: int = THIRD_PARTY_MAX_PAGES_DEFAULT,
+    marksix6_url: str = MARKSIX6_URL_DEFAULT,
+    lottery_hk_url: str = LOTTERY_HK_URL_DEFAULT,
+    github_dataset_url: str = GITHUB_DATASET_API_DEFAULT,
+) -> List[Dict[str, object]]:
+    """Health-check every configured remote source (availability + coverage).
+
+    Network-facing helper for ``audit-issues --probe-sources`` and external
+    monitoring; never raises, failed sources are reported with their error.
+    """
+    probes: List[Dict[str, object]] = []
+
+    def probe(name: str, url: str, fetch) -> None:
+        entry: Dict[str, object] = {"source": name, "url": url}
+        try:
+            records = fetch()
+            entry.update(
+                {
+                    "status": "ok",
+                    "count": len(records),
+                    "first": records[0].issue_no if records else "",
+                    "first_draw_date": records[0].draw_date if records else "",
+                    "last": records[-1].issue_no if records else "",
+                    "last_draw_date": records[-1].draw_date if records else "",
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - probing must not raise
+            entry.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"})
+        probes.append(entry)
+
+    if github_dataset_url.strip():
+        probe(
+            "github_dataset_api",
+            github_dataset_url,
+            lambda: fetch_github_dataset_records(github_dataset_url),
+        )
+    if lottery_hk_url.strip():
+        probe("lottery_hk_api", lottery_hk_url, lambda: fetch_lottery_hk_records(lottery_hk_url))
+    if marksix6_url.strip():
+        probe("marksix6_api", marksix6_url, lambda: fetch_marksix6_records(marksix6_url))
+    if official_url.strip():
+        probe(
+            "official_api",
+            official_url,
+            lambda: fetch_records_from_url(
+                official_url, "official source", third_party_max_pages=third_party_max_pages
+            ),
+        )
+    for idx, url in enumerate(third_party_urls):
+        if url.strip():
+            probe(
+                f"third_party_api_{idx + 1}",
+                url,
+                lambda url=url, idx=idx: fetch_records_from_url(
+                    url, f"third-party source #{idx + 1}", third_party_max_pages=third_party_max_pages
+                ),
+            )
+    return probes
+
+
 def parse_issue(issue_no: str) -> Optional[Tuple[str, int, int]]:
     parts = issue_no.split("/")
     if len(parts) != 2:
         return None
     year_s, seq_s = parts
     if not (year_s.isdigit() and seq_s.isdigit()):
+        return None
+    if len(year_s) not in (2, 4) or len(seq_s) != 3:
         return None
     seq = int(seq_s)
     if not (1 <= seq <= 366):
@@ -1212,6 +1591,7 @@ def _freq_map(draws: List[List[int]]) -> Dict[int, float]:
 
 
 def _omission_map(draws: List[List[int]]) -> Dict[int, float]:
+    """Omission count per number. ``draws[0]`` is the most recent draw."""
     omission = {n: float(len(draws) + 1) for n in ALL_NUMBERS}
     for i, draw in enumerate(draws):
         for n in draw:
@@ -1220,6 +1600,7 @@ def _omission_map(draws: List[List[int]]) -> Dict[int, float]:
 
 
 def _momentum_map(draws: List[List[int]]) -> Dict[int, float]:
+    """Recency-weighted appearance score. ``draws[0]`` is the most recent draw."""
     m = {n: 0.0 for n in ALL_NUMBERS}
     for i, draw in enumerate(draws):
         w = 1.0 / (1.0 + i)
@@ -1229,22 +1610,43 @@ def _momentum_map(draws: List[List[int]]) -> Dict[int, float]:
 
 
 def _pair_affinity_map(draws: List[List[int]], window: int = 200) -> Dict[int, float]:
-    pair_count: Dict[Tuple[int, int], int] = {}
-    for draw in draws[:window]:
-        s = sorted(draw)
-        for i in range(len(s)):
-            for j in range(i + 1, len(s)):
-                key = (s[i], s[j])
-                pair_count[key] = pair_count.get(key, 0) + 1
+    """Co-occurrence affinity with the most recent draw, independent of frequency.
 
-    social = {n: 0.0 for n in ALL_NUMBERS}
-    for (a, b), c in pair_count.items():
-        social[a] += float(c)
-        social[b] += float(c)
-    return social
+    For each number n this measures how often n appears alongside numbers from
+    the latest draw (``draws[0]``), as a smoothed lift over the expected overlap
+    given the window. Dividing by n's own appearance count removes the pure
+    frequency component, so the signal is not collinear with ``frequency``.
+    ``draws[0]`` must be the most recent draw.
+    """
+    w = draws[:window]
+    if len(w) < 2:
+        return {n: 0.0 for n in ALL_NUMBERS}
+    recent = set(w[0])
+    if not recent:
+        return {n: 0.0 for n in ALL_NUMBERS}
+    expected = 5.0 * len(recent) / 48.0
+    appearances = {n: 0 for n in ALL_NUMBERS}
+    co = {n: 0.0 for n in ALL_NUMBERS}
+    for draw in w[1:]:
+        s = set(draw)
+        overlap = float(len(s & recent))
+        for n in s:
+            appearances[n] += 1
+            co[n] += overlap - (1.0 if n in recent else 0.0)
+    smooth = 5.0
+    return {
+        n: ((co[n] + smooth * expected) / (appearances[n] + smooth)) / expected
+        for n in ALL_NUMBERS
+    }
 
 
-def _zone_heat_map(draws: List[List[int]], window: int = 80) -> Dict[int, float]:
+def _zone_cold_map(draws: List[List[int]], window: int = 80) -> Dict[int, float]:
+    """Zone coldness map: positive values mean fewer appearances in the window.
+
+    ``draws[0]`` is the most recent draw. The business semantics are deliberately
+    "cold zone" (positive ``w_zone`` tilts toward under-represented zones), not
+    "heat"; keep the sign explicit when tuning configs.
+    """
     zone_counts = [0.0] * 5
     w = draws[:window]
     if not w:
@@ -1258,51 +1660,193 @@ def _zone_heat_map(draws: List[List[int]], window: int = 80) -> Dict[int, float]
     return {n: zone_score[min(4, (n - 1) // 10)] for n in ALL_NUMBERS}
 
 
-def _pick_top_six(scores: Dict[int, float], reason: str) -> List[Tuple[int, int, float, str]]:
-    ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-    picked: List[Tuple[int, float]] = []
-    for n, s in ranked:
-        if len(picked) == 6:
-            break
-        proposal = [pn for pn, _ in picked] + [n]
-        odd_count = sum(1 for x in proposal if x % 2 == 1)
-        if len(proposal) >= 4 and (odd_count == 0 or odd_count == len(proposal)):
-            continue
-        zone_counts: Dict[int, int] = {}
-        for x in proposal:
-            z = min(4, (x - 1) // 10)
-            zone_counts[z] = zone_counts.get(z, 0) + 1
-        if any(c >= 4 for c in zone_counts.values()):
-            continue
-        picked.append((n, s))
-    while len(picked) < 6:
-        for n, s in ranked:
-            if n not in [pn for pn, _ in picked]:
-                picked.append((n, s))
-                break
+# Backwards-compatible alias for callers that still use the old name. The
+# returned values are zone *coldness* scores (see _zone_cold_map).
+_zone_heat_map = _zone_cold_map
 
-    # Sum range adjustment: keep typical sum around history center.
-    target_low, target_high = 95, 205
-    top6 = [n for n, _ in picked[:6]]
-    total = sum(top6)
-    if not (target_low <= total <= target_high):
-        for i in range(5, -1, -1):
-            replaced = False
-            for alt_n, alt_s in ranked:
-                if alt_n in top6:
-                    continue
+
+def _odd_even_ok(numbers: Sequence[int]) -> bool:
+    odd_count = sum(1 for x in numbers if x % 2 == 1)
+    return not (len(numbers) >= 4 and (odd_count == 0 or odd_count == len(numbers)))
+
+
+def _zone_limit_ok(numbers: Sequence[int]) -> bool:
+    zone_counts: Dict[int, int] = {}
+    for x in numbers:
+        z = min(4, (x - 1) // 10)
+        zone_counts[z] = zone_counts.get(z, 0) + 1
+    return not any(c >= 4 for c in zone_counts.values())
+
+
+def _satisfies_constraints(numbers: Sequence[int]) -> bool:
+    """Full pick validity: 6 unique numbers, parity, zone and sum range."""
+    if len(numbers) != 6 or len(set(numbers)) != 6:
+        return False
+    if not _odd_even_ok(numbers) or not _zone_limit_ok(numbers):
+        return False
+    return 95 <= sum(numbers) <= 205
+
+
+def _pick_top_six(
+    scores: Dict[int, float],
+    reason: str,
+    diagnostics: Optional[Dict[str, object]] = None,
+) -> List[Tuple[int, int, float, str]]:
+    """Pick six numbers under parity, zone and sum constraints.
+
+    Score order follows score descending. If the sum leaves [95, 205], search
+    the bounded top-N candidate pool for the highest-total feasible combination
+    and compare with the legacy single/double replacement so the chosen feasible
+    set is never worse than the previous implementation. ``diagnostics`` records
+    ``constraint_score_loss`` (unconstrained top-6 total minus the chosen total).
+    """
+    if len(scores) < 6:
+        raise ValueError(f"_pick_top_six requires at least 6 scored numbers, got {len(scores)}")
+    ranked = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
+    unconstrained_total = sum(s for _, s in ranked[:6])
+
+    picked: List[Tuple[int, float]] = []
+
+    def backtrack(start: int) -> bool:
+        if len(picked) == 6:
+            return True
+        for idx in range(start, len(ranked)):
+            n, s = ranked[idx]
+            proposal = [pn for pn, _ in picked] + [n]
+            if not _odd_even_ok(proposal) or not _zone_limit_ok(proposal):
+                continue
+            picked.append((n, s))
+            if backtrack(idx + 1):
+                return True
+            picked.pop()
+        return False
+
+    if not backtrack(0):
+        # Constraint-feasible sets always exist for 1..49; this is a defensive
+        # guard for non-standard score maps.
+        raise ValueError("Unable to select 6 numbers satisfying parity/zone constraints")
+
+    # Sum range adjustment: bounded optimal search over the top-N candidates,
+    # with the legacy replacement kept as a guaranteed lower bound.
+    top6 = [n for n, _ in picked]
+    if not (95 <= sum(top6) <= 205):
+        score_by_num = dict(scores)
+        picked_set = set(top6)
+        alternatives = [n for n, _ in ranked if n not in picked_set]
+        replacement: Optional[Dict[int, int]] = None
+        # Single replacement, trying lowest-score slots first.
+        for i in sorted(range(6), key=lambda idx: (score_by_num[top6[idx]], top6[idx])):
+            for alt_n in alternatives:
                 candidate = list(top6)
                 candidate[i] = alt_n
-                csum = sum(candidate)
-                if target_low <= csum <= target_high:
-                    picked[i] = (alt_n, alt_s)
-                    top6 = candidate
-                    replaced = True
+                if _satisfies_constraints(candidate):
+                    replacement = {i: alt_n}
                     break
-            if replaced:
+            if replacement:
                 break
+        # Double replacement if a single swap cannot satisfy all constraints.
+        if replacement is None:
+            slots = sorted(range(6), key=lambda idx: (score_by_num[top6[idx]], top6[idx]))
+            for a_idx in range(len(slots)):
+                for b_idx in range(a_idx + 1, len(slots)):
+                    i, j = slots[a_idx], slots[b_idx]
+                    for alt_a in alternatives:
+                        for alt_b in alternatives:
+                            if alt_a == alt_b:
+                                continue
+                            candidate = list(top6)
+                            candidate[i] = alt_a
+                            candidate[j] = alt_b
+                            if _satisfies_constraints(candidate):
+                                replacement = {i: alt_a, j: alt_b}
+                                break
+                        if replacement:
+                            break
+                    if replacement:
+                        break
+                if replacement:
+                    break
+        legacy_picked = list(picked)
+        if replacement:
+            for slot, alt_n in replacement.items():
+                legacy_picked[slot] = (alt_n, score_by_num[alt_n])
+        else:
+            LOGGER.warning(
+                "Sum-range adjustment failed without breaking parity/zone constraints (sum=%d)",
+                sum(top6),
+            )
+        legacy_total = sum(s for _, s in legacy_picked)
 
-    return [(n, idx + 1, s, f"{reason} score={s:.4f}") for idx, (n, s) in enumerate(picked)]
+        pool = ranked[:PICK_TOP_N_CANDIDATES]
+        n_pool = len(pool)
+        prefix_score = [0.0]
+        for _, score in pool:
+            prefix_score.append(prefix_score[-1] + score)
+        # Tight bounds for pruning: achievable score and min/max number sum.
+        min_sum = [[math.inf] * 7 for _ in range(n_pool + 1)]
+        max_sum = [[-math.inf] * 7 for _ in range(n_pool + 1)]
+        for start in range(n_pool):
+            suffix = sorted(n for n, _ in pool[start:])
+            for k in range(1, min(6, n_pool - start) + 1):
+                min_sum[start][k] = sum(suffix[:k])
+                max_sum[start][k] = sum(suffix[-k:])
+        best_total = -math.inf
+        best_key: Optional[Tuple[int, ...]] = None
+        best_combo: Optional[List[Tuple[int, float]]] = None
+
+        def search(
+            start: int,
+            chosen: List[Tuple[int, float]],
+            score_sum: float,
+            num_sum: int,
+            odd_count: int,
+            zones: List[int],
+        ) -> None:
+            nonlocal best_total, best_key, best_combo
+            remaining = 6 - len(chosen)
+            if remaining == 0:
+                if 95 <= num_sum <= 205 and 2 <= odd_count <= 4 and max(zones) < 4:
+                    key = tuple(sorted(n for n, _ in chosen))
+                    if score_sum > best_total + 1e-12 or (
+                        abs(score_sum - best_total) <= 1e-12
+                        and (best_key is None or key < best_key)
+                    ):
+                        best_total = score_sum
+                        best_key = key
+                        best_combo = list(chosen)
+                return
+            if start + remaining > n_pool:
+                return
+            score_bound = prefix_score[start + remaining] - prefix_score[start]
+            if best_combo is not None and score_sum + score_bound <= best_total + 1e-12:
+                return
+            if num_sum + min_sum[start][remaining] > 205 or num_sum + max_sum[start][remaining] < 95:
+                return
+            for idx in range(start, n_pool - remaining + 1):
+                n, s = pool[idx]
+                zone = min(4, (n - 1) // 10)
+                chosen.append((n, s))
+                zones[zone] += 1
+                search(idx + 1, chosen, score_sum + s, num_sum + n, odd_count + (n & 1), zones)
+                zones[zone] -= 1
+                chosen.pop()
+
+        search(0, [], 0.0, 0, 0, [0, 0, 0, 0, 0])
+        picked = best_combo if best_combo is not None and best_total >= legacy_total - 1e-12 else legacy_picked
+
+    loss = max(0.0, unconstrained_total - sum(s for _, s in picked))
+    if diagnostics is not None:
+        diagnostics["constraint_score_loss"] = round(loss, 8)
+        diagnostics["constraint_adjusted"] = loss > 1e-12
+        diagnostics["constraint_search_pool"] = PICK_TOP_N_CANDIDATES
+
+    # Final ordering is score-descending so rank reflects the actual score map.
+    final = sorted(picked, key=lambda item: (-item[1], item[0]))[:6]
+    suffix = f" 约束损失={loss:.4f}" if loss > 1e-12 else ""
+    return [
+        (n, idx + 1, s, f"{reason} score={s:.4f}{suffix}")
+        for idx, (n, s) in enumerate(final)
+    ]
 
 
 def _default_mined_config() -> Dict[str, float]:
@@ -1315,6 +1859,62 @@ def _default_mined_config() -> Dict[str, float]:
         "w_zone": 0.05,
         "special_bonus": 0.0,
     }
+
+
+@dataclass(frozen=True)
+class StrategySpec:
+    """Single source of truth for a strategy's routing and base config."""
+
+    id: str
+    kind: str  # weighted | ensemble | adaptive | adaptive_ensemble
+    config: Optional[Dict[str, float]] = None
+    uses_mined: bool = False
+    uses_adaptive: bool = False
+
+    @property
+    def label(self) -> str:
+        return STRATEGY_LABELS.get(self.id, self.id)
+
+
+# Base strategy configs live only here; ensembles, diagnostics and validation
+# scripts derive their member configs from this registry.
+_BASE_STRATEGY_CONFIGS: Dict[str, Dict[str, float]] = {
+    "balanced_v1": {
+        "window": 80.0,
+        "w_freq": 0.40,
+        "w_omit": 0.30,
+        "w_mom": 0.20,
+        "w_pair": 0.05,
+        "w_zone": 0.05,
+    },
+    "hot_v1": {"window": 80.0, "w_freq": 0.8, "w_omit": 0.0, "w_mom": 0.2},
+    "cold_rebound_v1": {"window": 80.0, "w_freq": 0.0, "w_omit": 0.7, "w_mom": 0.3},
+    "momentum_v1": {"window": 80.0, "w_freq": 0.1, "w_omit": 0.0, "w_mom": 0.9},
+}
+STRATEGY_SPECS: Dict[str, StrategySpec] = {
+    "balanced_v1": StrategySpec("balanced_v1", "weighted", dict(_BASE_STRATEGY_CONFIGS["balanced_v1"])),
+    "hot_v1": StrategySpec("hot_v1", "weighted", dict(_BASE_STRATEGY_CONFIGS["hot_v1"])),
+    "cold_rebound_v1": StrategySpec(
+        "cold_rebound_v1", "weighted", dict(_BASE_STRATEGY_CONFIGS["cold_rebound_v1"])
+    ),
+    "momentum_v1": StrategySpec("momentum_v1", "weighted", dict(_BASE_STRATEGY_CONFIGS["momentum_v1"])),
+    "ensemble_v2": StrategySpec("ensemble_v2", "ensemble", uses_mined=True),
+    "pattern_mined_v1": StrategySpec("pattern_mined_v1", "weighted", uses_mined=True),
+    ADAPTIVE_STRATEGY_ID: StrategySpec(ADAPTIVE_STRATEGY_ID, "adaptive", uses_adaptive=True),
+    ADAPTIVE_ENSEMBLE_STRATEGY_ID: StrategySpec(
+        ADAPTIVE_ENSEMBLE_STRATEGY_ID,
+        "adaptive_ensemble",
+        uses_mined=True,
+        uses_adaptive=True,
+    ),
+}
+
+
+def get_strategy_spec(strategy: str) -> StrategySpec:
+    try:
+        return STRATEGY_SPECS[strategy]
+    except KeyError as exc:
+        raise ValueError(f"Unknown strategy: {strategy}") from exc
 
 
 def _candidate_mined_configs() -> List[Dict[str, float]]:
@@ -1359,18 +1959,40 @@ def _candidate_mined_configs() -> List[Dict[str, float]]:
     return out
 
 
-def _apply_weight_config(
+def _compute_feature_maps(
     draws: List[List[int]],
-    config: Dict[str, float],
-    reason: str,
-) -> Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]:
-    window_size = int(config.get("window", 80))
+    window_size: int,
+) -> Dict[str, Dict[int, float]]:
+    """Compute normalized feature maps for one window size.
+
+    Data contract: ``draws`` must be ordered newest-first (``draws[0]`` is the
+    most recent draw before the target issue).
+    """
     window = draws[: max(20, window_size)]
-    freq = _normalize(_freq_map(window))
-    omission = _normalize(_omission_map(window))
-    momentum = _normalize(_momentum_map(window))
-    pair = _normalize(_pair_affinity_map(window, window=min(200, len(window))))
-    zone = _normalize(_zone_heat_map(window, window=min(80, len(window))))
+    return {
+        "freq": _normalize(_freq_map(window)),
+        "omission": _normalize(_omission_map(window)),
+        "momentum": _normalize(_momentum_map(window)),
+        "pair": _normalize(_pair_affinity_map(window, window=min(200, len(window)))),
+        "zone": _normalize(_zone_cold_map(window, window=min(80, len(window)))),
+    }
+
+
+def _weighted_score_map(
+    features: Dict[str, Dict[int, float]],
+    config: Dict[str, float],
+) -> Dict[int, float]:
+    """Combine precomputed normalized feature maps with a weight config.
+
+    Single implementation shared by ``_apply_weight_config`` (live/backtest)
+    and analyze_ensemble / analyze_vote validation so the score formula
+    cannot drift between production and analysis.
+    """
+    freq = features["freq"]
+    omission = features["omission"]
+    momentum = features["momentum"]
+    pair = features["pair"]
+    zone = features["zone"]
 
     w_freq = float(config.get("w_freq", 0.45))
     w_omit = float(config.get("w_omit", 0.35))
@@ -1378,21 +2000,46 @@ def _apply_weight_config(
     w_pair = float(config.get("w_pair", 0.00))
     w_zone = float(config.get("w_zone", 0.00))
 
-    scores: Dict[int, float] = {}
-    for n in ALL_NUMBERS:
-        scores[n] = (
+    return {
+        n: (
             freq[n] * w_freq
             + omission[n] * w_omit
             + momentum[n] * w_mom
             + pair[n] * w_pair
             + zone[n] * w_zone
         )
+        for n in ALL_NUMBERS
+    }
 
-    main_picks = _pick_top_six(scores, reason)
+
+def _apply_weight_config(
+    draws: List[List[int]],
+    config: Dict[str, float],
+    reason: str,
+    feature_cache: Optional[Dict[int, Dict[str, Dict[int, float]]]] = None,
+    diagnostics: Optional[Dict[str, object]] = None,
+) -> Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]:
+    """Weighted strategy over newest-first history (``draws[0]`` = latest draw).
+
+    ``feature_cache`` optionally maps a window size to precomputed feature maps
+    for the same newest-first history, so multiple strategies / configs on one
+    issue share the feature work without changing results.
+    """
+    window_size = int(config.get("window", 80))
+    if feature_cache is not None and window_size in feature_cache:
+        features = feature_cache[window_size]
+    else:
+        features = _compute_feature_maps(draws, window_size)
+        if feature_cache is not None:
+            feature_cache[window_size] = features
+
+    scores = _weighted_score_map(features, config)
+
+    main_picks = _pick_top_six(scores, reason, diagnostics=diagnostics)
     main_set = {n for n, _, _, _ in main_picks}
-    special_candidates = [(n, s) for n, s in sorted(scores.items(), key=lambda x: x[1], reverse=True) if n not in main_set]
+    special_candidates = [(n, s) for n, s in sorted(scores.items(), key=lambda x: (-x[1], x[0])) if n not in main_set]
     if not special_candidates:
-        special_candidates = [(n, s) for n, s in sorted(scores.items(), key=lambda x: x[1], reverse=True)]
+        special_candidates = [(n, s) for n, s in sorted(scores.items(), key=lambda x: (-x[1], x[0]))]
     special_number, special_score = special_candidates[0]
     return main_picks, special_number, special_score, scores
 
@@ -1411,17 +2058,23 @@ def _feature_records_for_mining(
     """
     min_history = 20
     records: list[tuple] = []
+    feature_cache: Dict[Tuple[int, int], Dict[str, Dict[int, float]]] = {}
     for i in range(start, end):
         for w in windows:
             hist_start = max(0, i - w)
             history_desc = [parsed_main[j] for j in range(i - 1, hist_start - 1, -1)]
             if len(history_desc) < min_history:
                 continue
-            freq = _normalize(_freq_map(history_desc))
-            omission = _normalize(_omission_map(history_desc))
-            momentum = _normalize(_momentum_map(history_desc))
-            pair = _normalize(_pair_affinity_map(history_desc, window=min(200, len(history_desc))))
-            zone = _normalize(_zone_heat_map(history_desc, window=min(80, len(history_desc))))
+            key = (i, len(history_desc))
+            features = feature_cache.get(key)
+            if features is None:
+                features = _compute_feature_maps(history_desc, w)
+                feature_cache[key] = features
+            freq = features["freq"]
+            omission = features["omission"]
+            momentum = features["momentum"]
+            pair = features["pair"]
+            zone = features["zone"]
             for n in ALL_NUMBERS:
                 records.append((i, w, n, freq[n], omission[n], momentum[n], pair[n], zone[n]))
     return records
@@ -1484,36 +2137,21 @@ def _duckdb_candidate_scores(
     )
 
     con = duckdb.connect()
-    try:
-        con.register("features", df_features)
-        con.register("configs", df_configs)
-        df_scores = con.execute(
-            """
-            SELECT f.i, c.cid, f.n,
-                   f.freq * c.w_freq + f.omit * c.w_omit + f.mom * c.w_mom
-                   + f.pair * c.w_pair + f.zone * c.w_zone AS score
-            FROM features f
-            JOIN configs c ON f.w = c.window
-            """
-        ).fetchdf()
-    finally:
-        con.close()
-
     n_folds = max(1, folds)
     span = max(1, len(rows) - start)
     accum = {k: [[0.0, 0] for _ in range(n_folds)] for k in range(len(candidates))}
-    for (i, cid), group in df_scores.groupby(["i", "cid"], sort=False):
-        score_map = {int(n): float(s) for n, s in zip(group["n"], group["score"])}
+
+    def _accumulate(i: int, cid: int, score_map: Dict[int, float]) -> None:
         picks = _pick_top_six(score_map, "规律挖掘")
         picked_main = [n for n, _, _, _ in picks]
         main_set = set(picked_main)
         special_candidates = [
             (n, s)
-            for n, s in sorted(score_map.items(), key=lambda x: x[1], reverse=True)
+            for n, s in sorted(score_map.items(), key=lambda x: (-x[1], x[0]))
             if n not in main_set
         ]
         if not special_candidates:
-            special_candidates = sorted(score_map.items(), key=lambda x: x[1], reverse=True)
+            special_candidates = sorted(score_map.items(), key=lambda x: (-x[1], x[0]))
         special = special_candidates[0][0]
         hit_count = len([n for n in picked_main if n in set(parsed_main[i])])
         special_hit = 1 if int(special) == parsed_special[i] else 0
@@ -1521,6 +2159,38 @@ def _duckdb_candidate_scores(
         cell = accum[cid][fold]
         cell[0] += hit_count / 6.0 + float(candidates[cid].get("special_bonus", 0.0)) * special_hit
         cell[1] += 1
+
+    try:
+        con.register("features", df_features)
+        con.register("configs", df_configs)
+        cursor = con.execute(
+            """
+            SELECT f.i, c.cid, f.n,
+                   f.freq * c.w_freq + f.omit * c.w_omit + f.mom * c.w_mom
+                   + f.pair * c.w_pair + f.zone * c.w_zone AS score
+            FROM features f
+            JOIN configs c ON f.w = c.window
+            ORDER BY f.i, c.cid, f.n
+            """
+        )
+        current_key: Optional[Tuple[int, int]] = None
+        score_map: Dict[int, float] = {}
+        while True:
+            chunk_rows = cursor.fetchmany(20_000)
+            if not chunk_rows:
+                break
+            for row_i, row_cid, row_n, row_score in chunk_rows:
+                key = (int(row_i), int(row_cid))
+                if key != current_key:
+                    if current_key is not None:
+                        _accumulate(current_key[0], current_key[1], score_map)
+                    current_key = key
+                    score_map = {}
+                score_map[int(row_n)] = float(row_score)
+        if current_key is not None:
+            _accumulate(current_key[0], current_key[1], score_map)
+    finally:
+        con.close()
 
     return _finalize_fold_scores(accum, folds)
 
@@ -1532,27 +2202,60 @@ def _python_candidate_scores(
     eval_span: int = 500,
     folds: int = 1,
 ):
-    """Original Python loop, kept as a fallback and consistency reference."""
+    """Pure-Python fallback/reference using a shared per-(issue, window) cache."""
     start = max(min_history, len(rows) - eval_span)
     parsed_main = [json.loads(r["numbers_json"]) for r in rows]
     parsed_special = [int(r["special_number"]) for r in rows]
     n_folds = max(1, folds)
     span = max(1, len(rows) - start)
-    accum = {k: [[0.0, 0] for _ in range(n_folds)] for k in range(len(candidates))}
-    for k, cfg in enumerate(candidates):
-        for i in range(start, len(rows)):
-            hist_start = max(0, i - int(cfg["window"]))
+    windows = sorted({int(c["window"]) for c in candidates})
+    features: Dict[Tuple[int, int], Optional[Dict[str, Dict[int, float]]]] = {}
+    for i in range(start, len(rows)):
+        for w in windows:
+            hist_start = max(0, i - w)
             history_desc = [parsed_main[j] for j in range(i - 1, hist_start - 1, -1)]
             if len(history_desc) < min_history:
+                features[(i, w)] = None
+            else:
+                features[(i, w)] = _compute_feature_maps(history_desc, w)
+
+    accum = {k: [[0.0, 0] for _ in range(n_folds)] for k in range(len(candidates))}
+    for k, cfg in enumerate(candidates):
+        w = int(cfg["window"])
+        w_freq = float(cfg["w_freq"])
+        w_omit = float(cfg["w_omit"])
+        w_mom = float(cfg["w_mom"])
+        w_pair = float(cfg["w_pair"])
+        w_zone = float(cfg["w_zone"])
+        bonus = float(cfg.get("special_bonus", 0.0))
+        for i in range(start, len(rows)):
+            feat = features.get((i, w))
+            if feat is None:
                 continue
-            picks, special, _, _ = _apply_weight_config(history_desc, cfg, "规律挖掘")
+            freq, omission, momentum = feat["freq"], feat["omission"], feat["momentum"]
+            pair, zone = feat["pair"], feat["zone"]
+            score_map = {
+                n: freq[n] * w_freq + omission[n] * w_omit + momentum[n] * w_mom
+                + pair[n] * w_pair + zone[n] * w_zone
+                for n in ALL_NUMBERS
+            }
+            picks = _pick_top_six(score_map, "规律挖掘")
             picked_main = [n for n, _, _, _ in picks]
+            main_set = set(picked_main)
+            special_candidates = [
+                (n, s)
+                for n, s in sorted(score_map.items(), key=lambda x: (-x[1], x[0]))
+                if n not in main_set
+            ]
+            if not special_candidates:
+                special_candidates = sorted(score_map.items(), key=lambda x: (-x[1], x[0]))
+            special = special_candidates[0][0]
             win_main = set(parsed_main[i])
             hit_count = len([n for n in picked_main if n in win_main])
             special_hit = 1 if int(special) == parsed_special[i] else 0
             fold = min(n_folds - 1, (i - start) * n_folds // span)
             cell = accum[k][fold]
-            cell[0] += hit_count / 6.0 + float(cfg.get("special_bonus", 0.0)) * special_hit
+            cell[0] += hit_count / 6.0 + bonus * special_hit
             cell[1] += 1
     return _finalize_fold_scores(accum, folds)
 
@@ -1581,14 +2284,25 @@ def _select_mined_config(
         chosen.append(pick)
         gains.append(fold_scores[pick][f] - fold_scores[baseline_idx][f])
     mean_gain = sum(gains) / len(gains) if gains else 0.0
+    gain_var = 0.0
     if len(gains) >= 2:
-        var = sum((g - mean_gain) ** 2 for g in gains) / (len(gains) - 1)
-        se = math.sqrt(var / len(gains))
-        z = mean_gain / se if se > 0 else (math.copysign(99.0, mean_gain) if mean_gain else 0.0)
+        gain_var = sum((g - mean_gain) ** 2 for g in gains) / (len(gains) - 1)
+        se = math.sqrt(gain_var / len(gains))
+        z = mean_gain / se if se > 0 else (math.copysign(PAIRED_EXACT_Z, mean_gain) if mean_gain else 0.0)
     else:
         z = 0.0
-    adopted = bool(mean_gain > 0 and z >= MINED_SELECTION_Z and folds >= 3)
+    gain_std = math.sqrt(gain_var)
+    # P1-1: require all OOS folds to gain in the same direction and keep fold
+    # dispersion bounded; a single lucky fold must not adopt a mined config.
+    stable = bool(gains) and all(g > 0 for g in gains) and gain_std <= MINED_MAX_OOS_GAIN_STD
+    adopted = bool(mean_gain > 0 and z >= MINED_SELECTION_Z and folds >= 3 and stable)
     cfg = candidates[final_pick] if adopted else _default_mined_config()
+    if adopted:
+        verdict = "样本外显著且折间稳定，采用挖掘配置"
+    elif not stable:
+        verdict = "样本外折间不稳定，无样本外证据，回退默认配置"
+    else:
+        verdict = "无样本外证据，回退默认配置"
     diag: Dict[str, object] = {
         "folds": folds,
         "candidates": len(candidates),
@@ -1600,9 +2314,12 @@ def _select_mined_config(
         "z": z,
         "threshold": MINED_SELECTION_Z,
         "adopted": adopted,
+        "stable": stable,
+        "oos_gain_std": gain_std,
+        "stability_threshold": MINED_MAX_OOS_GAIN_STD,
         "oos_gains": [round(g, 6) for g in gains],
         "chosen_per_fold": chosen,
-        "verdict": "样本外显著，采用挖掘配置" if adopted else "无样本外证据，回退默认配置",
+        "verdict": verdict,
     }
     return cfg, diag
 
@@ -1620,11 +2337,25 @@ def mine_pattern_result(rows: Sequence[sqlite3.Row]) -> Tuple[Dict[str, float], 
     eval_span = min(500, len(rows) - min_history)
     folds = max(1, min(MINED_FOLDS, eval_span // 100))  # at least 100 issues per fold
 
-    # DuckDB is optional: fall back to the original loop when unavailable.
+    # DuckDB is optional: fall back to the pure-Python path when the backend is
+    # unavailable or fails for dependency/resource reasons. Unexpected data
+    # errors still propagate so corrupt inputs are never silently masked.
+    scoring_engine = "duckdb"
+    fallback_reason = ""
     try:
         scores = _duckdb_candidate_scores(rows, candidates, min_history, eval_span, folds=folds)
-    except (ImportError, ModuleNotFoundError):
+    except (ImportError, ModuleNotFoundError) as exc:
+        scoring_engine, fallback_reason = "python", str(exc)
         scores = _python_candidate_scores(rows, candidates, min_history, eval_span, folds=folds)
+    except Exception as exc:
+        module_root = type(exc).__module__.split(".")[0]
+        if module_root in ("duckdb", "pandas", "pyarrow") or isinstance(exc, MemoryError):
+            scoring_engine = "python"
+            fallback_reason = f"{type(exc).__name__}: {exc}"
+            LOGGER.warning("Mining DuckDB backend failed (%s); falling back to Python", fallback_reason)
+            scores = _python_candidate_scores(rows, candidates, min_history, eval_span, folds=folds)
+        else:
+            raise
 
     # Tolerate a 1-D return from patched/legacy scorers (single fold).
     if scores and not isinstance(scores[0], (list, tuple)):
@@ -1632,6 +2363,10 @@ def mine_pattern_result(rows: Sequence[sqlite3.Row]) -> Tuple[Dict[str, float], 
         folds = 1
     cfg, diag = _select_mined_config(candidates, scores, folds, baseline_idx)
     diag["eval_issues"] = eval_span
+    diag["scoring_engine"] = scoring_engine
+    diag["candidate_version"] = MINED_CANDIDATE_VERSION
+    if fallback_reason:
+        diag["fallback_reason"] = fallback_reason
     return cfg, diag
 
 
@@ -1652,39 +2387,102 @@ def mined_config_for_history(rows: Sequence[sqlite3.Row], with_diagnostics: bool
     return result if with_diagnostics else result[0]
 
 
+def _mined_refit_boundary(rows: Sequence[sqlite3.Row]) -> Tuple[int, str]:
+    """Return (training length, through_issue) for the shared 50-issue bucket.
+
+    Both live prediction and backtest use the same rule: train on the first
+    ``(len(rows)//50)*50`` draws, so a config is refit only when a new draw
+    crosses a 50-issue boundary.
+    """
+    refit_count = (len(rows) // MINED_CONFIG_REBUILD_INTERVAL) * MINED_CONFIG_REBUILD_INTERVAL
+    through_issue = ""
+    if refit_count > 0:
+        row = rows[refit_count - 1]
+        try:
+            through_issue = str(row["issue_no"])
+        except (KeyError, IndexError, TypeError):
+            through_issue = ""
+    return refit_count, through_issue
+
+
 def ensure_mined_pattern_config(conn: sqlite3.Connection, force: bool = False) -> Dict[str, float]:
-    latest = conn.execute(
-        "SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
-    ).fetchone()
-    latest_issue = str(latest["issue_no"]) if latest else ""
+    rows = _draws_ordered_asc(conn)
+    refit_count, through_issue = _mined_refit_boundary(rows)
+    cache_meta = {
+        "through_issue": through_issue,
+        "refit_count": refit_count,
+        "candidate_version": MINED_CANDIDATE_VERSION,
+        "key": MINED_CONFIG_KEY,
+    }
     if not force:
         cached = get_model_state(conn, MINED_CONFIG_KEY)
         if cached:
             try:
                 obj = json.loads(cached)
-                if isinstance(obj, dict) and obj.get("through_issue") == latest_issue:
+                if (
+                    isinstance(obj, dict)
+                    and obj.get("through_issue") == through_issue
+                    and obj.get("refit_count") == refit_count
+                    and obj.get("candidate_version") == MINED_CANDIDATE_VERSION
+                    and obj.get("key") == MINED_CONFIG_KEY
+                ):
                     cfg = obj.get("config")
                     if isinstance(cfg, dict):
                         return cfg
             except (TypeError, ValueError):
                 pass
 
-    rows = _draws_ordered_asc(conn)
-    result = mined_config_for_history(rows, with_diagnostics=True)
-    if isinstance(result, tuple):
-        cfg, diag = result
-    else:  # patched/legacy shim returning only the config
-        cfg, diag = result, {}
+    if refit_count < 120:
+        cfg = _default_mined_config()
+        diag: Dict[str, object] = {
+            "folds": 0,
+            "adopted": False,
+            "verdict": "历史不足，使用默认配置",
+            "training_issues": refit_count,
+        }
+    else:
+        try:
+            result = mined_config_for_history(rows, with_diagnostics=True)
+            if isinstance(result, tuple):
+                cfg, diag = result
+            else:  # patched/legacy shim returning only the config
+                cfg, diag = result, {}
+            if not isinstance(diag, dict):
+                diag = {}
+        except Exception as exc:
+            LOGGER.warning("Mining failed (%s); using default config", exc)
+            cfg = _default_mined_config()
+            diag = {
+                "folds": 0,
+                "adopted": False,
+                "verdict": f"挖掘失败，回退默认配置: {type(exc).__name__}: {exc}",
+                "training_issues": refit_count,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
     set_model_state(
         conn,
         MINED_CONFIG_KEY,
         json.dumps(
-            {"through_issue": latest_issue, "config": cfg, "diagnostics": diag},
+            {**cache_meta, "config": cfg, "diagnostics": diag},
             ensure_ascii=False,
         ),
     )
     conn.commit()
     return cfg
+
+
+def cached_mined_config(conn: sqlite3.Connection) -> Dict[str, float]:
+    """Read the last persisted mining config without recomputing (read-only)."""
+    cached = get_model_state(conn, MINED_CONFIG_KEY)
+    if cached:
+        try:
+            obj = json.loads(cached)
+            cfg = obj.get("config") if isinstance(obj, dict) else None
+            if isinstance(cfg, dict):
+                return {**_default_mined_config(), **cfg}
+        except (TypeError, ValueError):
+            pass
+    return _default_mined_config()
 
 
 def mining_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
@@ -1701,12 +2499,8 @@ def mining_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
 
 
 def _rank_vote_score(score_maps: Sequence[Dict[int, float]]) -> Dict[int, float]:
-    votes = {n: 0.0 for n in ALL_NUMBERS}
-    for m in score_maps:
-        ranked = sorted(m.items(), key=lambda x: x[1], reverse=True)
-        for rank, (n, _) in enumerate(ranked):
-            votes[n] += float(49 - rank)
-    return _normalize(votes)
+    """Live ensemble rule: Borda full-rank vote (single implementation shared)."""
+    return _vote_score_by_rule(score_maps, "borda_full")
 
 
 def _softmax_weights(values: Dict[str, float]) -> Dict[str, float]:
@@ -1750,11 +2544,20 @@ def _rank_correlation(left: Dict[int, float], right: Dict[int, float]) -> float:
     return covariance / math.sqrt(left_var * right_var)
 
 
-def _adaptive_performance_weights(
+ADAPTIVE_VARIANCE_COEF = 0.15
+ADAPTIVE_CONSENSUS_COEF = 0.05
+ADAPTIVE_CONSENSUS_THRESHOLD = 0.60
+
+
+def _adaptive_performance_history(
     conn: sqlite3.Connection,
     target_issue: str,
-    metric: str,
-) -> Dict[str, float]:
+) -> Dict[str, Dict[str, List[float]]]:
+    """Reviewed main/special histories per expert, most recent first.
+
+    P1-3: uses the composite ``(draw_date, issue_no)`` order so two draws on
+    the same date neither mask each other nor leak future issues.
+    """
     placeholders = ",".join("?" for _ in ADAPTIVE_EXPERT_IDS)
     target = conn.execute(
         "SELECT draw_date FROM draws WHERE issue_no = ?",
@@ -1763,14 +2566,14 @@ def _adaptive_performance_weights(
     params: List[object] = list(ADAPTIVE_EXPERT_IDS)
     date_filter = ""
     if target:
-        date_filter = "AND d.draw_date < ?"
-        params.append(str(target["draw_date"]))
+        date_filter = "AND (d.draw_date < ? OR (d.draw_date = ? AND r.issue_no < ?))"
+        params.extend((str(target["draw_date"]), str(target["draw_date"]), target_issue))
     params.append(ADAPTIVE_PERFORMANCE_WINDOW)
     rows = conn.execute(
         f"""
         WITH ranked AS (
           SELECT r.strategy, r.hit_rate, COALESCE(r.special_hit, 0) AS special_hit,
-                 d.draw_date,
+                 d.draw_date, r.issue_no,
                  ROW_NUMBER() OVER (
                    PARTITION BY r.strategy
                    ORDER BY d.draw_date DESC, r.issue_no DESC
@@ -1781,33 +2584,109 @@ def _adaptive_performance_weights(
             AND r.strategy IN ({placeholders})
             {date_filter}
         )
-        SELECT strategy, hit_rate, special_hit
+        SELECT strategy, hit_rate, special_hit, draw_date, issue_no
         FROM ranked
         WHERE recency <= ?
-        ORDER BY strategy, recency
         """,
         params,
     ).fetchall()
 
-    history = {strategy: [] for strategy in ADAPTIVE_EXPERT_IDS}
+    # Deterministic composite sort; issue_sort_key guards zero-padding widths.
+    rows = sorted(
+        rows,
+        key=lambda row: (
+            str(row["draw_date"]),
+            issue_sort_key(str(row["issue_no"])) or -1,
+            str(row["issue_no"]),
+        ),
+        reverse=True,
+    )
+    history: Dict[str, Dict[str, List[float]]] = {
+        "main": {strategy: [] for strategy in ADAPTIVE_EXPERT_IDS},
+        "special": {strategy: [] for strategy in ADAPTIVE_EXPERT_IDS},
+    }
     for row in rows:
-        value = float(row["hit_rate"]) if metric == "main" else float(row["special_hit"])
-        history[str(row["strategy"])].append(value)
-
-    baseline = 6.0 / 49.0 if metric == "main" else 1.0 / 49.0
-    logits: Dict[str, float] = {}
-    for strategy in ADAPTIVE_EXPERT_IDS:
-        values = history[strategy]
-        if not values:
-            logits[strategy] = 0.0
+        strategy = str(row["strategy"])
+        if len(history["main"][strategy]) >= ADAPTIVE_PERFORMANCE_WINDOW:
             continue
-        decay_weights = [ADAPTIVE_PERFORMANCE_DECAY ** index for index in range(len(values))]
-        weight_sum = sum(decay_weights)
-        mean = sum(weight * value for weight, value in zip(decay_weights, values)) / weight_sum
-        effective_n = weight_sum * weight_sum / sum(weight * weight for weight in decay_weights)
-        shrunk_excess = (mean - baseline) * effective_n / (effective_n + ADAPTIVE_PRIOR_STRENGTH)
-        logits[strategy] = max(-1.0, min(1.0, 100.0 * shrunk_excess))
+        history["main"][strategy].append(float(row["hit_rate"]))
+        history["special"][strategy].append(float(row["special_hit"]))
+    return history
+
+
+def adaptive_performance_status(
+    history: Dict[str, Dict[str, List[float]]],
+) -> Dict[str, object]:
+    """P1-3: report cold-start status of adaptive performance weights."""
+    counts = {strategy: len(history["main"].get(strategy, [])) for strategy in ADAPTIVE_EXPERT_IDS}
+    reviewed = min(counts.values()) if counts else 0
+    enabled = reviewed >= ADAPTIVE_PERFORMANCE_MIN_REVIEWED
+    return {
+        "enabled": enabled,
+        "reviewed_issues": reviewed,
+        "min_required": ADAPTIVE_PERFORMANCE_MIN_REVIEWED,
+        "note": "" if enabled else "性能权重未启用，仅一致性权重（复盘样本 <30 期）",
+    }
+
+
+def adaptive_cold_start_report(
+    conn: sqlite3.Connection,
+    target_issue: Optional[str] = None,
+) -> Dict[str, object]:
+    """Read-only cold-start status for the target (or latest) issue."""
+    if target_issue is None:
+        row = conn.execute(
+            "SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
+        ).fetchone()
+        target_issue = str(row["issue_no"]) if row else ""
+    if not target_issue:
+        return adaptive_performance_status(
+            {"main": {s: [] for s in ADAPTIVE_EXPERT_IDS}, "special": {s: [] for s in ADAPTIVE_EXPERT_IDS}}
+        )
+    return adaptive_performance_status(_adaptive_performance_history(conn, target_issue))
+
+
+def _performance_logit(
+    values: Sequence[float],
+    baseline: float,
+    *,
+    decay: float = ADAPTIVE_PERFORMANCE_DECAY,
+    prior: float = ADAPTIVE_PRIOR_STRENGTH,
+) -> float:
+    if not values:
+        return 0.0
+    decay_weights = [decay ** index for index in range(len(values))]
+    weight_sum = sum(decay_weights)
+    mean = sum(weight * value for weight, value in zip(decay_weights, values)) / weight_sum
+    effective_n = weight_sum * weight_sum / sum(weight * weight for weight in decay_weights)
+    shrunk_excess = (mean - baseline) * effective_n / (effective_n + prior)
+    return max(-1.0, min(1.0, 100.0 * shrunk_excess))
+
+
+def _adaptive_performance_weights_from_history(
+    history: Dict[str, List[float]],
+    *,
+    metric: str,
+    decay: float = ADAPTIVE_PERFORMANCE_DECAY,
+    prior: float = ADAPTIVE_PRIOR_STRENGTH,
+) -> Dict[str, float]:
+    baseline = 6.0 / 49.0 if metric == "main" else 1.0 / 49.0
+    logits = {
+        strategy: _performance_logit(
+            history.get(strategy, []), baseline, decay=decay, prior=prior
+        )
+        for strategy in ADAPTIVE_EXPERT_IDS
+    }
     return _softmax_weights(logits)
+
+
+def _adaptive_performance_weights(
+    conn: sqlite3.Connection,
+    target_issue: str,
+    metric: str,
+) -> Dict[str, float]:
+    histories = _adaptive_performance_history(conn, target_issue)
+    return _adaptive_performance_weights_from_history(histories[metric], metric=metric)
 
 
 def _adaptive_coherence_weights(rank_maps: Dict[str, Dict[int, float]]) -> Dict[str, float]:
@@ -1827,10 +2706,10 @@ def _adaptive_coherence_weights(rank_maps: Dict[str, Dict[int, float]]) -> Dict[
 def _combine_adaptive_weights(
     performance: Dict[str, float],
     coherence: Dict[str, float],
+    beta: float = ADAPTIVE_COHERENCE_BETA,
 ) -> Dict[str, float]:
     mixed = {
-        strategy: (1.0 - ADAPTIVE_COHERENCE_BETA) * performance[strategy]
-        + ADAPTIVE_COHERENCE_BETA * coherence[strategy]
+        strategy: (1.0 - beta) * performance[strategy] + beta * coherence[strategy]
         for strategy in ADAPTIVE_EXPERT_IDS
     }
     total = sum(mixed.values())
@@ -1849,39 +2728,65 @@ def _combine_adaptive_weights(
     }
 
 
+def adaptive_fusion_scores(
+    rank_maps: Dict[str, Dict[int, float]],
+    weights: Dict[str, float],
+    *,
+    var_coef: float = ADAPTIVE_VARIANCE_COEF,
+    cons_coef: float = ADAPTIVE_CONSENSUS_COEF,
+    consensus_threshold: float = ADAPTIVE_CONSENSUS_THRESHOLD,
+) -> Dict[int, float]:
+    """Pure fusion scoring shared by live prediction and validation scripts."""
+    scores: Dict[int, float] = {}
+    for number in ALL_NUMBERS:
+        mean = sum(weights[s] * rank_maps[s][number] for s in ADAPTIVE_EXPERT_IDS)
+        variance = sum(
+            weights[s] * (rank_maps[s][number] - mean) ** 2
+            for s in ADAPTIVE_EXPERT_IDS
+        )
+        consensus = sum(
+            weights[s]
+            for s in ADAPTIVE_EXPERT_IDS
+            if rank_maps[s][number] >= consensus_threshold
+        )
+        scores[number] = mean - var_coef * variance + cons_coef * consensus
+    return scores
+
+
 def generate_adaptive_strategy(
     conn: sqlite3.Connection,
     target_issue: str,
     expert_score_maps: Dict[str, Dict[int, float]],
+    diagnostics: Optional[Dict[str, object]] = None,
 ) -> Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]:
     rank_maps = {
         strategy: _percentile_rank_map(expert_score_maps[strategy])
         for strategy in ADAPTIVE_EXPERT_IDS
     }
+    histories = _adaptive_performance_history(conn, target_issue)
+    status = adaptive_performance_status(histories)
+    if diagnostics is not None:
+        diagnostics["adaptive_performance"] = status
+    # P1-3: cold start uses coherence weights only, never claims full adaptation.
+    beta = ADAPTIVE_COHERENCE_BETA if status["enabled"] else 1.0
+    coherence = _adaptive_coherence_weights(rank_maps)
     main_weights = _combine_adaptive_weights(
-        _adaptive_performance_weights(conn, target_issue, "main"),
-        _adaptive_coherence_weights(rank_maps),
+        _adaptive_performance_weights_from_history(histories["main"], metric="main"),
+        coherence,
+        beta=beta,
     )
     special_weights = _combine_adaptive_weights(
-        _adaptive_performance_weights(conn, target_issue, "special"),
-        _adaptive_coherence_weights(rank_maps),
+        _adaptive_performance_weights_from_history(histories["special"], metric="special"),
+        coherence,
+        beta=beta,
     )
 
-    scores: Dict[int, float] = {}
-    for number in ALL_NUMBERS:
-        mean = sum(main_weights[strategy] * rank_maps[strategy][number] for strategy in ADAPTIVE_EXPERT_IDS)
-        variance = sum(
-            main_weights[strategy] * (rank_maps[strategy][number] - mean) ** 2
-            for strategy in ADAPTIVE_EXPERT_IDS
-        )
-        consensus = sum(
-            main_weights[strategy]
-            for strategy in ADAPTIVE_EXPERT_IDS
-            if rank_maps[strategy][number] >= 0.60
-        )
-        scores[number] = mean - 0.15 * variance + 0.05 * consensus
-
-    picked = _pick_top_six(scores, "一致性自适应集成")
+    scores = adaptive_fusion_scores(rank_maps, main_weights)
+    picked = _pick_top_six(
+        scores,
+        strategy_display_label(ADAPTIVE_STRATEGY_ID, adaptive_status=status),
+        diagnostics=diagnostics,
+    )
     main_set = {number for number, _, _, _ in picked}
     special_scores = {
         number: sum(
@@ -1948,27 +2853,52 @@ def _ensemble_strategy(
     draws: List[List[int]],
     mined_cfg: Optional[Dict[str, float]],
     adaptive_score_map: Optional[Dict[int, float]] = None,
+    feature_cache: Optional[Dict[int, Dict[str, Dict[int, float]]]] = None,
+    diagnostics: Optional[Dict[str, object]] = None,
 ) -> Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]:
-    m_hot = _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.8, "w_omit": 0.0, "w_mom": 0.2}, "热号策略")
-    m_cold = _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.0, "w_omit": 0.7, "w_mom": 0.3}, "冷号回补")
-    m_mom = _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.1, "w_omit": 0.0, "w_mom": 0.9}, "近期动量")
-    m_bal = _apply_weight_config(
-        draws,
-        {"window": 80.0, "w_freq": 0.4, "w_omit": 0.3, "w_mom": 0.2, "w_pair": 0.05, "w_zone": 0.05},
-        "组合策略",
-    )
-    m_mined = _apply_weight_config(draws, mined_cfg or _default_mined_config(), "规律挖掘")
+    member_ids = ("hot_v1", "cold_rebound_v1", "momentum_v1", "balanced_v1")
+    member_results = [
+        _apply_weight_config(
+            draws,
+            dict(STRATEGY_SPECS[sid].config or {}),
+            STRATEGY_SPECS[sid].label,
+            feature_cache=feature_cache,
+        )
+        for sid in member_ids
+    ]
+    # P0-1: deduplicate ensemble members by config hash so a non-adopted mined
+    # config (identical to balanced_v1) is not counted twice in the vote.
+    seen_signatures = {
+        _config_signature(dict(STRATEGY_SPECS[sid].config or {})) for sid in member_ids
+    }
+    mined = mined_cfg or _default_mined_config()
+    mined_signature = _config_signature(mined)
+    if diagnostics is not None:
+        diagnostics["ensemble_member_ids"] = effective_ensemble_member_ids(mined)
+    if mined_signature not in seen_signatures:
+        member_results.append(
+            _apply_weight_config(
+                draws,
+                mined,
+                STRATEGY_SPECS["pattern_mined_v1"].label,
+                feature_cache=feature_cache,
+            )
+        )
 
-    score_maps = [m_hot[3], m_cold[3], m_mom[3], m_bal[3], m_mined[3]]
+    score_maps = [result[3] for result in member_results]
     if adaptive_score_map is not None:
         score_maps.append(adaptive_score_map)
 
     voted = _rank_vote_score(score_maps)
-    picked = _pick_top_six(voted, "集成投票")
+    picked = _pick_top_six(voted, "集成投票", diagnostics=diagnostics)
     main_set = {n for n, _, _, _ in picked}
-    candidates = [(n, s) for n, s in sorted(voted.items(), key=lambda x: x[1], reverse=True) if n not in main_set]
+    candidates = [
+        (n, s)
+        for n, s in sorted(voted.items(), key=lambda x: (-x[1], x[0]))
+        if n not in main_set
+    ]
     if not candidates:
-        candidates = sorted(voted.items(), key=lambda x: x[1], reverse=True)
+        candidates = sorted(voted.items(), key=lambda x: (-x[1], x[0]))
     special_number, special_score = candidates[0]
     return picked, special_number, special_score, voted
 
@@ -1978,27 +2908,38 @@ def generate_strategy(
     strategy: str,
     mined_config: Optional[Dict[str, float]] = None,
     adaptive_score_map: Optional[Dict[int, float]] = None,
+    feature_cache: Optional[Dict[int, Dict[str, Dict[int, float]]]] = None,
+    diagnostics: Optional[Dict[str, object]] = None,
 ) -> Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]:
-    if strategy == "hot_v1":
-        return _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.8, "w_omit": 0.0, "w_mom": 0.2}, "热号策略")
-    if strategy == "cold_rebound_v1":
-        return _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.0, "w_omit": 0.7, "w_mom": 0.3}, "冷号回补")
-    if strategy == "momentum_v1":
-        return _apply_weight_config(draws, {"window": 80.0, "w_freq": 0.1, "w_omit": 0.0, "w_mom": 0.9}, "近期动量")
-    if strategy == "ensemble_v2":
-        return _ensemble_strategy(draws, mined_config)
-    if strategy == ADAPTIVE_ENSEMBLE_STRATEGY_ID:
+    spec = get_strategy_spec(strategy)
+    if spec.kind == "weighted":
+        cfg = (
+            (mined_config or _default_mined_config())
+            if spec.uses_mined
+            else dict(spec.config or {})
+        )
+        return _apply_weight_config(
+            draws, cfg, spec.label, feature_cache=feature_cache, diagnostics=diagnostics
+        )
+    if spec.kind == "ensemble":
+        return _ensemble_strategy(
+            draws, mined_config, feature_cache=feature_cache, diagnostics=diagnostics
+        )
+    if spec.kind == "adaptive_ensemble":
         if adaptive_score_map is None:
             raise ValueError("Adaptive ensemble strategy requires the adaptive expert score map")
-        return _ensemble_strategy(draws, mined_config, adaptive_score_map=adaptive_score_map)
-    if strategy == "pattern_mined_v1":
-        cfg = mined_config or _default_mined_config()
-        return _apply_weight_config(draws, cfg, "规律挖掘")
-    return _apply_weight_config(
-        draws,
-        {"window": 80.0, "w_freq": 0.40, "w_omit": 0.30, "w_mom": 0.20, "w_pair": 0.05, "w_zone": 0.05},
-        "组合策略",
-    )
+        return _ensemble_strategy(
+            draws,
+            mined_config,
+            adaptive_score_map=adaptive_score_map,
+            feature_cache=feature_cache,
+            diagnostics=diagnostics,
+        )
+    if spec.kind == "adaptive":
+        raise ValueError(
+            "coherence_adaptive_v3 requires generate_adaptive_strategy with expert score maps"
+        )
+    raise ValueError(f"Unsupported strategy kind for {strategy}: {spec.kind}")
 
 
 def load_draw_rows_before_issue(conn: sqlite3.Connection, issue_no: str) -> List[sqlite3.Row]:
@@ -2021,7 +2962,9 @@ def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = Non
     latest_issue = str(row["issue_no"])
     target_issue = issue_no or next_issue(latest_issue, str(row["draw_date"]))
     as_of_rows = load_draw_rows_before_issue(conn, target_issue)
-    draws = [json.loads(r["numbers_json"]) for r in as_of_rows[-200:]]
+    # Strategy functions require newest-first history (draws[0] = latest draw).
+    raw_rows = as_of_rows[-200:]
+    draws = [json.loads(r["numbers_json"]) for r in reversed(raw_rows)]
     if len(draws) < 20:
         raise RuntimeError("Need at least 20 draws to generate predictions.")
     latest_key = issue_sort_key(latest_issue)
@@ -2030,6 +2973,7 @@ def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = Non
         mined_cfg = mined_config_for_history(as_of_rows)
     else:
         mined_cfg = ensure_mined_pattern_config(conn, force=False)
+    issue_feature_cache: Dict[int, Dict[str, Dict[int, float]]] = {}
 
     expert_score_maps: Dict[str, Dict[int, float]] = {}
     for strategy in STRATEGY_IDS:
@@ -2040,7 +2984,12 @@ def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = Non
         ).fetchone()
         if existing and str(existing["status"]) == "REVIEWED":
             if strategy in ADAPTIVE_EXPERT_IDS:
-                expert_score_maps[strategy] = generate_strategy(draws, strategy, mined_config=mined_cfg)[3]
+                expert_score_maps[strategy] = generate_strategy(
+                    draws,
+                    strategy,
+                    mined_config=mined_cfg,
+                    feature_cache=issue_feature_cache,
+                )[3]
             elif strategy == ADAPTIVE_STRATEGY_ID:
                 expert_score_maps[strategy] = generate_adaptive_strategy(
                     conn,
@@ -2085,6 +3034,7 @@ def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = Non
                 strategy,
                 mined_config=mined_cfg,
                 adaptive_score_map=expert_score_maps.get(ADAPTIVE_STRATEGY_ID),
+                feature_cache=issue_feature_cache,
             )
         if strategy in ADAPTIVE_EXPERT_IDS or strategy == ADAPTIVE_STRATEGY_ID:
             expert_score_maps[strategy] = score_map
@@ -2095,7 +3045,7 @@ def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = Non
             VALUES (?, ?, ?, ?, ?, ?)
             """,
             [(run_id, "MAIN", n, rank, score, reason) for n, rank, score, reason in picks]
-            + [(run_id, "SPECIAL", special_number, 1, special_score, "特别号候选")],
+            + [(run_id, "SPECIAL", special_number, 1, special_score, SPECIAL_PICK_REASON)],
         )
         # Build 6/10/14/20 pools from the strategy score ordering.
         # Use pick scores as primary signal and fill with remaining numbers by score rank.
@@ -2145,6 +3095,9 @@ def run_historical_backtest(
     runs_processed = 0
     total_targets = len(draws) - min_history
     started_at = time.time()
+    main_lists = [json.loads(draw["numbers_json"]) for draw in draws]
+    winning_specials = [int(draw["special_number"]) for draw in draws]
+    max_history_window = 200
 
     mined_cfg_cache: Dict[int, Dict[str, float]] = {}
     print(
@@ -2170,44 +3123,59 @@ def run_historical_backtest(
             strategy for strategy in STRATEGY_IDS if strategy not in existing_strategies
         ]
 
-        history_desc = [json.loads(draws[j]["numbers_json"]) for j in range(i - 1, -1, -1)]
-        winning_main = set(json.loads(target["numbers_json"]))
-        winning_special = int(target["special_number"])
+        # Slice only the maximum window any strategy can read, newest-first.
+        history_desc = main_lists[i - 1 : max(-1, i - 1 - max_history_window) : -1]
+        winning_main = set(main_lists[i])
+        winning_special = winning_specials[i]
+        issue_feature_cache: Dict[int, Dict[str, Dict[int, float]]] = {}
+
+        # One mined config per issue bucket, shared by every strategy (F2/F3).
+        bucket = i // MINED_CONFIG_REBUILD_INTERVAL
+        if bucket not in mined_cfg_cache:
+            mined_cfg_cache[bucket] = mined_config_for_history(draws[:i])
+        mined_cfg = mined_cfg_cache[bucket]
+
         expert_score_maps: Dict[str, Dict[int, float]] = {}
+        expert_results: Dict[str, Tuple[List[Tuple[int, int, float, str]], int, float, Dict[int, float]]] = {}
         needs_adaptive = (
             ADAPTIVE_STRATEGY_ID in strategies_to_process
             or ADAPTIVE_ENSEMBLE_STRATEGY_ID in strategies_to_process
         )
         if needs_adaptive:
             for expert in ADAPTIVE_EXPERT_IDS:
-                expert_score_maps[expert] = generate_strategy(history_desc, expert)[3]
+                result = generate_strategy(
+                    history_desc,
+                    expert,
+                    mined_config=mined_cfg,
+                    feature_cache=issue_feature_cache,
+                )
+                expert_results[expert] = result
+                expert_score_maps[expert] = result[3]
             if ADAPTIVE_STRATEGY_ID not in strategies_to_process:
-                expert_score_maps[ADAPTIVE_STRATEGY_ID] = generate_adaptive_strategy(
+                result = generate_adaptive_strategy(
                     conn,
                     issue_no,
                     expert_score_maps,
-                )[3]
+                )
+                expert_results[ADAPTIVE_STRATEGY_ID] = result
+                expert_score_maps[ADAPTIVE_STRATEGY_ID] = result[3]
 
         for strategy in strategies_to_process:
-            mined_cfg = None
-            if strategy == "pattern_mined_v1":
-                # Keep live and backtest on the same 50-issue refit bucket.
-                bucket = i // MINED_CONFIG_REBUILD_INTERVAL
-                if bucket not in mined_cfg_cache:
-                    mined_cfg_cache[bucket] = mined_config_for_history(draws[:i])
-                mined_cfg = mined_cfg_cache[bucket]
             if strategy == ADAPTIVE_STRATEGY_ID:
                 main_picks, special_number, special_score, score_map = generate_adaptive_strategy(
                     conn,
                     issue_no,
                     expert_score_maps,
                 )
+            elif strategy in expert_results:
+                main_picks, special_number, special_score, score_map = expert_results[strategy]
             else:
                 main_picks, special_number, special_score, score_map = generate_strategy(
                     history_desc,
                     strategy,
                     mined_config=mined_cfg,
                     adaptive_score_map=expert_score_maps.get(ADAPTIVE_STRATEGY_ID),
+                    feature_cache=issue_feature_cache,
                 )
             if strategy in ADAPTIVE_EXPERT_IDS or strategy == ADAPTIVE_STRATEGY_ID:
                 expert_score_maps[strategy] = score_map
@@ -2290,7 +3258,7 @@ def run_historical_backtest(
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 [(run_id, "MAIN", n, rank, score, reason) for n, rank, score, reason in main_picks]
-                + [(run_id, "SPECIAL", special_number, 1, special_score, "特别号候选")],
+                + [(run_id, "SPECIAL", special_number, 1, special_score, SPECIAL_PICK_REASON)],
             )
             _save_prediction_pools(conn, run_id, pools)
             runs_processed += 1
@@ -2448,11 +3416,12 @@ SIGNIFICANCE_Z_THRESHOLD = 2.73  # Bonferroni-corrected for 8 strategies at alph
 def strategy_significance(conn: sqlite3.Connection) -> List[Dict[str, object]]:
     """Compare each reviewed strategy with the random-selection baseline.
 
-    z = (mean hits - expected hits) / sqrt(var / n), approximating each issue as
-    6 independent Bernoulli(6/49) draws. Selecting the best of 8 strategies needs
-    a Bonferroni-corrected |z| of about 2.73 to call a result significant.
+    Uses the exact hypergeometric null variance (``NULL_HIT_VARIANCE``) so this
+    table and the Monte Carlo diagnostics share one authoritative null. The
+    legacy Bernoulli approximation is kept only as ``z_legacy`` in
+    ``mc_null_diagnostics`` for comparison.
     """
-    variance = 6.0 * RANDOM_MAIN_RATE * (1.0 - RANDOM_MAIN_RATE)
+    variance = NULL_HIT_VARIANCE
     rows = conn.execute(
         """
         SELECT strategy, COUNT(*) AS c, AVG(hit_count) AS avg_hit
@@ -2485,12 +3454,131 @@ def strategy_significance(conn: sqlite3.Connection) -> List[Dict[str, object]]:
     return result
 
 
+def special_rate_diagnostics(count: int, special_rate: float) -> Dict[str, float]:
+    """P0-2: deviation and z of a reviewed special-hit rate against 1/49."""
+    deviation = float(special_rate) - RANDOM_SPECIAL_RATE
+    se = (
+        math.sqrt(RANDOM_SPECIAL_RATE * (1.0 - RANDOM_SPECIAL_RATE) / count)
+        if count > 0
+        else 0.0
+    )
+    return {
+        "baseline": RANDOM_SPECIAL_RATE,
+        "deviation": deviation,
+        "z": deviation / se if se > 0 else 0.0,
+    }
+
+
+def constraint_coverage_stats(draws: Sequence[Sequence[int]]) -> Dict[str, object]:
+    """P1-2/P2: coverage of the pick constraints on historical winning numbers."""
+    total = len(draws)
+    parity_violations = 0
+    zone_violations = 0
+    sum_violations = 0
+    covered = 0
+    for numbers in draws:
+        if not _odd_even_ok(numbers):
+            parity_violations += 1
+        if not _zone_limit_ok(numbers):
+            zone_violations += 1
+        if not (95 <= sum(numbers) <= 205):
+            sum_violations += 1
+        if _satisfies_constraints(numbers):
+            covered += 1
+    return {
+        "total": total,
+        "covered": covered,
+        "coverage_rate": covered / total if total else 0.0,
+        "parity_violations": parity_violations,
+        "zone_violations": zone_violations,
+        "sum_violations": sum_violations,
+    }
+
+
+def summary_stats(conn: sqlite3.Connection) -> Dict[str, object]:
+    """P0-3: baselines, 95% CI, corrected z and time-stratified z per strategy."""
+    rows = conn.execute(
+        """
+        SELECT r.strategy, r.hit_count, r.hit_count_10, r.hit_count_14, r.hit_count_20,
+               COALESCE(r.special_hit, 0) AS special_hit,
+               SUBSTR(d.draw_date, 1, 4) AS year
+        FROM prediction_runs r
+        LEFT JOIN draws d ON d.issue_no = r.issue_no
+        WHERE r.status = 'REVIEWED'
+        """
+    ).fetchall()
+    grouped: Dict[str, List[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(str(row["strategy"]), []).append(row)
+
+    strategies: List[Dict[str, object]] = []
+    for strategy in sorted(grouped):
+        items = grouped[strategy]
+        n = len(items)
+        avg_hit = sum(float(r["hit_count"] or 0) for r in items) / n
+        se = math.sqrt(NULL_HIT_VARIANCE / n)
+        z = (avg_hit - RANDOM_MAIN_HITS) / se if se > 0 else 0.0
+        ci_half = 1.96 * se
+        special_rate = sum(float(r["special_hit"] or 0) for r in items) / n
+        special_diag = special_rate_diagnostics(n, special_rate)
+        pool_avgs = {
+            size: sum(float(r[f"hit_count_{size}"] or 0) for r in items) / n
+            for size in (10, 14, 20)
+        }
+        period_z: Dict[str, Optional[float]] = {}
+        for start_year, end_year, label in PERIOD_STRATA:
+            subset = [
+                r for r in items
+                if r["year"] and start_year <= int(str(r["year"])) <= end_year
+            ]
+            if not subset:
+                period_z[label] = None
+                continue
+            period_avg = sum(float(r["hit_count"] or 0) for r in subset) / len(subset)
+            period_se = math.sqrt(NULL_HIT_VARIANCE / len(subset))
+            period_z[label] = (period_avg - RANDOM_MAIN_HITS) / period_se if period_se > 0 else 0.0
+        strategies.append(
+            {
+                "strategy": strategy,
+                "count": n,
+                "avg_hit": avg_hit,
+                "ci95_low": avg_hit - ci_half,
+                "ci95_high": avg_hit + ci_half,
+                "excess": avg_hit - RANDOM_MAIN_HITS,
+                "z": z,
+                "significant": abs(z) >= SIGNIFICANCE_Z_THRESHOLD,
+                "prize_3plus_rate": sum(1 for r in items if int(r["hit_count"] or 0) >= 3) / n,
+                "pool_avg_hits": pool_avgs,
+                "special_rate": special_rate,
+                "special_deviation": special_diag["deviation"],
+                "special_z": special_diag["z"],
+                "period_z": period_z,
+            }
+        )
+    return {
+        "baselines": {
+            "avg_hits": RANDOM_MAIN_HITS,
+            "hit_variance": NULL_HIT_VARIANCE,
+            "prize_3plus": PRIZE3_BASELINE,
+            "pool_hits": dict(POOL_BASELINE_HITS),
+            "special_rate": RANDOM_SPECIAL_RATE,
+            "bonferroni_z": SIGNIFICANCE_Z_THRESHOLD,
+            "strategy_count": len(STRATEGY_IDS),
+        },
+        "strategies": strategies,
+    }
+
+
 # Exact hypergeometric null for main-6 hits of any fixed 6-number pool:
 # N=49 total numbers, K=6 chosen numbers, n=6 drawn without replacement.
 # Var = n*(K/N)*(1-K/N)*(N-n)/(N-1), smaller than the Bernoulli approximation
 # by factor (N-n)/(N-1) = 43/48, so the legacy z is ~5.6% conservative.
 LEGACY_HIT_VARIANCE = 6.0 * RANDOM_MAIN_RATE * (1.0 - RANDOM_MAIN_RATE)
 NULL_HIT_VARIANCE = LEGACY_HIT_VARIANCE * (43.0 / 48.0)
+# P0-3: exact hypergeometric baselines for review/overview display.
+PRIZE3_BASELINE = sum(math.comb(6, k) * math.comb(43, 6 - k) for k in range(3, 7)) / math.comb(49, 6)
+POOL_BASELINE_HITS = {size: size * RANDOM_MAIN_RATE for size in (6, 10, 14, 20)}
+PERIOD_STRATA = ((2020, 2022, "2020-22"), (2023, 2024, "2023-24"), (2025, 2026, "2025-26"))
 MC_DEFAULT_RUNS = 10_000
 MC_DEFAULT_SEED = 42
 MC_CHUNK_SEASONS = 200
@@ -3418,15 +4506,6 @@ def print_bayes_decision_diagnostics(report: Dict[str, object]) -> None:
         )
 
 
-ENSEMBLE_MEMBER_IDS = (
-    "balanced_v1",
-    "hot_v1",
-    "cold_rebound_v1",
-    "momentum_v1",
-    "pattern_mined_v1",
-)
-
-
 def ensemble_integration_diagnostics(conn: sqlite3.Connection) -> List[Dict[str, object]]:
     """Paired test: does each combination strategy beat the mean of its members?
 
@@ -3455,12 +4534,13 @@ def ensemble_integration_diagnostics(conn: sqlite3.Connection) -> List[Dict[str,
     ensembles = ("ensemble_v2", "ensemble_v3", ADAPTIVE_STRATEGY_ID)
     result: List[Dict[str, object]] = []
     for ens in ensembles:
+        reference_ids = ADAPTIVE_EXPERT_IDS if ens == ADAPTIVE_STRATEGY_ID else ENSEMBLE_MEMBER_IDS
         diffs: List[float] = []
         for issue, scores in by_issue.items():
             if ens not in scores:
                 continue
-            members = [scores[s] for s in ENSEMBLE_MEMBER_IDS if s in scores]
-            if len(members) < len(ENSEMBLE_MEMBER_IDS):
+            members = [scores[s] for s in reference_ids if s in scores]
+            if len(members) < len(reference_ids):
                 continue
             diffs.append(scores[ens] - sum(members) / len(members))
         n = len(diffs)
@@ -3470,7 +4550,7 @@ def ensemble_integration_diagnostics(conn: sqlite3.Connection) -> List[Dict[str,
         var = sum((d - mean_diff) ** 2 for d in diffs) / (n - 1)
         se = math.sqrt(var / n)
         # Zero variance with a nonzero mean is a deterministic gain/loss.
-        z = mean_diff / se if se else (math.copysign(1e9, mean_diff) if mean_diff else 0.0)
+        z = mean_diff / se if se else (math.copysign(PAIRED_EXACT_Z, mean_diff) if mean_diff else 0.0)
         if abs(z) >= SIGNIFICANCE_Z_THRESHOLD:
             verdict = "集成增益显著" if z > 0 else "显著劣于成员均值"
         elif abs(z) >= 2.0:
@@ -3522,7 +4602,7 @@ def meta_ensemble_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
         var = sum((d - mean) ** 2 for d in diffs) / (n - 1) if n > 1 else 0.0
         se = math.sqrt(var / n)
         # Zero variance with a nonzero mean is a deterministic gain/loss.
-        z = mean / se if se else (math.copysign(1e9, mean) if mean else 0.0)
+        z = mean / se if se else (math.copysign(PAIRED_EXACT_Z, mean) if mean else 0.0)
         return {"n": n, "gain": mean / 6.0, "z": z}
 
     # v3 vs v2
@@ -3541,7 +4621,10 @@ def meta_ensemble_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
         for s in by_issue.values()
         if ADAPTIVE_STRATEGY_ID in s and all(e in s for e in ADAPTIVE_EXPERT_IDS)
     ]
-    ad_stats = pair_stats(ad_pairs) if ad_pairs else {"n": 0, "gain": 0.0, "z": 0.0}
+    if not ad_pairs:
+        ad_stats = {"n": 0, "gain": 0.0, "z": 0.0}
+    else:
+        ad_stats = pair_stats(ad_pairs)
 
     def verdict(st: Dict[str, float]) -> str:
         if st["n"] < 2:
@@ -3554,53 +4637,78 @@ def meta_ensemble_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
             return "边缘（可能是噪声）"
         return "与参照无异"
 
+    v3_verdict = verdict(v3_stats)
+    adaptive_verdict = verdict(ad_stats)
+    if v3_stats["n"] < 2 or ad_stats["n"] < 2:
+        overall = "样本不足，暂维持当前元集成结构"
+    elif v3_verdict == "增益显著" or adaptive_verdict == "增益显著":
+        overall = f"检测到显著增益（v3={v3_verdict}，自适应={adaptive_verdict}），建议进一步样本外验证"
+    else:
+        overall = f"无显著增益（v3={v3_verdict}，自适应={adaptive_verdict}），维持当前元集成结构"
     return {
         "v3_vs_v2": v3_stats,
-        "v3_verdict": verdict(v3_stats),
+        "v3_verdict": v3_verdict,
         "adaptive_vs_base": ad_stats,
-        "adaptive_verdict": verdict(ad_stats),
-        "verdict": "无样本外证据支持改动，维持当前元集成结构",
+        "adaptive_verdict": adaptive_verdict,
+        "verdict": overall,
     }
+
+
+def _expert_history_desc(main: List[List[int]], position: int, window: int = 200) -> List[List[int]]:
+    """Newest-first slice strictly before ``main[position]`` (ascending input)."""
+    if position <= 0:
+        return []
+    return [main[j] for j in range(position - 1, max(-1, position - 1 - window), -1)]
 
 
 def coherence_structure_diagnostics(conn: sqlite3.Connection) -> Dict[str, object]:
     """Descriptive snapshot of the adaptive ensemble's coherence weights.
 
-    Reconstructs each expert's rank map from that issue's stored MAIN picks and
-    computes the coherence weights exactly as generate_adaptive_strategy does.
-    This is a no-look-ahead, read-only snapshot: it uses the picks saved FOR each
-    issue (which contain no information about that issue's draw). It reports WHO
-    the current conformist rule rewards; the out-of-sample direction/coefficient
-    tests live in analyze_coherence.py.
+    Recomputes each expert's full 49-number score map from draws strictly before
+    the issue (newest-first, no look-ahead), converts it to the full percentile
+    rank map and computes coherence weights with the exact
+    ``_adaptive_coherence_weights`` rule used by generate_adaptive_strategy.
+    Reports WHO the current conformist rule rewards; out-of-sample direction /
+    coefficient tests live in analyze_coherence.py.
     """
     placeholders = ",".join("?" for _ in ADAPTIVE_EXPERT_IDS)
-    rows = conn.execute(
+    issue_rows = conn.execute(
         f"""
-        SELECT r.issue_no, r.strategy, p.number, p.rank
-        FROM prediction_runs r
-        JOIN prediction_picks p ON p.run_id = r.id AND p.pick_type='MAIN'
-        WHERE r.status='REVIEWED' AND r.strategy IN ({placeholders})
-        ORDER BY r.issue_no
+        SELECT issue_no
+        FROM prediction_runs
+        WHERE status='REVIEWED' AND strategy IN ({placeholders})
+        GROUP BY issue_no
+        HAVING COUNT(DISTINCT strategy) = ?
+        ORDER BY issue_no
         """,
-        list(ADAPTIVE_EXPERT_IDS),
+        list(ADAPTIVE_EXPERT_IDS) + [len(ADAPTIVE_EXPERT_IDS)],
     ).fetchall()
-    by_issue: Dict[str, Dict[str, Dict[int, float]]] = {}
-    for row in rows:
-        issue = str(row["issue_no"])
-        strategy = str(row["strategy"])
-        rmap = by_issue.setdefault(issue, {}).setdefault(strategy, {})
-        rmap[int(row["number"])] = 1.0 - (int(row["rank"]) - 1) / 6.0
+    if not issue_rows:
+        return {}
+    draw_rows = conn.execute(
+        "SELECT issue_no, numbers_json FROM draws ORDER BY draw_date ASC, issue_no ASC"
+    ).fetchall()
+    main = [json.loads(row["numbers_json"]) for row in draw_rows]
+    position = {str(row["issue_no"]): idx for idx, row in enumerate(draw_rows)}
 
     weight_sums = {strategy: 0.0 for strategy in ADAPTIVE_EXPERT_IDS}
     issues_used = 0
-    for maps in by_issue.values():
-        if len(maps) < len(ADAPTIVE_EXPERT_IDS):
+    for item in issue_rows:
+        issue = str(item["issue_no"])
+        idx = position.get(issue)
+        if idx is None:
             continue
-        full = {
-            strategy: {n: maps[strategy].get(n, 0.0) for n in ALL_NUMBERS}
+        history_desc = _expert_history_desc(main, idx)
+        feature_cache: Dict[int, Dict[str, Dict[int, float]]] = {}
+        rank_maps = {
+            strategy: _percentile_rank_map(
+                generate_strategy(
+                    history_desc, strategy, feature_cache=feature_cache
+                )[3]
+            )
             for strategy in ADAPTIVE_EXPERT_IDS
         }
-        weights = _adaptive_coherence_weights(full)
+        weights = _adaptive_coherence_weights(rank_maps)
         for strategy in ADAPTIVE_EXPERT_IDS:
             weight_sums[strategy] += weights[strategy]
         issues_used += 1
@@ -3608,13 +4716,23 @@ def coherence_structure_diagnostics(conn: sqlite3.Connection) -> Dict[str, objec
     if issues_used == 0:
         return {}
     avg = {strategy: weight_sums[strategy] / issues_used for strategy in ADAPTIVE_EXPERT_IDS}
-    top = max(avg, key=avg.get)
+    top = max(avg, key=avg.get) if hasattr(avg, "get") else max(avg, key=lambda k: avg[k])
+    spread = max(avg.values()) - min(avg.values())
+    if issues_used < 10:
+        verdict = f"样本不足（{issues_used} 期），维持当前结构"
+    elif spread < 0.01:
+        verdict = "各专家权重接近均匀，维持当前结构"
+    else:
+        verdict = (
+            f"当前结构奖励从众，{STRATEGY_LABELS.get(top, top)} 平均权重最高"
+            f"（{avg[top]:.3f}）；方向/系数显著性以 analyze_coherence.py 配对检验为准"
+        )
     return {
         "issues": issues_used,
         "weights": avg,
         "top_strategy": top,
         "direction": "conformist",
-        "verdict": "无样本外证据支持改动，维持当前结构",
+        "verdict": verdict,
     }
 
 
@@ -3639,7 +4757,7 @@ def cold_rebound_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dic
 
     ranks: List[float] = []
     for t in range(80, len(main)):
-        history = main[t - 80:t]  # 80 draws strictly before t
+        history = _expert_history_desc(main, t, 80)  # newest-first, 80 draws before t
         om = _omission_map(history)
         ranked = sorted(om.items(), key=lambda x: x[1], reverse=True)
         win_set = set(main[t])
@@ -3649,7 +4767,7 @@ def cold_rebound_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dic
     if not ranks:
         return {}
     mean_rank = sum(ranks) / len(ranks)
-    se = math.sqrt((48.0 ** 2 / 12.0) / len(ranks))
+    se = math.sqrt(AVG_PICK_RANK_VAR / len(ranks))
     z = (mean_rank - 24.0) / se
     if z <= -SIGNIFICANCE_Z_THRESHOLD:
         verdict = "冷号回补信号显著"
@@ -3683,7 +4801,7 @@ def momentum_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dict[st
 
     ranks: List[float] = []
     for t in range(80, len(main)):
-        history = main[t - 80:t]  # 80 draws strictly before t
+        history = _expert_history_desc(main, t, 80)  # newest-first, 80 draws before t
         mom = _momentum_map(history)
         ranked = sorted(mom.items(), key=lambda x: x[1], reverse=True)
         win_set = set(main[t])
@@ -3693,7 +4811,7 @@ def momentum_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dict[st
     if not ranks:
         return {}
     mean_rank = sum(ranks) / len(ranks)
-    se = math.sqrt((48.0 ** 2 / 12.0) / len(ranks))
+    se = math.sqrt(AVG_PICK_RANK_VAR / len(ranks))
     z = (mean_rank - 24.0) / se
     if z <= -SIGNIFICANCE_Z_THRESHOLD:
         verdict = "近期动量信号显著"
@@ -3727,7 +4845,7 @@ def hot_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dict[str, ob
 
     ranks: List[float] = []
     for t in range(80, len(main)):
-        history = main[t - 80:t]  # 80 draws strictly before t
+        history = _expert_history_desc(main, t, 80)  # newest-first, 80 draws before t
         freq = _freq_map(history)
         ranked = sorted(freq.items(), key=lambda x: x[1], reverse=True)
         win_set = set(main[t])
@@ -3737,7 +4855,7 @@ def hot_diagnostics(conn: sqlite3.Connection, *, limit: int = 0) -> Dict[str, ob
     if not ranks:
         return {}
     mean_rank = sum(ranks) / len(ranks)
-    se = math.sqrt((48.0 ** 2 / 12.0) / len(ranks))
+    se = math.sqrt(AVG_PICK_RANK_VAR / len(ranks))
     z = (mean_rank - 24.0) / se
     if z <= -SIGNIFICANCE_Z_THRESHOLD:
         verdict = "热号信号显著"
@@ -3761,21 +4879,29 @@ VOTE_RULE_LABELS = {
     "reciprocal": "排名倒数",
     "mean_score": "分数均值",
 }
-_VOTE_MEMBER_CONFIGS: Tuple[Dict[str, float], ...] = (
-    {"window": 80.0, "w_freq": 0.8, "w_omit": 0.0, "w_mom": 0.2},
-    {"window": 80.0, "w_freq": 0.0, "w_omit": 0.7, "w_mom": 0.3},
-    {"window": 80.0, "w_freq": 0.1, "w_omit": 0.0, "w_mom": 0.9},
-    {"window": 80.0, "w_freq": 0.4, "w_omit": 0.3, "w_mom": 0.2, "w_pair": 0.05, "w_zone": 0.05},
-    _default_mined_config(),
-)
+_VOTE_MEMBER_ORDER = ("hot_v1", "cold_rebound_v1", "momentum_v1", "balanced_v1")
+
+
+def _vote_member_configs(
+    mined_cfg: Optional[Dict[str, float]] = None,
+) -> Tuple[Dict[str, float], ...]:
+    configs = [
+        dict(STRATEGY_SPECS[strategy].config or {})
+        for strategy in _VOTE_MEMBER_ORDER
+    ]
+    configs.append(dict(mined_cfg) if mined_cfg is not None else _default_mined_config())
+    return tuple(configs)
+
+
+_VOTE_MEMBER_CONFIGS: Tuple[Dict[str, float], ...] = _vote_member_configs()
 
 
 def _vote_score_by_rule(score_maps: Sequence[Dict[int, float]], rule: str) -> Dict[int, float]:
     """Aggregate equal-weight member score maps into votes under `rule`.
 
-    This is a diagnostic helper only — the live ensemble still uses
-    _rank_vote_score (borda_full). It exists so diagnostics and analyze_vote.py
-    share one definition of each candidate rule.
+    Single implementation of every candidate aggregation rule; live ensemble
+    uses ``borda_full`` via ``_rank_vote_score`` and analyze_vote.py imports
+    this helper.
     """
     votes = {n: 0.0 for n in ALL_NUMBERS}
     for scores in score_maps:
@@ -3814,10 +4940,16 @@ def vote_aggregation_diagnostics(conn: sqlite3.Connection, *, limit: int = 700) 
         return []
     start = max(80, len(main) - limit) if limit > 0 else 80
     rules = tuple(VOTE_RULE_LABELS)
+    member_configs = _vote_member_configs(cached_mined_config(conn))
+    max_window = max(20, max(int(cfg.get("window", 80)) for cfg in member_configs))
     pairs: Dict[str, List[Tuple[int, int]]] = {r: [] for r in rules}
     for t in range(start, len(main)):
-        history = [main[j] for j in range(t - 1, -1, -1)]
-        score_maps = [_apply_weight_config(history, cfg, "vote")[3] for cfg in _VOTE_MEMBER_CONFIGS]
+        history = _expert_history_desc(main, t, max_window)
+        feature_cache: Dict[int, Dict[str, Dict[int, float]]] = {}
+        score_maps = [
+            _apply_weight_config(history, cfg, "vote", feature_cache=feature_cache)[3]
+            for cfg in member_configs
+        ]
         cur_picks = {n for n, _, _, _ in _pick_top_six(_vote_score_by_rule(score_maps, "borda_full"), "vote")}
         cur_hit = len(cur_picks & set(main[t]))
         for r in rules:
@@ -3836,7 +4968,7 @@ def vote_aggregation_diagnostics(conn: sqlite3.Connection, *, limit: int = 700) 
         mean = sum(diffs) / n
         var = sum((x - mean) ** 2 for x in diffs) / (n - 1)
         se = math.sqrt(var / n)
-        z = mean / se if se else 0.0
+        z = mean / se if se else (math.copysign(PAIRED_EXACT_Z, mean) if mean else 0.0)
         gain = mean / 6.0
         if z >= SIGNIFICANCE_Z_THRESHOLD and gain > 0:
             verdict = "显著优于当前"
@@ -3917,7 +5049,7 @@ def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
         """
     ).fetchall()
     patched = 0
-    history_cache: Dict[str, List[List[int]]] = {}
+    history_cache: Dict[str, Tuple[List[sqlite3.Row], List[List[int]]]] = {}
     mined_cache: Dict[str, Dict[str, float]] = {}
     for run in runs:
         run_id = int(run["id"])
@@ -3931,8 +5063,9 @@ def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
 
         if issue_no not in history_cache:
             rows = load_draw_rows_before_issue(conn, issue_no)
-            history_cache[issue_no] = [json.loads(r["numbers_json"]) for r in rows[-200:]]
-        draws = history_cache[issue_no]
+            # Newest-first history, same contract as generate_predictions.
+            history_cache[issue_no] = (rows, [json.loads(r["numbers_json"]) for r in reversed(rows[-200:])])
+        available_rows, draws = history_cache[issue_no]
         if len(draws) < 20:
             continue
 
@@ -3942,13 +5075,38 @@ def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
         ).fetchall()
         main_set = {int(r["number"]) for r in mains}
         strategy_name = str(run["strategy"])
-        if strategy_name == "pattern_mined_v1":
-            if issue_no not in mined_cache:
-                mined_cache[issue_no] = mine_pattern_config_from_rows(load_draw_rows_before_issue(conn, issue_no))
-            cfg = mined_cache[issue_no]
+        get_strategy_spec(strategy_name)  # reject unknown strategies explicitly
+        if issue_no not in mined_cache:
+            mined_cache[issue_no] = mined_config_for_history(available_rows)
+        cfg = mined_cache[issue_no]
+
+        feature_cache: Dict[int, Dict[str, Dict[int, float]]] = {}
+        if strategy_name == ADAPTIVE_STRATEGY_ID:
+            expert_maps = {
+                expert: generate_strategy(
+                    draws, expert, mined_config=cfg, feature_cache=feature_cache
+                )[3]
+                for expert in ADAPTIVE_EXPERT_IDS
+            }
+            result = generate_adaptive_strategy(conn, issue_no, expert_maps)
+        elif strategy_name == ADAPTIVE_ENSEMBLE_STRATEGY_ID:
+            expert_maps = {
+                expert: generate_strategy(
+                    draws, expert, mined_config=cfg, feature_cache=feature_cache
+                )[3]
+                for expert in ADAPTIVE_EXPERT_IDS
+            }
+            adaptive_map = generate_adaptive_strategy(conn, issue_no, expert_maps)[3]
+            result = generate_strategy(
+                draws,
+                strategy_name,
+                mined_config=cfg,
+                adaptive_score_map=adaptive_map,
+                feature_cache=feature_cache,
+            )
         else:
-            cfg = None
-        _, special_number, special_score, _ = generate_strategy(draws, strategy_name, mined_config=cfg)
+            result = generate_strategy(draws, strategy_name, mined_config=cfg)
+        _, special_number, special_score, _ = result
 
         if special_number in main_set:
             for n in ALL_NUMBERS:
@@ -3973,18 +5131,20 @@ def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
 
 def print_recommendation_sheet(conn: sqlite3.Connection, limit: int = 8) -> None:
     rows = get_pending_runs(conn, limit=limit)
-    print("\n6/10/14/20 推荐单:")
+    print(f"\n6/10/14/20 推荐单（{SPECIAL_REFERENCE_NOTE}）:")
     if not rows:
         print("  (空)")
         return
 
+    mining_diag = mining_diagnostics(conn)
+    adaptive_status = adaptive_cold_start_report(conn)
     for r in rows:
         mains, special = get_picks_for_run(conn, int(r["id"]))
         pool6 = [int(n) for n in mains]
         pool10 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 10) or pool6)]
         pool14 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 14) or pool6)]
         pool20 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 20) or pool6)]
-        strategy_name = STRATEGY_LABELS.get(r["strategy"], r["strategy"])
+        strategy_name = strategy_display_label(str(r["strategy"]), mining_diag, adaptive_status)
         special_text = _fmt_num(special) if special is not None else "--"
         p6 = " ".join(_fmt_num(n) for n in pool6)
         p10 = " ".join(_fmt_num(n) for n in pool10)
@@ -4016,31 +5176,51 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
 
     print_recommendation_sheet(conn, limit=8)
 
+    diag = mining_diagnostics(conn)
+    adaptive_status = adaptive_cold_start_report(conn)
+    if not adaptive_status["enabled"]:
+        print(f"\n自适应状态: {adaptive_status['note']}")
     print("\n策略平均主号命中率（命中数/6）:")
     print(
         f"  随机基准: 命中率6={RANDOM_MAIN_RATE * 100:.2f}% ({RANDOM_MAIN_HITS:.4f} 个/期) "
         f"| 特别号={RANDOM_SPECIAL_RATE * 100:.2f}% | N号池=N/49"
     )
+    print(
+        f"  精确基线: 平均命中={RANDOM_MAIN_HITS:.4f} 池10/14/20="
+        f"{POOL_BASELINE_HITS[10]:.3f}/{POOL_BASELINE_HITS[14]:.3f}/{POOL_BASELINE_HITS[20]:.3f} "
+        f"| P(X>=3)={PRIZE3_BASELINE * 100:.3f}% | 特别号={RANDOM_SPECIAL_RATE:.4f} "
+        f"| Bonferroni 门槛({len(STRATEGY_IDS)} 策略)={SIGNIFICANCE_Z_THRESHOLD:g}"
+    )
     stats = get_review_stats(conn)
     if not stats:
         print("  (暂无复盘)")
     for s in stats:
-        strategy_name = STRATEGY_LABELS.get(s["strategy"], s["strategy"])
+        strategy_name = strategy_display_label(str(s["strategy"]), diag, adaptive_status)
+        special_diag = special_rate_diagnostics(int(s["c"]), float(s["special_rate"] or 0))
         print(
             f"  - {strategy_name}: 次数={s['c']} 平均命中={s['avg_hit']:.2f} "
             f"命中率6={s['avg_rate'] * 100:.2f}% 10={float(s['avg_rate_10'] or 0) * 100:.2f}% "
             f"14={float(s['avg_rate_14'] or 0) * 100:.2f}% 20={float(s['avg_rate_20'] or 0) * 100:.2f}% "
-            f"特别号命中率={s['special_rate'] * 100:.2f}% 至少中1个={s['hit1_rate'] * 100:.2f}% 至少中2个={s['hit2_rate'] * 100:.2f}%"
+            f"特别号命中率={s['special_rate'] * 100:.2f}% (偏差={special_diag['deviation'] * 100:+.2f}% "
+            f"z={special_diag['z']:+.2f}) 至少中1个={s['hit1_rate'] * 100:.2f}% 至少中2个={s['hit2_rate'] * 100:.2f}%"
         )
-    print("\n相对随机基准的显著性检验 (8 策略需 |z| >= 2.73):")
+    print(f"\n相对随机基准的显著性检验 (Bonferroni 门槛 {SIGNIFICANCE_Z_THRESHOLD:g}, 附 95% CI 与时段分层 z):")
+    summary = summary_stats(conn)
+    summary_by_strategy = {str(item["strategy"]): item for item in summary["strategies"]}
     for sig in strategy_significance(conn):
-        label = STRATEGY_LABELS.get(str(sig["strategy"]), str(sig["strategy"]))
+        key = str(sig["strategy"])
+        label = strategy_display_label(key, diag, adaptive_status)
+        item = summary_by_strategy.get(key, {})
+        strata = " ".join(
+            f"{period}={('n/a' if item.get('period_z', {}).get(period) is None else format(float(item['period_z'][period]), '+.2f'))}"
+            for _, _, period in PERIOD_STRATA
+        )
         print(
             f"  - {label}: 命中={float(sig['avg_hit']):.3f} "
-            f"超额={float(sig['excess']):+.3f} z={float(sig['z']):+.2f} {sig['verdict']}"
+            f"95%CI=[{float(item.get('ci95_low', 0)):.3f}, {float(item.get('ci95_high', 0)):.3f}] "
+            f"超额={float(sig['excess']):+.3f} z={float(sig['z']):+.2f} {sig['verdict']} | {strata}"
         )
 
-    diag = mining_diagnostics(conn)
     print(f"\n规律挖掘诊断 (walk-forward 选参验证, 需 z >= {MINED_SELECTION_Z:g}):")
     if not diag:
         print("  暂无挖掘记录")
@@ -4053,7 +5233,9 @@ def print_dashboard(conn: sqlite3.Connection) -> None:
         )
         print(
             f"  样本外平均增益={float(diag.get('mean_oos_gain', 0) or 0):+.4f} "
-            f"z={float(diag.get('z', 0) or 0):+.2f} | {diag.get('verdict', '--')}"
+            f"z={float(diag.get('z', 0) or 0):+.2f} "
+            f"折间稳定={diag.get('stable', '--')} 增益标准差={float(diag.get('oos_gain_std', 0) or 0):.4f} "
+            f"| {diag.get('verdict', '--')}"
         )
 
     ens_diag = ensemble_integration_diagnostics(conn)
@@ -4155,6 +5337,151 @@ def refresh_after_sync(
     return mined_cfg, reviewed, bt_issues, bt_runs, issue, patched
 
 
+def _verify_review_fields(conn: sqlite3.Connection) -> List[str]:
+    """P2: recompute every REVIEWED hit field from picks/pools (no future data)."""
+    draws = {
+        str(row["issue_no"]): (set(json.loads(row["numbers_json"])), int(row["special_number"]))
+        for row in conn.execute("SELECT issue_no, numbers_json, special_number FROM draws").fetchall()
+    }
+    runs = conn.execute(
+        """
+        SELECT id, issue_no, strategy, hit_count, hit_rate,
+               hit_count_10, hit_rate_10, hit_count_14, hit_rate_14,
+               hit_count_20, hit_rate_20, special_hit
+        FROM prediction_runs WHERE status = 'REVIEWED'
+        """
+    ).fetchall()
+    diffs: List[str] = []
+    for run in runs:
+        draw = draws.get(str(run["issue_no"]))
+        if draw is None:
+            diffs.append(f"run {run['id']}: missing draw {run['issue_no']}")
+            continue
+        winning, winning_special = draw
+        mains, special = get_picks_for_run(conn, int(run["id"]))
+        expected = {
+            "hit_count": sum(1 for n in mains if n in winning),
+            "hit_rate": round(sum(1 for n in mains if n in winning) / 6.0, 4),
+            "hit_count_10": _pool_hit_count(get_pool_numbers_for_run(conn, int(run["id"]), 10) or mains, winning),
+            "hit_count_14": _pool_hit_count(get_pool_numbers_for_run(conn, int(run["id"]), 14) or mains, winning),
+            "hit_count_20": _pool_hit_count(get_pool_numbers_for_run(conn, int(run["id"]), 20) or mains, winning),
+            "special_hit": 1 if (special is not None and int(special) == winning_special) else 0,
+        }
+        expected["hit_rate_10"] = round(expected["hit_count_10"] / 6.0, 4)
+        expected["hit_rate_14"] = round(expected["hit_count_14"] / 6.0, 4)
+        expected["hit_rate_20"] = round(expected["hit_count_20"] / 6.0, 4)
+        for field, value in expected.items():
+            actual = run[field]
+            if actual is None or abs(float(actual) - float(value)) > 1e-9:
+                diffs.append(f"run {run['id']} ({run['issue_no']}/{run['strategy']}) {field}: {actual} != {value}")
+    return diffs
+
+
+def _prediction_snapshot(conn: sqlite3.Connection, issue_no: str) -> Dict[str, Dict[str, object]]:
+    rows = conn.execute(
+        "SELECT id, strategy FROM prediction_runs WHERE issue_no = ? ORDER BY strategy",
+        (issue_no,),
+    ).fetchall()
+    snapshot: Dict[str, Dict[str, object]] = {}
+    for row in rows:
+        run_id = int(row["id"])
+        picks = conn.execute(
+            "SELECT pick_type, number, rank, score FROM prediction_picks WHERE run_id = ? ORDER BY rank ASC",
+            (run_id,),
+        ).fetchall()
+        main_picks = [
+            (int(p["number"]), int(p["rank"]), round(float(p["score"]), 9))
+            for p in picks if p["pick_type"] in (None, "MAIN")
+        ]
+        special_picks = [
+            (int(p["number"]), round(float(p["score"]), 9))
+            for p in picks if p["pick_type"] == "SPECIAL"
+        ]
+        snapshot[str(row["strategy"])] = {
+            "main": main_picks,
+            "special": special_picks,
+            "pools": {
+                size: get_pool_numbers_for_run(conn, run_id, size)
+                for size in POOL_SIZES
+            },
+        }
+    return snapshot
+
+
+def cmd_verify_predictions(args: argparse.Namespace) -> None:
+    """P2: verify reproducibility, review fields, constraint coverage and baselines."""
+    if not database_exists(args.db):
+        raise FileNotFoundError(f"Parquet database not found: {args.db}")
+    conn = connect_db(args.db)
+    try:
+        audit = audit_legacy_tables(conn, limit=args.sql_limit)
+        latest = get_latest_draw(conn)
+        if not latest:
+            raise RuntimeError("No draws found in database")
+        target_issue = args.issue or next_issue(str(latest["issue_no"]), str(latest["draw_date"]))
+
+        # Reproduce live predictions on an isolated copy (never mutate the real DB).
+        with tempfile.TemporaryDirectory(prefix="marksix_verify_") as tmp_dir:
+            copy_db = os.path.join(tmp_dir, "parquet_data")
+            shutil.copytree(args.db, copy_db)
+            copy_conn = connect_db(copy_db)
+            try:
+                reproduced_issue = generate_predictions(copy_conn, target_issue)
+                real_snapshot = _prediction_snapshot(conn, target_issue)
+                copy_snapshot = _prediction_snapshot(copy_conn, reproduced_issue)
+            finally:
+                copy_conn.close()
+        mismatches: List[str] = []
+        if set(real_snapshot) != set(copy_snapshot):
+            mismatches.append(
+                f"strategy set drift: real={sorted(real_snapshot)} copy={sorted(copy_snapshot)}"
+            )
+        for strategy in sorted(set(real_snapshot) & set(copy_snapshot)):
+            for field in ("main", "special", "pools"):
+                if real_snapshot[strategy][field] != copy_snapshot[strategy][field]:
+                    mismatches.append(f"{target_issue}/{strategy} {field} mismatch")
+        print(f"[verify] 可复现 {len(real_snapshot) - len(mismatches)}/{len(real_snapshot)} (期号 {target_issue})")
+
+        review_diffs = _verify_review_fields(conn)
+        print(f"[verify] 复盘差异 {len(review_diffs)}")
+        for item in (mismatches + review_diffs)[:20]:
+            print(f"  - {item}")
+        for finding in audit:
+            print(f"  - SQL 审计异常: {finding}")
+
+        draws = [json.loads(r["numbers_json"]) for r in _draws_ordered_asc(conn)]
+        coverage = constraint_coverage_stats(draws)
+        print(
+            f"[verify] 约束覆盖 {coverage['covered']}/{coverage['total']} "
+            f"({coverage['coverage_rate'] * 100:.2f}%) | 奇偶违规={coverage['parity_violations']} "
+            f"分区违规={coverage['zone_violations']} 和值违规={coverage['sum_violations']}"
+        )
+
+        summary = summary_stats(conn)
+        base = summary["baselines"]
+        print(
+            f"[verify] 基线对比表: 平均命中={base['avg_hits']:.4f} "
+            f"池10/14/20={base['pool_hits'][10]:.3f}/{base['pool_hits'][14]:.3f}/{base['pool_hits'][20]:.3f} "
+            f"P(X>=3)={base['prize_3plus'] * 100:.3f}% 特别号={base['special_rate']:.4f} "
+            f"Bonferroni(8策略)={base['bonferroni_z']:g}"
+        )
+        for item in summary["strategies"]:
+            strata = " ".join(
+                f"{period}={('n/a' if item['period_z'][period] is None else format(float(item['period_z'][period]), '+.2f'))}"
+                for _, _, period in PERIOD_STRATA
+            )
+            print(
+                f"  - {strategy_display_label(item['strategy'])}: n={item['count']} "
+                f"命中={item['avg_hit']:.4f} 95%CI=[{item['ci95_low']:.4f}, {item['ci95_high']:.4f}] "
+                f"z={item['z']:+.2f} P(X>=3)={item['prize_3plus_rate'] * 100:.3f}% "
+                f"特别号={item['special_rate'] * 100:.2f}% (z={item['special_z']:+.2f}) | {strata}"
+            )
+        if mismatches or review_diffs or audit:
+            raise SystemExit(1)
+    finally:
+        conn.close()
+
+
 def cmd_check(args: argparse.Namespace) -> None:
     if not database_exists(args.db):
         raise FileNotFoundError(f"Parquet database not found: {args.db}")
@@ -4221,6 +5548,9 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
         elif args.source == "marksix6":
             records = fetch_marksix6_records(args.marksix6_url)
             total, inserted, updated = sync_from_records(conn, records, source="marksix6_api")
+        elif args.source == "github":
+            records = fetch_github_dataset_records(args.github_dataset_url)
+            total, inserted, updated = sync_from_records(conn, records, source="github_dataset_api")
         elif args.source == "auto":
             records, source_label, used_url = fetch_online_records_with_multi_fallback(
                 args.official_url,
@@ -4228,6 +5558,8 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
                 third_party_max_pages=args.third_party_max_pages,
                 marksix6_url=args.marksix6_url,
                 lottery_hk_url=args.lottery_hk_url,
+                github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
+                prefer_full_history=not has_any_draw(conn),
             )
             total, inserted, updated = sync_from_records(conn, records, source=source_label)
             print(f"Bootstrap source: {used_url}")
@@ -4290,6 +5622,17 @@ def cmd_sync(args: argparse.Namespace) -> None:
             total, inserted, updated = sync_from_records(conn, records, source="marksix6_api")
             source_label = "marksix6_api"
             used_source_url = args.marksix6_url
+        elif args.source == "github":
+            records = fetch_github_dataset_records(args.github_dataset_url)
+            if args.require_continuity:
+                missing = missing_issues_since_latest(conn, records)
+                if missing:
+                    raise RuntimeError(
+                        f"Continuity check failed. Missing {len(missing)} issues, sample={','.join(missing[:10])}"
+                    )
+            total, inserted, updated = sync_from_records(conn, records, source="github_dataset_api")
+            source_label = "github_dataset_api"
+            used_source_url = args.github_dataset_url
         elif args.source in ("auto", "latest"):
             was_empty = not has_any_draw(conn)
             if args.source == "latest" and not was_empty:
@@ -4358,6 +5701,8 @@ def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool
                 third_party_max_pages=args.third_party_max_pages,
                 marksix6_url=args.marksix6_url,
                 lottery_hk_url=args.lottery_hk_url,
+                github_dataset_url=getattr(args, "github_dataset_url", GITHUB_DATASET_API_DEFAULT),
+                prefer_full_history=True,
             )
             sync_from_records(conn, boot_records, source="online_bootstrap")
         except Exception as exc:
@@ -4605,7 +5950,11 @@ def cmd_backtest(args: argparse.Namespace) -> None:
     conn = connect_db(args.db)
     try:
         init_db(conn)
-        mined_cfg = ensure_mined_pattern_config(conn, force=args.remine)
+        if args.remine:
+            # Backtest mines each 50-issue bucket itself; --remine only clears
+            # the persistent cache so the next live ensure recomputes it.
+            set_model_state(conn, MINED_CONFIG_KEY, "")
+            conn.commit()
         issues, runs = run_historical_backtest(
             conn,
             min_history=args.min_history,
@@ -4613,7 +5962,6 @@ def cmd_backtest(args: argparse.Namespace) -> None:
             progress_every=args.progress_every,
         )
         print(f"Backtest done. issues={issues}, strategy_runs={runs}, rebuild={args.rebuild}")
-        print(f"Mined config: {json.dumps(mined_cfg, ensure_ascii=False)}")
     except Exception:
         conn.rollback()
         raise
@@ -4638,9 +5986,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--updata", action="store_true", help=argparse.SUPPRESS)
     p.add_argument(
         "--source",
-        choices=["official", "third_party", "marksix6", "latest", "auto"],
+        choices=["official", "third_party", "marksix6", "github", "latest", "auto"],
         default="auto",
-        help="Data source mode: latest=Marksix6/official first with continuity-aware history fallback",
+        help="Data source mode: latest=Marksix6/official first with continuity-aware history fallback; github=full public dataset",
     )
     p.add_argument("--remine", action="store_true", help="Re-mine pattern config before sync/backtest")
     p.add_argument("--with-backtest", action="store_true", help="Run incremental backtest after sync")
@@ -4667,9 +6015,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot = sub.add_parser("bootstrap", help="Import online history into Parquet and generate next issue predictions")
     p_boot.add_argument(
         "--source",
-        choices=["official", "third_party", "marksix6", "auto"],
+        choices=["official", "third_party", "marksix6", "github", "auto"],
         default="auto",
-        help="Data source mode",
+        help="Data source mode (github imports the full public history dataset)",
     )
     p_boot.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
     p_boot.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
@@ -4692,9 +6040,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser("sync", help="Sync draws into Parquet, review latest, generate next prediction")
     p_sync.add_argument(
         "--source",
-        choices=["official", "third_party", "marksix6", "latest", "auto"],
+        choices=["official", "third_party", "marksix6", "github", "latest", "auto"],
         default="auto",
-        help="Data source mode",
+        help="Data source mode (github imports the full public history dataset)",
     )
     p_sync.add_argument("--official-url", default=OFFICIAL_URL_DEFAULT, help="Official result JSON URL")
     p_sync.add_argument("--marksix6-url", default=MARKSIX6_URL_DEFAULT, help="Marksix6 latest result JSON URL")
@@ -4797,6 +6145,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_freshness.add_argument("--strict", action="store_true", help="Exit non-zero when data is stale or unknown")
     p_freshness.add_argument("--no-record", action="store_true", help="Do not persist the verdict to model_state")
     p_freshness.set_defaults(func=cmd_freshness)
+
+    p_audit = sub.add_parser(
+        "audit-issues",
+        help="Audit issue continuity: format, ordering, gaps, duplicates, cross-field consistency",
+    )
+    p_audit.add_argument("--sql-limit", type=int, default=20, help="Max rows per SQL audit check (default: 20)")
+    p_audit.add_argument(
+        "--probe-sources",
+        action="store_true",
+        help="Also health-check all configured remote sources (network access)",
+    )
+    p_audit.set_defaults(func=cmd_audit_issues)
+
+    p_verify = sub.add_parser(
+        "verify-predictions",
+        help="Verify prediction reproducibility, review fields, constraint coverage and baselines",
+    )
+    p_verify.add_argument("--issue", help="Target issue to reproduce (default: next issue)")
+    p_verify.add_argument("--sql-limit", type=int, default=20, help="Max rows per SQL audit check (default: 20)")
+    p_verify.set_defaults(func=cmd_verify_predictions)
 
     p_check = sub.add_parser("check", help="Check Parquet integrity and strict record invariants")
     p_check.set_defaults(func=cmd_check)
