@@ -38,8 +38,10 @@ LOTTERY_HK_URL_DEFAULT = "https://lottery.hk/en/mark-six/results/"
 GITHUB_DATASET_API_DEFAULT = (
     "https://api.github.com/repos/marksixdata/marksix-draws-dataset/contents/data/hkjc.csv"
 )
-# The final draw of the year falls between December 28 and 31.
-YEAR_END_ROLLOVER_DAY = 28
+# The final draw of the year falls between December 27 and 31 (2020-2026
+# history). From Dec 27 onward the next draw belongs to the new season's 001.
+# Actual holiday schedule is announced by HKJC; sync corrects any mismatch.
+YEAR_END_ROLLOVER_DAY = 27
 THIRD_PARTY_MAX_PAGES_DEFAULT = 60
 THIRD_PARTY_URLS_DEFAULT: List[str] = [
     "https://lottolyzer.com/history/hong-kong/mark-six/page/1/per-page/50/summary-view",
@@ -98,12 +100,13 @@ FRESHNESS_MODAL_NEXT_GAP_DAYS = {0: 3, 1: 2, 2: 3, 4: 4, 3: 2, 5: 3, 6: 2}
 # Extra slack on top of the modal gap before "draw_overdue" is raised, so a
 # single rescheduled draw or a one-day source lag does not fire the alarm.
 FRESHNESS_CALENDAR_GRACE_DAYS = 2.0
-# Season break: the final draw of a year falls between Dec 28 and 31 and the
-# next season starts in early January, so draws from Dec 20 onward are due by
-# Jan 10 of the following year instead of the weekly pattern.
-FRESHNESS_YEAR_END_START = (12, 20)
+# Season break: the final draw of a year falls between Dec 27 and 31 and the
+# next season starts in early January (Jan 2-4), so draws from Dec 27 onward
+# expect the Jan 2 new-season draw plus calendar grace instead of the weekly
+# pattern.
+FRESHNESS_YEAR_END_START = (12, 27)
 FRESHNESS_NEW_SEASON_DUE_MONTH = 1
-FRESHNESS_NEW_SEASON_DUE_DAY = 10
+FRESHNESS_NEW_SEASON_DUE_DAY = 2
 
 
 def _freshness_due_dates(draw_dt: datetime, max_draw_age_days: float) -> Tuple[datetime, str]:
@@ -121,7 +124,8 @@ def _freshness_due_dates(draw_dt: datetime, max_draw_age_days: float) -> Tuple[d
             FRESHNESS_NEW_SEASON_DUE_DAY,
             tzinfo=draw_dt.tzinfo,
         )
-        return max(floor_due, season_due), season_due.date().isoformat()
+        season_due_limit = season_due + timedelta(days=FRESHNESS_CALENDAR_GRACE_DAYS)
+        return max(floor_due, season_due_limit), season_due.date().isoformat()
     gap = FRESHNESS_MODAL_NEXT_GAP_DAYS.get(draw_dt.weekday(), 3)
     next_expected = draw_dt + timedelta(days=gap)
     return max(floor_due, next_expected + timedelta(days=FRESHNESS_CALENDAR_GRACE_DAYS)), next_expected.date().isoformat()
@@ -406,7 +410,7 @@ def assess_freshness(
     Pure read: never mutates the database, so every page render and monitor
     tick sees the real current state. Two independent signals are checked:
       * newest draw past its calendar-based deadline (modal next-draw gap by
-        weekday + grace, extended to Jan 10 across the year-end season break;
+        weekday + grace, extended to Jan 2 + grace across the year-end season break;
         never earlier than ``max_draw_age_days``) -> data is behind;
       * last sync/check older than ``max_check_age_seconds`` -> the automatic
         freshness loop is no longer running.
@@ -2953,6 +2957,32 @@ def load_draw_rows_before_issue(conn: sqlite3.Connection, issue_no: str) -> List
     ]
 
 
+def prune_stale_pending_runs(conn: sqlite3.Connection, target_issue: str) -> int:
+    """Drop PENDING runs superseded by ``target_issue`` (e.g. year-end rollover).
+
+    Only parseable issue numbers strictly older than the active target are
+    pruned; REVIEWED history and future issues are never touched.
+    """
+    target_key = issue_sort_key(target_issue)
+    if target_key is None:
+        return 0
+    stale_ids: List[int] = []
+    for row in conn.execute(
+        "SELECT id, issue_no FROM prediction_runs WHERE status = 'PENDING'"
+    ).fetchall():
+        key = issue_sort_key(str(row["issue_no"]))
+        if key is not None and key < target_key:
+            stale_ids.append(int(row["id"]))
+    if not stale_ids:
+        return 0
+    placeholders = ",".join("?" for _ in stale_ids)
+    conn.execute(f"DELETE FROM prediction_picks WHERE run_id IN ({placeholders})", stale_ids)
+    conn.execute(f"DELETE FROM prediction_pools WHERE run_id IN ({placeholders})", stale_ids)
+    conn.execute(f"DELETE FROM prediction_runs WHERE id IN ({placeholders})", stale_ids)
+    conn.commit()
+    return len(stale_ids)
+
+
 def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = None) -> str:
     row = conn.execute(
         "SELECT issue_no, draw_date FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
@@ -2969,6 +2999,7 @@ def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = Non
         raise RuntimeError("Need at least 20 draws to generate predictions.")
     latest_key = issue_sort_key(latest_issue)
     target_key = issue_sort_key(target_issue)
+    prune_stale_pending_runs(conn, target_issue)
     if latest_key is not None and target_key is not None and target_key <= latest_key:
         mined_cfg = mined_config_for_history(as_of_rows)
     else:

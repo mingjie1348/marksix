@@ -117,7 +117,7 @@ class MarkSixLocalTests(unittest.TestCase):
 
     def test_next_issue_uses_draw_date_for_year_rollover(self) -> None:
         self.assertEqual(marksix.next_issue("26/022", "2026-03-01"), "26/023")
-        self.assertEqual(marksix.next_issue("26/149", "2026-12-27"), "26/150")
+        self.assertEqual(marksix.next_issue("26/137", "2026-12-27"), "27/001")
         self.assertEqual(marksix.next_issue("26/149", "2026-12-28"), "27/001")
         self.assertEqual(marksix.next_issue("26/149", "2026-12-31"), "27/001")
         self.assertEqual(marksix.next_issue("26/149"), "26/150")
@@ -174,7 +174,7 @@ class MarkSixLocalTests(unittest.TestCase):
         self.add_draws(1, 25)
         self.conn.execute(
             "UPDATE draws SET draw_date = ? WHERE issue_no = ?",
-            ("2026-12-28", "26/025"),
+            ("2026-12-27", "26/025"),
         )
         self.conn.commit()
 
@@ -186,6 +186,37 @@ class MarkSixLocalTests(unittest.TestCase):
                 "SELECT COUNT(*) FROM prediction_runs WHERE issue_no = ?", (target_issue,)
             ).fetchone()[0],
             len(marksix.STRATEGY_IDS),
+        )
+
+    def test_generate_predictions_prunes_superseded_pending_issue(self) -> None:
+        self.add_draws(1, 25)
+        self.conn.execute(
+            "UPDATE draws SET draw_date = ? WHERE issue_no = ?",
+            ("2026-12-27", "26/025"),
+        )
+        self.conn.commit()
+        marksix.generate_predictions(self.conn, issue_no="26/026")
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM prediction_runs WHERE issue_no = '26/026'").fetchone()[0],
+            len(marksix.STRATEGY_IDS),
+        )
+
+        target_issue = marksix.generate_predictions(self.conn)
+
+        self.assertEqual(target_issue, "27/001")
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM prediction_runs WHERE issue_no = '26/026'").fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM prediction_runs WHERE issue_no = '27/001'").fetchone()[0],
+            len(marksix.STRATEGY_IDS),
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM prediction_picks WHERE run_id NOT IN (SELECT id FROM prediction_runs)"
+            ).fetchone()[0],
+            0,
         )
 
     def test_parse_csv_rejects_invalid_rows(self) -> None:
@@ -642,8 +673,8 @@ class MarkSixLocalTests(unittest.TestCase):
         self.assertEqual(report["checked_at"], "")
 
     def test_assess_freshness_year_end_season_break_not_overdue(self) -> None:
-        # 26/137 (2026-12-27) is the last draw of the season; before the Jan 10
-        # new-season due date the calendar model must not raise draw_overdue.
+        # 26/137 (2026-12-27) is the last draw of the season; next season's
+        # 27/001 is scheduled for 2027-01-02 with 2 days of calendar grace.
         marksix.upsert_draw(
             self.conn,
             marksix.DrawRecord(issue_no="26/137", draw_date="2026-12-27", numbers=[1, 2, 3, 4, 5, 6], special_number=7),
@@ -656,8 +687,18 @@ class MarkSixLocalTests(unittest.TestCase):
         )
         self.assertEqual(report["status"], "fresh")
         self.assertEqual(report["reasons"], [])
-        self.assertEqual(report["expected_next_draw_date"], "2027-01-10")
-        self.assertEqual(report["overdue_due_date"], "2027-01-10")
+        self.assertEqual(report["next_issue"], "27/001")
+        self.assertEqual(report["expected_next_draw_date"], "2027-01-02")
+        self.assertEqual(report["overdue_due_date"], "2027-01-04")
+        # No draw_overdue through the grace period; fires after the due date.
+        self.assertNotIn(
+            "draw_overdue",
+            marksix.assess_freshness(self.conn, now=datetime(2027, 1, 3, tzinfo=timezone.utc))["reasons"],
+        )
+        self.assertIn(
+            "draw_overdue",
+            marksix.assess_freshness(self.conn, now=datetime(2027, 1, 5, tzinfo=timezone.utc))["reasons"],
+        )
 
     def test_assess_freshness_overdue_after_season_due_date(self) -> None:
         marksix.upsert_draw(

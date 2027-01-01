@@ -70,7 +70,7 @@ python3 marksix_local.py review [--issue 26/022]
 python3 marksix_local.py show
 python3 marksix_local.py backup --output ./backups/marksix-parquet.zip
 python3 marksix_local.py restore --input ./backups/marksix-parquet.zip --force
-python3 marksix_local.py verify-predictions [--issue 26/138]
+python3 marksix_local.py verify-predictions [--issue 27/001]
 python3 marksix_local.py check
 python3 marksix_local.py maintain [--vacuum]
 ```
@@ -138,7 +138,7 @@ python3 web_app.py --host 127.0.0.1 --port 8081
 
 **同步失败处理**：每个写事务在 `commit()` 时执行不变量审计，审计失败或在线同步异常会回滚当前事务并保留库中已有数据，页面降级只读展示，不会因网络故障倒退期号。
 
-**数据新鲜度检测（默认开启）**：`assess_freshness()` 是纯读判定，每次首页渲染与后台检测都会重算，不依赖缓存状态。两个独立信号——最新开奖已过日历化截止时间（`draw_overdue`：按最近一期星期推算下一常规开奖日（周二/周四/周五/周六/周日模态间隔）+ 2 天宽限；年末停开期（12-20 之后）顺延至次年 1 月 10 日新季度开始；判定不会早于旧的固定 4 天下限）、上次同步/检查距今超过 24 小时（`check_overdue` 或 `no_check_signal`）——任一命中即判 `stale`；无开奖数据为 `unknown`，否则 `fresh`。`/api/freshness` 返回 `expected_next_draw_date` 与 `overdue_due_date` 便于监控定位。首页「数据更新」行会显示状态徽标（数据新鲜 / 待更新 / 暂无数据）与判定理由、距最近开奖天数。
+**数据新鲜度检测（默认开启）**：`assess_freshness()` 是纯读判定，每次首页渲染与后台检测都会重算，不依赖缓存状态。两个独立信号——最新开奖已过日历化截止时间（`draw_overdue`：按最近一期星期推算下一常规开奖日（周二/周四/周五/周六/周日模态间隔）+ 2 天宽限；年末停开期（12-27 及之后）顺延至次年 1 月 2 日新赛季首期 + 2 天宽限（1 月 4 日截止）；判定不会早于旧的固定 4 天下限）、上次同步/检查距今超过 24 小时（`check_overdue` 或 `no_check_signal`）——任一命中即判 `stale`；无开奖数据为 `unknown`，否则 `fresh`。`/api/freshness` 返回 `expected_next_draw_date` 与 `overdue_due_date` 便于监控定位。首页「数据更新」行会显示状态徽标（数据新鲜 / 待更新 / 暂无数据）与判定理由、距最近开奖天数。
 
 Web 服务另有一个后台守护线程，启动即检测一次、之后每 600 秒检测一次，**不依赖页面访问**：判定为 `stale` 时会触发一次受冷却期约束的在线同步（与访问触发共用同一并发锁），因此长时间无人访问也能保持数据新鲜。检测结果写入 `freshness_status/checked_at/reason/latest_issue` 状态，可通过 `/api/freshness` 只读端点（含监控线程 `checks`、`sync_triggered`、`running` 快照）或 `python3 marksix_local.py freshness --strict` 供外部监控使用；`--strict` 在 `stale`/`unknown` 时返回非零。
 
@@ -283,7 +283,7 @@ python3 marksix_local.py maintain --vacuum
 - `watch` 每轮失败后会回滚该轮未完成事务，避免半成品数据进入后续轮次。
 - `show` 和 Web 页面为只读操作，不会在查看时补写预测或特别号。
 - 导入数据会校验期号、日期、六个主号唯一性、号码范围及特别号不重复。
-- 期号跨年以实际开奖日期为准：当年最后一期在 12 月 28–31 日开奖时，下一期自动进入下一年 `001` 期；连续性检查允许上一年最后一期直接衔接下一年 `001`，不再按 366 期推算。
+- 期号跨年以实际开奖日期为准：当年最后一期在 12 月 27–31 日开奖时，下一期自动进入下一年 `001` 期（如 `26/137` / 2026-12-27 → `27/001` / 2027-01-02）；具体休市安排以马会公告为准，导入新开奖后自动纠偏。重新生成预测会清理已被跨年替代的过期 PENDING 期，`generate_predictions()` 与 `verify-predictions` 均按该期号执行；连续性检查允许上一年最后一期直接衔接下一年 `001`，不再按 366 期推算。
 - 生成历史期预测时只使用该期之前的数据，避免未来数据泄漏。
 
 ## 算法评估（随机基准与 walk-forward 寻优）
@@ -293,7 +293,7 @@ python3 marksix_local.py maintain --vacuum
 ```bash
 python3 analyze_adaptive.py --json /tmp/adaptive_grid.json
 ```
-- **当前 821 期口径的校准前置条件**：真实库仅 8 条 PENDING（26/138）、0 条 REVIEWED，无法直接校准；默认分段 `[200,572)` / `[572,821)` 会输出 `calibration unavailable / grid not identifiable` 与 `VERDICT: SKIPPED`。需先对副本执行 `backtest --rebuild` 生成完整复盘：
+- **当前 821 期口径的校准前置条件**：真实库仅 8 条 PENDING（27/001）、0 条 REVIEWED，无法直接校准；默认分段 `[200,572)` / `[572,821)` 会输出 `calibration unavailable / grid not identifiable` 与 `VERDICT: SKIPPED`。需先对副本执行 `backtest --rebuild` 生成完整复盘：
 ```bash
 cp -r parquet_data /tmp/marksix_cal
 python3 marksix_local.py --db /tmp/marksix_cal backtest --rebuild
