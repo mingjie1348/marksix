@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import random
 import tempfile
 import unittest
 from datetime import date, timedelta
@@ -314,6 +315,100 @@ class LayeringTests(unittest.TestCase):
         self.assertTrue(config.background_sync)
         self.assertTrue(hasattr(web_app, "create_app"))
         self.assertTrue(hasattr(web_app, "SyncWorker"))
+
+
+class PickAlgorithmTests(unittest.TestCase):
+    """Phase 3+: exact acceleration of constrained picks and mining outcomes."""
+
+    def test_legacy_replacement_matches_bruteforce_scan(self) -> None:
+        from marksix import strategies
+
+        def oracle(top6, alternatives, score_by_num):
+            slots = sorted(
+                range(6), key=lambda idx: (score_by_num[top6[idx]], top6[idx])
+            )
+            for slot in slots:
+                for alt in alternatives:
+                    candidate = list(top6)
+                    candidate[slot] = alt
+                    if strategies._satisfies_constraints(candidate):
+                        return {slot: alt}
+            for a_pos in range(len(slots)):
+                for b_pos in range(a_pos + 1, len(slots)):
+                    i, j = slots[a_pos], slots[b_pos]
+                    for alt_a in alternatives:
+                        for alt_b in alternatives:
+                            if alt_a == alt_b:
+                                continue
+                            candidate = list(top6)
+                            candidate[i] = alt_a
+                            candidate[j] = alt_b
+                            if strategies._satisfies_constraints(candidate):
+                                return {i: alt_a, j: alt_b}
+            return None
+
+        rnd = random.Random(20270102)
+        cases = []
+        # Small number pools keep the brute-force oracle fast while still
+        # covering single-, double- and impossible-replacement cases.
+        for _ in range(60):
+            size = rnd.randint(11, 18)
+            keys = rnd.sample(range(1, 50), size)
+            snd = rnd.choice(["uniform", "high", "low", "ties", "odd"])
+            if snd == "uniform":
+                scores = {n: rnd.random() for n in keys}
+            elif snd == "high":
+                scores = {n: n / 50.0 + rnd.random() * 0.01 for n in keys}
+            elif snd == "low":
+                scores = {n: 1.0 - n / 50.0 + rnd.random() * 0.01 for n in keys}
+            elif snd == "ties":
+                scores = {n: float(rnd.choice([0, 1, 2])) for n in keys}
+            else:
+                scores = {
+                    n: (10.0 if n & 1 else 0.0) + rnd.random() * 0.001 for n in keys
+                }
+            cases.append(scores)
+        # A few full 1..49 maps with extreme sums exercise the widest scans.
+        for bias in (1.0, -1.0, 0.0, 3.0):
+            cases.append(
+                {
+                    n: bias * n + rnd.random() * 0.001 if bias else rnd.random()
+                    for n in range(1, 50)
+                }
+            )
+        for scores in cases:
+            ranked = sorted(scores, key=lambda n: (-scores[n], n))
+            top6 = ranked[:6]
+            alternatives = ranked[6:]
+            expected = oracle(top6, alternatives, scores)
+            got = strategies._find_legacy_replacement(top6, alternatives, scores)
+            self.assertEqual(got, expected, msg=f"scores={scores} top6={top6}")
+
+    def test_two_tier_mining_uses_fast_path_and_exact_fallback(self) -> None:
+        from unittest import mock
+
+        from marksix import strategies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "parquet")
+            conn = marksix.connect_db(db_path)
+            marksix.init_db(conn)
+            marksix.sync_from_records(conn, _fixture_draws(130), source="fixture")
+            rows = marksix._draws_ordered_asc(conn)
+            conn.close()
+        candidates = marksix._candidate_mined_configs()[:12]
+        with mock.patch.object(
+            strategies, "_mining_outcome", wraps=strategies._mining_outcome
+        ) as spy:
+            duckdb_scores = strategies._duckdb_candidate_scores(rows, candidates, 20, 100)
+        python_scores = strategies._python_candidate_scores(rows, candidates, 20, 100)
+        total_pairs = 100 * len(candidates)
+        # Some pairs take the SQL fast path, boundary pairs still invoke the
+        # exact Python reference.
+        self.assertGreater(spy.call_count, 0)
+        self.assertLess(spy.call_count, total_pairs)
+        for duck, py in zip(duckdb_scores, python_scores):
+            self.assertAlmostEqual(duck, py, places=12)
 
 
 if __name__ == "__main__":

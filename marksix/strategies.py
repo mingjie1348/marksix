@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -200,6 +201,126 @@ def _satisfies_constraints (numbers :Sequence [int ])->bool :
     return 95 <=sum (numbers )<=205 
 
 
+def _rank_scores(scores: Dict[int, float]) -> List[Tuple[int, float]]:
+    """Rank numbers by score descending, breaking ties by smaller number."""
+    return [(n, scores[n]) for n in sorted(scores, key=lambda n: (-scores[n], n))]
+
+
+def _find_legacy_replacement(
+    top6: Sequence[int],
+    alternatives: Sequence[int],
+    score_by_num: Dict[int, float],
+) -> Optional[Dict[int, int]]:
+    """First parity/zone/sum-feasible single or double swap in legacy order.
+
+    Semantically identical to scanning slots (lowest score first) and
+    alternatives (rank order) while calling ``_satisfies_constraints`` for each
+    candidate, but the additive constraints (number sum, odd count, per-zone
+    count) are evaluated as bitmasks over the at most 43 alternatives, so each
+    slot pair is resolved in O(1) mask lookups instead of up to ~27k checks.
+    """
+    n_alt = len(alternatives)
+    if n_alt == 0:
+        return None
+    odd = [n & 1 for n in alternatives]
+    zone = [min(4, (n - 1) // 10) for n in alternatives]
+    odd_mask = 0
+    zone_masks = [0, 0, 0, 0, 0]
+    for idx, n in enumerate(alternatives):
+        bit = 1 << idx
+        if n & 1:
+            odd_mask |= bit
+        zone_masks[zone[idx]] |= bit
+    all_mask = (1 << n_alt) - 1
+    even_mask = all_mask ^ odd_mask
+
+    # Prefix masks over numbers ordered ascending give O(log m) range masks.
+    ordered = sorted((n, idx) for idx, n in enumerate(alternatives))
+    sorted_nums = [n for n, _ in ordered]
+    prefix_mask = [0] * (n_alt + 1)
+    for pos, (_n, idx) in enumerate(ordered):
+        prefix_mask[pos + 1] = prefix_mask[pos] | (1 << idx)
+
+    def range_mask(lo: int, hi: int) -> int:
+        if lo > hi:
+            return 0
+        left = bisect_left(sorted_nums, lo)
+        right = bisect_right(sorted_nums, hi)
+        return prefix_mask[right] ^ prefix_mask[left]
+
+    def parity_mask(base_odd: int) -> int:
+        # _odd_even_ok: final six numbers must not be all odd or all even.
+        mask = 0
+        if 1 <= base_odd <= 5:
+            mask |= even_mask
+        if 1 <= base_odd + 1 <= 5:
+            mask |= odd_mask
+        return mask
+
+    top_zones = [min(4, (n - 1) // 10) for n in top6]
+    top_odds = [n & 1 for n in top6]
+    total_sum = sum(top6)
+    total_odd = sum(top_odds)
+    zone_counts = [0, 0, 0, 0, 0]
+    for z in top_zones:
+        zone_counts[z] += 1
+
+    def zone_ok_mask(counts: Sequence[int]) -> int:
+        mask = 0
+        for z, count in enumerate(counts):
+            if count > 3:
+                return 0
+            if count <= 2:
+                mask |= zone_masks[z]
+        return mask
+
+    slots = sorted(range(6), key=lambda idx: (score_by_num[top6[idx]], top6[idx]))
+
+    for slot in slots:
+        old_zone = top_zones[slot]
+        remaining_zone = list(zone_counts)
+        remaining_zone[old_zone] -= 1
+        base_sum = total_sum - top6[slot]
+        base_odd = total_odd - top_odds[slot]
+        allowed = (
+            range_mask(95 - base_sum, 205 - base_sum)
+            & parity_mask(base_odd)
+            & zone_ok_mask(remaining_zone)
+        )
+        if allowed:
+            idx = (allowed & -allowed).bit_length() - 1
+            return {slot: alternatives[idx]}
+
+    for a_pos in range(len(slots)):
+        i = slots[a_pos]
+        for b_pos in range(a_pos + 1, len(slots)):
+            j = slots[b_pos]
+            base_sum = total_sum - top6[i] - top6[j]
+            base_odd = total_odd - top_odds[i] - top_odds[j]
+            base_zone = list(zone_counts)
+            base_zone[top_zones[i]] -= 1
+            base_zone[top_zones[j]] -= 1
+            if max(base_zone) > 3:
+                continue
+            for a_idx, alt_a in enumerate(alternatives):
+                after_zone = list(base_zone)
+                after_zone[zone[a_idx]] += 1
+                if after_zone[zone[a_idx]] > 3:
+                    continue
+                partial_sum = base_sum + alt_a
+                partial_odd = base_odd + odd[a_idx]
+                allowed = (
+                    range_mask(95 - partial_sum, 205 - partial_sum)
+                    & parity_mask(partial_odd)
+                    & zone_ok_mask(after_zone)
+                    & ~(1 << a_idx)
+                )
+                if allowed:
+                    b_idx = (allowed & -allowed).bit_length() - 1
+                    return {i: alt_a, j: alternatives[b_idx]}
+    return None
+
+
 def _pick_top_six (
 scores :Dict [int ,float ],
 reason :str ,
@@ -213,90 +334,57 @@ diagnostics :Optional [Dict [str ,object ]]=None ,
     set is never worse than the previous implementation. ``diagnostics`` records
     ``constraint_score_loss`` (unconstrained top-6 total minus the chosen total).
     """
-    if len (scores )<6 :
-        raise ValueError (f"_pick_top_six requires at least 6 scored numbers, got {len (scores )}")
-    ordered =sorted (scores ,key =lambda n :(-scores [n ],n ))
-    ranked =[(n ,scores [n ])for n in ordered ]
+    if len(scores )<6 :
+        raise ValueError (f"_pick_top_six requires at least 6 scored numbers, got {len(scores )}")
+    ranked =_rank_scores (scores )
     unconstrained_total =sum (s for _ ,s in ranked [:6 ])
 
     picked :List [Tuple [int ,float ]]=[]
-    odd_count =0 
+    odd_count =0
     zones =[0 ,0 ,0 ,0 ,0 ]
 
     def backtrack (start :int )->bool :
-        nonlocal odd_count 
+        nonlocal odd_count
         remaining =6 -len (picked )
         if remaining ==0 :
-            return True 
-        limit =len (ranked )-remaining +1 
+            return True
+        limit =len (ranked )-remaining +1
         for idx in range (start ,limit ):
             n ,s =ranked [idx ]
-            zone =(n -1 )//10 
+            zone =(n -1 )//10
             if zone >4 :
-                zone =4 
+                zone =4
             next_odd =odd_count +(n &1 )
-            next_len =7 -remaining 
+            next_len =7 -remaining
             # Same parity/zone rules as _odd_even_ok/_zone_limit_ok, applied
             # incrementally so partial candidates prune before recursion.
             if next_len >=4 and (next_odd ==0 or next_odd ==next_len ):
-                continue 
+                continue
             if zones [zone ]>=3 :
-                continue 
+                continue
             picked .append ((n ,s ))
-            zones [zone ]+=1 
-            odd_count =next_odd 
+            zones [zone ]+=1
+            odd_count =next_odd
             if backtrack (idx +1 ):
-                return True 
+                return True
             odd_count -=(n &1 )
-            zones [zone ]-=1 
+            zones [zone ]-=1
             picked .pop ()
-        return False 
+        return False
 
     if not backtrack (0 ):
-    # Constraint-feasible sets always exist for 1..49; this is a defensive
-    # guard for non-standard score maps.
+        # Constraint-feasible sets always exist for 1..49; this is a defensive
+        # guard for non-standard score maps.
         raise ValueError ("Unable to select 6 numbers satisfying parity/zone constraints")
 
-        # Sum range adjustment: bounded optimal search over the top-N candidates,
-        # with the legacy replacement kept as a guaranteed lower bound.
+    # Sum range adjustment: bounded optimal search over the top-N candidates,
+    # with the legacy replacement kept as a guaranteed lower bound.
     top6 =[n for n ,_ in picked ]
     if not (95 <=sum (top6 )<=205 ):
         score_by_num =dict (scores )
         picked_set =set (top6 )
         alternatives =[n for n ,_ in ranked if n not in picked_set ]
-        replacement :Optional [Dict [int ,int ]]=None 
-        # Single replacement, trying lowest-score slots first.
-        for i in sorted (range (6 ),key =lambda idx :(score_by_num [top6 [idx ]],top6 [idx ])):
-            for alt_n in alternatives :
-                candidate =list (top6 )
-                candidate [i ]=alt_n 
-                if _satisfies_constraints (candidate ):
-                    replacement ={i :alt_n }
-                    break 
-            if replacement :
-                break 
-                # Double replacement if a single swap cannot satisfy all constraints.
-        if replacement is None :
-            slots =sorted (range (6 ),key =lambda idx :(score_by_num [top6 [idx ]],top6 [idx ]))
-            for a_idx in range (len (slots )):
-                for b_idx in range (a_idx +1 ,len (slots )):
-                    i ,j =slots [a_idx ],slots [b_idx ]
-                    for alt_a in alternatives :
-                        for alt_b in alternatives :
-                            if alt_a ==alt_b :
-                                continue 
-                            candidate =list (top6 )
-                            candidate [i ]=alt_a 
-                            candidate [j ]=alt_b 
-                            if _satisfies_constraints (candidate ):
-                                replacement ={i :alt_a ,j :alt_b }
-                                break 
-                        if replacement :
-                            break 
-                    if replacement :
-                        break 
-                if replacement :
-                    break 
+        replacement =_find_legacy_replacement (top6 ,alternatives ,score_by_num )
         legacy_picked =list (picked )
         if replacement :
             for slot ,alt_n in replacement .items ():
@@ -313,17 +401,28 @@ diagnostics :Optional [Dict [str ,object ]]=None ,
         prefix_score =[0.0 ]
         for _ ,score in pool :
             prefix_score .append (prefix_score [-1 ]+score )
-            # Tight bounds for pruning: achievable score and min/max number sum.
+        # Exact min/max k-number sums per suffix via DP (O(K^2)) instead of
+        # sorting every suffix (O(K^2 log K)) on each adjusted pick.
         min_sum =[[math .inf ]*7 for _ in range (n_pool +1 )]
         max_sum =[[-math .inf ]*7 for _ in range (n_pool +1 )]
-        for start in range (n_pool ):
-            suffix =sorted (n for n ,_ in pool [start :])
-            for k in range (1 ,min (6 ,n_pool -start )+1 ):
-                min_sum [start ][k ]=sum (suffix [:k ])
-                max_sum [start ][k ]=sum (suffix [-k :])
-        best_total =-math .inf 
-        best_key :Optional [Tuple [int ,...]]=None 
-        best_combo :Optional [List [Tuple [int ,float ]]]=None 
+        for start in range (n_pool +1 ):
+            min_sum [start ][0 ]=0
+            max_sum [start ][0 ]=0
+        for start in range (n_pool -1 ,-1 ,-1 ):
+            n_cur =pool [start ][0 ]
+            limit =min (6 ,n_pool -start )
+            for k in range (1 ,limit +1 ):
+                take_min =n_cur +min_sum [start +1 ][k -1 ]
+                skip_min =min_sum [start +1 ][k ]
+                min_sum [start ][k ]=take_min if take_min <skip_min else skip_min
+                take_max =n_cur +max_sum [start +1 ][k -1 ]
+                skip_max =max_sum [start +1 ][k ]
+                max_sum [start ][k ]=take_max if take_max >skip_max else skip_max
+
+        best_total =-math .inf
+        best_key :Optional [Tuple [int ,...]]=None
+        best_combo :Optional [List [Tuple [int ,float ]]]=None
+        pool_zones =[min (4 ,(n -1 )//10 )for n ,_ in pool ]
 
         def search (
         start :int ,
@@ -333,45 +432,45 @@ diagnostics :Optional [Dict [str ,object ]]=None ,
         odd_count :int ,
         zones :List [int ],
         )->None :
-            nonlocal best_total ,best_key ,best_combo 
+            nonlocal best_total ,best_key ,best_combo
             remaining =6 -len (chosen )
             if remaining ==0 :
                 if 95 <=num_sum <=205 and 2 <=odd_count <=4 and max (zones )<4 :
                     key =tuple (sorted (n for n ,_ in chosen ))
                     if score_sum >best_total +1e-12 or (
-                    abs (score_sum -best_total )<=1e-12 
+                    abs (score_sum -best_total )<=1e-12
                     and (best_key is None or key <best_key )
                     ):
-                        best_total =score_sum 
-                        best_key =key 
+                        best_total =score_sum
+                        best_key =key
                         best_combo =list (chosen )
-                return 
+                return
             if start +remaining >n_pool :
-                return 
+                return
             score_bound =prefix_score [start +remaining ]-prefix_score [start ]
             if best_combo is not None and score_sum +score_bound <=best_total +1e-12 :
-                return 
+                return
             if num_sum +min_sum [start ][remaining ]>205 or num_sum +max_sum [start ][remaining ]<95 :
-                return 
+                return
             for idx in range (start ,n_pool -remaining +1 ):
                 n ,s =pool [idx ]
-                zone =min (4 ,(n -1 )//10 )
+                zone =pool_zones [idx ]
                 chosen .append ((n ,s ))
-                zones [zone ]+=1 
+                zones [zone ]+=1
                 search (idx +1 ,chosen ,score_sum +s ,num_sum +n ,odd_count +(n &1 ),zones )
-                zones [zone ]-=1 
+                zones [zone ]-=1
                 chosen .pop ()
 
         search (0 ,[],0.0 ,0 ,0 ,[0 ,0 ,0 ,0 ,0 ])
-        picked =best_combo if best_combo is not None and best_total >=legacy_total -1e-12 else legacy_picked 
+        picked =best_combo if best_combo is not None and best_total >=legacy_total -1e-12 else legacy_picked
 
     loss =max (0.0 ,unconstrained_total -sum (s for _ ,s in picked ))
     if diagnostics is not None :
         diagnostics ["constraint_score_loss"]=round (loss ,8 )
-        diagnostics ["constraint_adjusted"]=loss >1e-12 
-        diagnostics ["constraint_search_pool"]=_m_constants.PICK_TOP_N_CANDIDATES 
+        diagnostics ["constraint_adjusted"]=loss >1e-12
+        diagnostics ["constraint_search_pool"]=_m_constants.PICK_TOP_N_CANDIDATES
 
-        # Final ordering is score-descending so rank reflects the actual score map.
+    # Final ordering is score-descending so rank reflects the actual score map.
     final =sorted (picked ,key =lambda item :(-item [1 ],item [0 ]))[:6 ]
     suffix =f" 约束损失={loss :.4f}"if loss >1e-12 else ""
     return [
@@ -713,13 +812,15 @@ min_history :int =20 ,
 eval_span :int =500 ,
 folds :int =1 ,
 ):
-    """Vectorized candidate scoring via DuckDB with per-issue outcome caching.
+    """Vectorized candidate scoring via DuckDB with a two-tier outcome path.
 
-    DuckDB computes the weighted score for every (issue, config, number) triple
-    in one SQL pass; the sequential pick-top-six constraints are still applied
-    in Python. Inside a :func:`mining_cache_session`, per-(issue, candidate)
-    hit counts are cached so nested history prefixes only score new issues; the
-    fold aggregation replays the original accumulation order.
+    DuckDB computes the weighted score for every (issue, config, number) and
+    ranks numbers inside each (issue, config) partition. Pairs whose
+    unconstrained top-6 satisfies the greedy parity/zone/sum rules are resolved
+    entirely in SQL; only boundary pairs fall back to the exact Python
+    selection reference. Inside a :func:`mining_cache_session`, per-(issue,
+    candidate) outcomes are cached so nested history prefixes only score new
+    issues; the fold aggregation replays the original accumulation order.
     """
     import duckdb
     import pandas as pd
@@ -748,10 +849,11 @@ folds :int =1 ,
 
     outcomes =state ["outcomes"]
     signatures =[_candidate_signature (c )for c in candidates ]
-    missing =[
-    i
+    needed_pairs =[
+    (i ,cid )
     for i in range (start ,len (rows ))
-    if any ((issue_keys [i ],signature )not in outcomes for signature in signatures )
+    for cid in range (len (candidates ))
+    if (issue_keys [i ],signatures [cid ])not in outcomes
     ]
 
     def _capture (row_i :int ,cid :int ,score_map :Dict [int ,float ])->None :
@@ -760,7 +862,8 @@ folds :int =1 ,
             return 
         outcomes [cache_key ]=_mining_outcome (score_map ,winning_sets [row_i ],parsed_special [row_i ])
 
-    if missing :
+    if needed_pairs :
+        missing_issues ={i for i ,_ in needed_pairs }
         records =_feature_records_for_mining (
         parsed_main ,
         start ,
@@ -768,7 +871,7 @@ folds :int =1 ,
         windows ,
         issue_keys =issue_keys ,
         state =state ,
-        only_indices =set (missing ),
+        only_indices =missing_issues ,
         )
         df_features =pd .DataFrame (
         records ,columns =["i","w","n","freq","omit","mom","pair","zone"]
@@ -788,36 +891,119 @@ folds :int =1 ,
         for k ,c in enumerate (candidates )
         ]
         )
+        df_needed =pd .DataFrame (needed_pairs ,columns =["i","cid"])
+        df_wins =pd .DataFrame (
+        [(i ,int (n ))for i in missing_issues for n in parsed_main [i ]],
+        columns =["i","win_n"],
+        )
         con =duckdb .connect ()
         try :
             con .register ("features",df_features )
             con .register ("configs",df_configs )
-            cursor =con .execute (
+            con .register ("needed",df_needed )
+            con .register ("wins",df_wins )
+            con .execute (
             """
-                SELECT f.i, c.cid, f.n,
+                CREATE TEMP TABLE scores AS
+                SELECT f.i, nd.cid, f.n,
                        f.freq * c.w_freq + f.omit * c.w_omit + f.mom * c.w_mom
                        + f.pair * c.w_pair + f.zone * c.w_zone AS score
                 FROM features f
                 JOIN configs c ON f.w = c.window
-                ORDER BY f.i, c.cid, f.n
+                JOIN needed nd ON nd.i = f.i AND nd.cid = c.cid
                 """
             )
-            current_key :Optional [Tuple [int ,int ]]=None 
-            score_map :Dict [int ,float ]={}
-            while True :
-                chunk_rows =cursor .fetchmany (20_000 )
-                if not chunk_rows :
-                    break 
-                for row_i ,row_cid ,row_n ,row_score in chunk_rows :
-                    key =(int (row_i ),int (row_cid ))
-                    if key !=current_key :
-                        if current_key is not None :
-                            _capture (current_key [0 ],current_key [1 ],score_map )
-                        current_key =key 
-                        score_map ={}
-                    score_map [int (row_n )]=float (row_score )
-            if current_key is not None :
-                _capture (current_key [0 ],current_key [1 ],score_map )
+            con .execute (
+            """
+                CREATE TEMP TABLE ranked AS
+                SELECT i, cid, n, score,
+                       LEAST(4, (n - 1) // 10) AS zone,
+                       ROW_NUMBER() OVER (
+                         PARTITION BY i, cid ORDER BY score DESC, n ASC
+                       ) AS rn
+                FROM scores
+                """
+            )
+            # Fast path: greedy picks ranks 1..6 without skipping exactly when
+            # every prefix of length 4..6 keeps mixed parity, no zone reaches 4
+            # and the top-6 sum is already inside [95, 205]; the special number
+            # is then rank 7.
+            con .execute (
+            """
+                CREATE TEMP TABLE agg AS
+                SELECT r.i, r.cid,
+                       SUM(CASE WHEN r.rn<=6 THEN r.n ELSE 0 END) AS sum6,
+                       SUM(CASE WHEN r.rn<=6 AND (r.n % 2)=1 THEN 1 ELSE 0 END) AS odd6,
+                       SUM(CASE WHEN r.rn<=5 AND (r.n % 2)=1 THEN 1 ELSE 0 END) AS odd5,
+                       SUM(CASE WHEN r.rn<=4 AND (r.n % 2)=1 THEN 1 ELSE 0 END) AS odd4,
+                       SUM(CASE WHEN r.rn<=6 AND r.zone=0 THEN 1 ELSE 0 END) AS z0,
+                       SUM(CASE WHEN r.rn<=6 AND r.zone=1 THEN 1 ELSE 0 END) AS z1,
+                       SUM(CASE WHEN r.rn<=6 AND r.zone=2 THEN 1 ELSE 0 END) AS z2,
+                       SUM(CASE WHEN r.rn<=6 AND r.zone=3 THEN 1 ELSE 0 END) AS z3,
+                       SUM(CASE WHEN r.rn<=6 AND r.zone=4 THEN 1 ELSE 0 END) AS z4,
+                       MAX(CASE WHEN r.rn=7 THEN r.n END) AS n7
+                FROM ranked r
+                WHERE r.rn<=7
+                GROUP BY r.i, r.cid
+                """
+            )
+            agg_rows =con .execute (
+            """
+                SELECT a.i, a.cid, a.n7,
+                       (a.sum6 BETWEEN 95 AND 205
+                        AND a.z0<=3 AND a.z1<=3 AND a.z2<=3 AND a.z3<=3 AND a.z4<=3
+                        AND a.odd4 BETWEEN 1 AND 3
+                        AND a.odd5 BETWEEN 1 AND 4
+                        AND a.odd6 BETWEEN 1 AND 5) AS eligible,
+                       COALESCE(h.hits, 0) AS hits
+                FROM agg a
+                LEFT JOIN (
+                    SELECT r.i, r.cid, COUNT(*) AS hits
+                    FROM ranked r
+                    JOIN wins w ON w.i = r.i AND w.win_n = r.n
+                    WHERE r.rn <= 6
+                    GROUP BY r.i, r.cid
+                ) h ON h.i = a.i AND h.cid = a.cid
+                """
+            ).fetchall ()
+            fallback_pairs :List [Tuple [int ,int ]]=[]
+            for row_i ,row_cid ,n7 ,eligible ,hits in agg_rows :
+                row_i =int (row_i )
+                row_cid =int (row_cid )
+                cache_key =(issue_keys [row_i ],signatures [row_cid ])
+                if cache_key in outcomes :
+                    continue 
+                if eligible and n7 is not None :
+                    special_hit =1 if int (n7 )==parsed_special [row_i ]else 0 
+                    outcomes [cache_key ]=(int (hits ),special_hit )
+                else :
+                    fallback_pairs .append ((row_i ,row_cid ))
+            if fallback_pairs :
+                con .register ("fallback_pairs",pd .DataFrame (fallback_pairs ,columns =["i","cid"]))
+                cursor =con .execute (
+                """
+                    SELECT r.i, r.cid, r.n, r.score
+                    FROM ranked r
+                    JOIN fallback_pairs fb ON fb.i = r.i AND fb.cid = r.cid
+                    ORDER BY r.i, r.cid, r.n
+                    """
+                )
+                current_key :Optional [Tuple [int ,int ]]=None 
+                score_map :Dict [int ,float ]={}
+                while True :
+                    chunk_rows =cursor .fetchmany (20_000 )
+                    if not chunk_rows :
+                        break 
+                    for row_i ,row_cid ,row_n ,row_score in chunk_rows :
+                        key =(int (row_i ),int (row_cid ))
+                        if key !=current_key :
+                            if current_key is not None :
+                                _capture (current_key [0 ],current_key [1 ],score_map )
+                            current_key =key 
+                            score_map ={}
+                        score_map [int (row_n )]=float (row_score )
+                if current_key is not None :
+                    _capture (current_key [0 ],current_key [1 ],score_map )
         finally :
             con .close ()
 
