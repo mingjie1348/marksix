@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from marksix_db import (
+    DatabaseConnection,
     DEFAULT_DB_PATH,
     DuckDBAuditError,
     DuckDBDatabase,
@@ -1045,7 +1046,7 @@ def _mined_refit_boundary (rows :Sequence [sqlite3 .Row ])->Tuple [int ,str ]:
     return refit_count ,through_issue 
 
 
-def ensure_mined_pattern_config (conn :sqlite3 .Connection ,force :bool =False )->Dict [str ,float ]:
+def ensure_mined_pattern_config (conn :DatabaseConnection ,force :bool =False )->Dict [str ,float ]:
     rows =_m_queries._draws_ordered_asc (conn )
     refit_count ,through_issue =_mined_refit_boundary (rows )
     cache_meta ={
@@ -1111,7 +1112,7 @@ def ensure_mined_pattern_config (conn :sqlite3 .Connection ,force :bool =False )
     return cfg 
 
 
-def cached_mined_config (conn :sqlite3 .Connection )->Dict [str ,float ]:
+def cached_mined_config (conn :DatabaseConnection )->Dict [str ,float ]:
     """Read the last persisted mining config without recomputing (read-only)."""
     cached =_m_queries.get_model_state (conn ,_m_constants.MINED_CONFIG_KEY )
     if cached :
@@ -1125,7 +1126,7 @@ def cached_mined_config (conn :sqlite3 .Connection )->Dict [str ,float ]:
     return _default_mined_config ()
 
 
-def mining_diagnostics (conn :sqlite3 .Connection )->Dict [str ,object ]:
+def mining_diagnostics (conn :DatabaseConnection )->Dict [str ,object ]:
     """Cached walk-forward diagnostics from the last config mining run."""
     cached =_m_queries.get_model_state (conn ,_m_constants.MINED_CONFIG_KEY )
     if not cached :
@@ -1194,7 +1195,7 @@ ADAPTIVE_CONSENSUS_THRESHOLD =0.60
 
 
 def _adaptive_performance_history (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 target_issue :str ,
 )->Dict [str ,Dict [str ,List [float ]]]:
     """Reviewed main/special histories per expert, most recent first.
@@ -1274,7 +1275,7 @@ history :Dict [str ,Dict [str ,List [float ]]],
 
 
 def adaptive_cold_start_report (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 target_issue :Optional [str ]=None ,
 )->Dict [str ,object ]:
     """Read-only cold-start status for the target (or latest) issue."""
@@ -1325,7 +1326,7 @@ prior :float =_m_constants.ADAPTIVE_PRIOR_STRENGTH ,
 
 
 def _adaptive_performance_weights (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 target_issue :str ,
 metric :str ,
 )->Dict [str ,float ]:
@@ -1398,7 +1399,7 @@ consensus_threshold :float =ADAPTIVE_CONSENSUS_THRESHOLD ,
 
 
 def generate_adaptive_strategy (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 target_issue :str ,
 expert_score_maps :Dict [str ,Dict [int ,float ]],
 diagnostics :Optional [Dict [str ,object ]]=None ,
@@ -1466,7 +1467,7 @@ def _pool_hit_count (pool_numbers :Sequence [int ],winning :set [int ])->int :
     return len ([n for n in pool_numbers if n in winning ])
 
 
-def _save_prediction_pools (conn :sqlite3 .Connection ,run_id :int ,pools :Dict [int ,List [int ]])->None :
+def _save_prediction_pools (conn :DatabaseConnection ,run_id :int ,pools :Dict [int ,List [int ]])->None :
     conn .execute ("DELETE FROM prediction_pools WHERE run_id = ?",(run_id ,))
     rows =[
     (run_id ,int (pool_size ),json .dumps (numbers ),_m_domain .utc_now ())

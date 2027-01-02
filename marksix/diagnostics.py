@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from marksix_db import (
+    DatabaseConnection,
     DEFAULT_DB_PATH,
     DuckDBAuditError,
     DuckDBDatabase,
@@ -47,7 +48,7 @@ RANDOM_SPECIAL_RATE =1.0 /49.0
 SIGNIFICANCE_Z_THRESHOLD =2.73 # Bonferroni-corrected for 8 strategies at alpha=0.05
 
 
-def strategy_significance (conn :sqlite3 .Connection )->List [Dict [str ,object ]]:
+def strategy_significance (conn :DatabaseConnection )->List [Dict [str ,object ]]:
     """Compare each reviewed strategy with the random-selection baseline.
 
     Uses the exact hypergeometric null variance (``NULL_HIT_VARIANCE``) so this
@@ -129,7 +130,7 @@ def constraint_coverage_stats (draws :Sequence [Sequence [int ]])->Dict [str ,ob
     }
 
 
-def summary_stats (conn :sqlite3 .Connection )->Dict [str ,object ]:
+def summary_stats (conn :DatabaseConnection )->Dict [str ,object ]:
     """P0-3: baselines, 95% CI, corrected z and time-stratified z per strategy."""
     rows =conn .execute (
     """
@@ -236,7 +237,7 @@ def _normal_two_sided_p (z :float )->float :
 
 
 def mc_null_diagnostics (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 *,
 runs :int =MC_DEFAULT_RUNS ,
 seed :int =MC_DEFAULT_SEED ,
@@ -472,7 +473,7 @@ def _pool_tail_probability (pool_size :int ,threshold :int )->float :
 
 
 def mc_pool_diagnostics (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 *,
 runs :int =MC_DEFAULT_RUNS ,
 seed :int =MC_DEFAULT_SEED ,
@@ -596,7 +597,7 @@ def print_mc_pool_diagnostics (report :Dict [str ,object ])->None :
 
 
 def _replay_ticket_payouts (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 *,
 strategy :Optional [str ]=None ,
 jackpot :float =DEFAULT_JACKPOT_HKD ,
@@ -662,7 +663,7 @@ jackpot :float =DEFAULT_JACKPOT_HKD ,
 
 
 def mc_bankroll_diagnostics (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 *,
 runs :int =MC_DEFAULT_RUNS ,
 seed :int =MC_DEFAULT_SEED ,
@@ -925,7 +926,7 @@ def _dirichlet_multinomial_log_bf (counts :Sequence [int ],alpha :float )->Dict 
 
 
 def bayes_uniformity_diagnostics (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 *,
 alpha :float =BAYES_DEFAULT_PRIOR_ALPHA ,
 )->Dict [str ,object ]:
@@ -981,7 +982,7 @@ def print_bayes_uniformity_diagnostics (report :Dict [str ,object ])->None :
 
 
 def bayes_strategy_shrinkage (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 *,
 prior_sd :float =BAYES_DEFAULT_PRIOR_SD ,
 )->Dict [str ,object ]:
@@ -1077,7 +1078,7 @@ def print_bayes_strategy_shrinkage (report :Dict [str ,object ])->None :
 
 
 def bayes_decision_diagnostics (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 *,
 jackpot :float =DEFAULT_JACKPOT_HKD ,
 stake :float =DEFAULT_TICKET_STAKE_HKD ,
@@ -1155,7 +1156,7 @@ def print_bayes_decision_diagnostics (report :Dict [str ,object ])->None :
         )
 
 
-def ensemble_integration_diagnostics (conn :sqlite3 .Connection )->List [Dict [str ,object ]]:
+def ensemble_integration_diagnostics (conn :DatabaseConnection )->List [Dict [str ,object ]]:
     """Paired test: does each combination strategy beat the mean of its members?
 
     For every reviewed issue, compare the ensemble's hit_count against the mean
@@ -1219,7 +1220,7 @@ def ensemble_integration_diagnostics (conn :sqlite3 .Connection )->List [Dict [s
     return result 
 
 
-def meta_ensemble_diagnostics (conn :sqlite3 .Connection )->Dict [str ,object ]:
+def meta_ensemble_diagnostics (conn :DatabaseConnection )->Dict [str ,object ]:
     """Paired test of the adaptive meta-ensemble: does the 6th expert help?
 
     ensemble_v3 adds coherence_adaptive_v3 as a 6th voter to the 5-expert
@@ -1310,7 +1311,7 @@ def _expert_history_desc (main :List [List [int ]],position :int ,window :int =2
     return [main [j ]for j in range (position -1 ,max (-1 ,position -1 -window ),-1 )]
 
 
-def coherence_structure_diagnostics (conn :sqlite3 .Connection )->Dict [str ,object ]:
+def coherence_structure_diagnostics (conn :DatabaseConnection )->Dict [str ,object ]:
     """Descriptive snapshot of the adaptive ensemble's coherence weights.
 
     Recomputes each expert's full 49-number score map from draws strictly before
@@ -1385,7 +1386,7 @@ def coherence_structure_diagnostics (conn :sqlite3 .Connection )->Dict [str ,obj
     }
 
 
-def cold_rebound_diagnostics (conn :sqlite3 .Connection ,*,limit :int =0 )->Dict [str ,object ]:
+def cold_rebound_diagnostics (conn :DatabaseConnection ,*,limit :int =0 )->Dict [str ,object ]:
     """Test cold_rebound's core assumption: do winning numbers run cold?
 
     For each issue t, omission is computed from the 80 draws strictly before t
@@ -1429,7 +1430,7 @@ def cold_rebound_diagnostics (conn :sqlite3 .Connection ,*,limit :int =0 )->Dict
     return {"issues":len (ranks ),"mean_rank":mean_rank ,"null_rank":24.0 ,"z":z ,"verdict":verdict }
 
 
-def momentum_diagnostics (conn :sqlite3 .Connection ,*,limit :int =0 )->Dict [str ,object ]:
+def momentum_diagnostics (conn :DatabaseConnection ,*,limit :int =0 )->Dict [str ,object ]:
     """Test momentum_v1's core assumption: do winning numbers run hot?
 
     For each issue t, momentum is computed from the 80 draws strictly before t
@@ -1473,7 +1474,7 @@ def momentum_diagnostics (conn :sqlite3 .Connection ,*,limit :int =0 )->Dict [st
     return {"issues":len (ranks ),"mean_rank":mean_rank ,"null_rank":24.0 ,"z":z ,"verdict":verdict }
 
 
-def hot_diagnostics (conn :sqlite3 .Connection ,*,limit :int =0 )->Dict [str ,object ]:
+def hot_diagnostics (conn :DatabaseConnection ,*,limit :int =0 )->Dict [str ,object ]:
     """Test hot_v1's core assumption: do winning numbers run hot?
 
     For each issue t, flat within-window frequency is computed from the 80 draws
@@ -1544,7 +1545,7 @@ mined_cfg :Optional [Dict [str ,float ]]=None ,
 _VOTE_MEMBER_CONFIGS :Tuple [Dict [str ,float ],...]=_vote_member_configs ()
 
 
-def vote_aggregation_diagnostics (conn :sqlite3 .Connection ,*,limit :int =700 )->List [Dict [str ,object ]]:
+def vote_aggregation_diagnostics (conn :DatabaseConnection ,*,limit :int =700 )->List [Dict [str ,object ]]:
     """Paired test: do alternative vote-aggregation rules beat Borda full-rank?
 
     For each issue t (no look-ahead), the five equal-weight member score maps

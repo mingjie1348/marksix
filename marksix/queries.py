@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from marksix_db import (
+    DatabaseConnection,
     DEFAULT_DB_PATH,
     DuckDBAuditError,
     DuckDBDatabase,
@@ -117,12 +118,12 @@ def get_database_status (conn :DuckDBDatabase )->Dict [str ,object ]:
     }
 
 
-def get_model_state (conn :sqlite3 .Connection ,key :str )->Optional [str ]:
+def get_model_state (conn :DatabaseConnection ,key :str )->Optional [str ]:
     row =conn .execute ("SELECT value FROM model_state WHERE key = ?",(key ,)).fetchone ()
     return str (row ["value"])if row else None 
 
 
-def set_model_state (conn :sqlite3 .Connection ,key :str ,value :str )->None :
+def set_model_state (conn :DatabaseConnection ,key :str ,value :str )->None :
     now =_m_domain.utc_now ()
     conn .execute (
     """
@@ -135,7 +136,7 @@ def set_model_state (conn :sqlite3 .Connection ,key :str ,value :str )->None :
 
 
 def record_sync_state (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 source :str ,
 source_url :str ,
 latest_issue :str ,
@@ -149,7 +150,7 @@ checked_only :bool =False ,
     conn .maybe_commit ()
 
 
-def get_sync_state (conn :sqlite3 .Connection )->Dict [str ,str ]:
+def get_sync_state (conn :DatabaseConnection )->Dict [str ,str ]:
     keys =[
     "last_sync_at",
     "last_sync_source",
@@ -178,7 +179,7 @@ def _parse_state_time (value :object )->Optional [datetime ]:
 
 
 def assess_freshness (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 *,
 now :Optional [datetime ]=None ,
 max_draw_age_days :float =_m_constants.FRESHNESS_MAX_DRAW_AGE_DAYS ,
@@ -264,7 +265,7 @@ max_check_age_seconds :float =_m_constants.FRESHNESS_MAX_CHECK_AGE_SECONDS ,
     }
 
 
-def record_freshness_state (conn :sqlite3 .Connection ,report :Dict [str ,object ])->None :
+def record_freshness_state (conn :DatabaseConnection ,report :Dict [str ,object ])->None :
     """Persist the latest freshness verdict for external monitors and logs."""
     reasons =report .get ("reasons")or []
     values =(
@@ -278,7 +279,7 @@ def record_freshness_state (conn :sqlite3 .Connection ,report :Dict [str ,object
     conn .maybe_commit ()
 
 
-def get_freshness_state (conn :sqlite3 .Connection )->Dict [str ,str ]:
+def get_freshness_state (conn :DatabaseConnection )->Dict [str ,str ]:
     return {
     key :value 
     for key in _m_constants.FRESHNESS_STATE_KEYS 
@@ -286,12 +287,12 @@ def get_freshness_state (conn :sqlite3 .Connection )->Dict [str ,str ]:
     }
 
 
-def has_any_draw (conn :sqlite3 .Connection )->bool :
+def has_any_draw (conn :DatabaseConnection )->bool :
     row =conn .execute ("SELECT 1 FROM draws LIMIT 1").fetchone ()
     return row is not None 
 
 
-def load_recent_draws (conn :sqlite3 .Connection ,limit :int =120 )->List [List [int ]]:
+def load_recent_draws (conn :DatabaseConnection ,limit :int =120 )->List [List [int ]]:
     rows =conn .execute (
     "SELECT numbers_json FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT ?",
     (limit ,),
@@ -299,7 +300,7 @@ def load_recent_draws (conn :sqlite3 .Connection ,limit :int =120 )->List [List 
     return [json .loads (r ["numbers_json"])for r in rows ]
 
 
-def get_pool_numbers_for_run (conn :sqlite3 .Connection ,run_id :int ,pool_size :int =6 )->List [int ]:
+def get_pool_numbers_for_run (conn :DatabaseConnection ,run_id :int ,pool_size :int =6 )->List [int ]:
     row =conn .execute (
     "SELECT numbers_json FROM prediction_pools WHERE run_id = ? AND pool_size = ?",
     (run_id ,int (pool_size )),
@@ -313,7 +314,7 @@ def get_pool_numbers_for_run (conn :sqlite3 .Connection ,run_id :int ,pool_size 
     return [int (n )for n in nums if isinstance (n ,(int ,float ))or str (n ).isdigit ()]
 
 
-def load_draw_rows_before_issue (conn :sqlite3 .Connection ,issue_no :str )->List [sqlite3 .Row ]:
+def load_draw_rows_before_issue (conn :DatabaseConnection ,issue_no :str )->List [sqlite3 .Row ]:
     target_key =_m_domain.issue_sort_key (issue_no )
     if target_key is None :
         raise ValueError (f"Invalid issue number: {issue_no }")
@@ -324,26 +325,26 @@ def load_draw_rows_before_issue (conn :sqlite3 .Connection ,issue_no :str )->Lis
     ]
 
 
-def _draws_ordered_asc (conn :sqlite3 .Connection )->List [sqlite3 .Row ]:
+def _draws_ordered_asc (conn :DatabaseConnection )->List [sqlite3 .Row ]:
     return conn .execute (
     "SELECT issue_no, draw_date, numbers_json, special_number FROM draws ORDER BY draw_date ASC, issue_no ASC"
     ).fetchall ()
 
 
-def get_latest_draw (conn :sqlite3 .Connection )->Optional [sqlite3 .Row ]:
+def get_latest_draw (conn :DatabaseConnection )->Optional [sqlite3 .Row ]:
     return conn .execute (
     "SELECT issue_no, draw_date, numbers_json, special_number FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
     ).fetchone ()
 
 
-def get_pending_runs (conn :sqlite3 .Connection ,limit :int =12 )->List [sqlite3 .Row ]:
+def get_pending_runs (conn :DatabaseConnection ,limit :int =12 )->List [sqlite3 .Row ]:
     return conn .execute (
     "SELECT id, issue_no, strategy, created_at FROM prediction_runs WHERE status='PENDING' ORDER BY created_at DESC LIMIT ?",
     (limit ,),
     ).fetchall ()
 
 
-def get_review_stats (conn :sqlite3 .Connection )->List [sqlite3 .Row ]:
+def get_review_stats (conn :DatabaseConnection )->List [sqlite3 .Row ]:
     return conn .execute (
     """
         SELECT
@@ -368,7 +369,7 @@ def get_review_stats (conn :sqlite3 .Connection )->List [sqlite3 .Row ]:
     ).fetchall ()
 
 
-def get_recent_reviews (conn :sqlite3 .Connection ,limit :int =20 )->List [sqlite3 .Row ]:
+def get_recent_reviews (conn :DatabaseConnection ,limit :int =20 )->List [sqlite3 .Row ]:
     return conn .execute (
     """
         SELECT issue_no, strategy, hit_count, hit_rate, COALESCE(special_hit, 0) AS special_hit, reviewed_at
@@ -381,7 +382,7 @@ def get_recent_reviews (conn :sqlite3 .Connection ,limit :int =20 )->List [sqlit
     ).fetchall ()
 
 
-def get_draw_issues_desc (conn :sqlite3 .Connection ,limit :int =300 )->List [str ]:
+def get_draw_issues_desc (conn :DatabaseConnection ,limit :int =300 )->List [str ]:
     rows =conn .execute (
     "SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT ?",
     (limit ,),
@@ -389,7 +390,7 @@ def get_draw_issues_desc (conn :sqlite3 .Connection ,limit :int =300 )->List [st
     return [str (r ["issue_no"])for r in rows ]
 
 
-def get_reviewed_runs_for_issue (conn :sqlite3 .Connection ,issue_no :str )->List [sqlite3 .Row ]:
+def get_reviewed_runs_for_issue (conn :DatabaseConnection ,issue_no :str )->List [sqlite3 .Row ]:
     return conn .execute (
     """
         SELECT
@@ -408,7 +409,7 @@ def get_reviewed_runs_for_issue (conn :sqlite3 .Connection ,issue_no :str )->Lis
 
 
 def get_picks_for_runs (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 run_ids :Sequence [int ],
 )->Dict [int ,Tuple [List [int ],Optional [int ]]]:
     """Batched variant of :func:`get_picks_for_run` keyed by run id."""
@@ -436,7 +437,7 @@ run_ids :Sequence [int ],
 
 
 def get_pools_for_runs (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 run_ids :Sequence [int ],
 pool_sizes :Sequence [int ]=(6 ,10 ,14 ,20 ),
 )->Dict [int ,Dict [int ,List [int ]]]:
@@ -468,7 +469,7 @@ pool_sizes :Sequence [int ]=(6 ,10 ,14 ,20 ),
     return out 
 
 
-def get_picks_for_run (conn :sqlite3 .Connection ,run_id :int )->Tuple [List [int ],Optional [int ]]:
+def get_picks_for_run (conn :DatabaseConnection ,run_id :int )->Tuple [List [int ],Optional [int ]]:
     picks =conn .execute (
     "SELECT pick_type, number FROM prediction_picks WHERE run_id = ? ORDER BY rank ASC",
     (run_id ,),

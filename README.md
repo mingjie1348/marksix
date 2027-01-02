@@ -1,13 +1,19 @@
 # 本地 Python 版（Parquet 存储 + DuckDB 直读）
 
-脚本：`marksix_local.py`，存储层：`marksix_db.py`，Web 服务：`web_app.py`
+代码结构（分层）：
+
+- `marksix/`：`constants`（常量）、`domain`（期号/日期/记录校验）、`queries`（存储读写与查询）、`sources`（在线源抓取与解析）、`strategies`（特征/策略/规律挖掘）、`diagnostics`（统计与诊断）、`services`（同步/预测/复盘/回测/事务边界）、`cli`（命令行入口）、`analysis`（验证脚本的公开 API）
+- `marksix_local.py`：向后兼容门面，保留全部历史命令与符号（内部转发到 `marksix.*` 对应模块）
+- `marksix_db.py`：Parquet 存储层（`DatabaseConnection` 协议、写锁 + 版本化快照发布、批量写入）
+- `web_app.py`：Web 服务（`create_app()` 工厂、`AppConfig`/`AppState`、后台 `SyncWorker`）
+- `analyze_*.py`：只读验证脚本，统一通过 `marksix.analysis` 与分层公开接口取数，不直接依赖旧单体或私有函数
 
 > 全部 5 张表以 Parquet 文件存放在 `parquet_data/`，DuckDB 通过 `read_parquet` 直接读取；提交时把变更表原子回写为 Parquet。不再使用单文件 `.duckdb`、CSV 兜底/回滚、旧 SQLite 文件或静态 HTML 导出。
 
 ## 环境
 - Python 3.10+
 - `pip install -r requirements.txt` 安装 DuckDB（Parquet 查询与计算引擎）和 pandas（规律挖掘加速）
-- 规则挖掘在 DuckDB 内向量化加速（全量回测约 4× 提速）
+- 规则挖掘在 DuckDB 内向量化加速并按（期号, 窗口）/（期号, 候选配置）跨期缓存，回测写入按事务批量提交（801 期全量回测本机实测约 21s）
 
 ## 快速开始
 在项目根目录执行：
@@ -160,7 +166,12 @@ python3 web_app.py --no-freshness-monitor
 python3 web_app.py --freshness-interval 300
 ```
 
-`--no-auto-sync` 时后台线程仍做本地检测，但不会发起网络同步。
+```bash
+# 兼容旧行为：在请求线程内联同步（默认已改为后台 SyncWorker 排队执行）
+python3 web_app.py --sync-inline
+```
+
+`--no-auto-sync` 时后台线程仍做本地检测，但不会发起网络同步。页面触发的同步默认交给后台 `SyncWorker` 排队执行，不阻塞页面渲染，`/api/freshness` 会附带 `sync_worker` 快照；`docker-compose.yml` 中 `web` 服务显式关闭了 `--no-auto-sync --no-freshness-monitor`，由 `watch` 作为唯一后台写者。
 
 页面本身不提供写操作，预测/复盘只在自动同步成功时由同步流程生成。
 
@@ -211,7 +222,7 @@ curl --fail http://127.0.0.1:8081/healthz
 ```
 
 - 默认只绑定 `127.0.0.1:8081`；需要直接对外监听时设置 `MARKSIX_WEB_BIND=0.0.0.0`
-- Parquet 目录保存在名为 `marksix-data` 的 Docker 卷中（`/app/data/parquet_data`），镜像升级不会覆盖历史数据
+- Parquet 目录保存在名为 `marksix-data` 的 Docker 卷中（`/app/data/parquet_data`），镜像升级不会覆盖历史数据；写入通过 `.write.lock` 文件锁与提交前修订号校验串行化，`web`/`watch` 并发也不会互相覆盖
 - 容器以非 root 用户运行，启用只读根文件系统、丢弃 Linux capabilities 和 `no-new-privileges`
 - `/healthz` 会检查 Parquet 目录与 DuckDB 连接，正常返回 `200 {"status":"ok"}`，异常返回 `503`；`/api/freshness` 返回当前新鲜度判定，即使 `stale` 也是 200（属状态信息而非健康故障）
 
@@ -342,7 +353,7 @@ python3 marksix_local.py show --bayes
 ### 复盘页面的 MC 与贝叶斯诊断
 `/review`（复盘看板）在「随机基准与显著性检验」之后展示三张诊断卡片：精确零假设与多重比较 MC（精确 z、旧 z、单侧/FWER/Holm p、Max-T 经验门槛）、贝叶斯模型比较与策略收缩（均匀性 log BF、后验均值、95% CrI、P(超额>0)、BF01 与族上界）、候选池覆盖与资金方差/决策论（四档池与特别号、净期望、头奖方差占比、常规奖级亏损概率、确定性等价与盈亏平衡头奖）。
 
-`web_app._review_diagnostics()` 统一缓存 `/review` 的全部确定性诊断（MC/贝叶斯、策略显著性、规律挖掘、组合/元集成、结构/冷热/动量/热度/投票，其中页面级 MC 为 1,000 次抽样）。缓存键为 `_db_revision`：每次 `DuckDBDatabase.commit()` 在提交事务内递增 `model_state._db_revision`，因此任何已提交写入（包括只改 `model_state`）都会原子失效缓存，跨进程一致，无需扫描多表或依赖快照清单。计算在锁外进行（双检锁），冷启动不阻塞并发读。真实库（2,635 期）实测 `/review` 冷渲染约 7.2s、热渲染约 0.09s（改造前热渲染约 4.0s）。需要 10,000 次全精度结果时仍使用 `marksix_local.py mc` / `bayes`。
+`web_app._review_diagnostics()` 统一缓存 `/review` 的全部确定性诊断（MC/贝叶斯、策略显著性、规律挖掘、组合/元集成、结构/冷热/动量/热度/投票，其中页面级 MC 为 1,000 次抽样）。缓存键为 `_db_revision`：每次 `DuckDBDatabase.commit()` 在提交事务内递增 `model_state._db_revision`，因此任何已提交写入（包括只改 `model_state`）都会原子失效缓存，跨进程一致，无需扫描多表或依赖快照清单。计算在锁外进行（双检锁），冷启动不阻塞并发读。真实库（2,635 期）实测 `/review` 冷渲染约 7.2s、热渲染约 0.09s（改造前热渲染约 4.0s）。需要 10,000 次全精度结果时仍使用 `python3 marksix_local.py mc` / `bayes`。
 
 ### 规律挖掘的严谨化改造
 `mine_pattern_config_from_rows()` 本质是超参网格搜索（180 组窗口/权重组合，在最近 500 期按主号命中挑 argmax），不是发现新规律。诊断（TRAIN [1300,1800) 选参、OOS [1800,2300) 验证）显示：TRAIN 最优配置在 OOS 仅 16.7 百分位、TRAIN 与 OOS 分数相关 -0.482、默认配置反而位于 OOS 90.6 百分位，且每 50 期 refit 的最优窗口在 120→120→80→40→160 间漂移 —— 原选参机制在放大噪声。

@@ -12,7 +12,6 @@ import math
 import os
 import re
 import shutil
-import sqlite3
 import sys
 import tempfile
 import time
@@ -23,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from marksix_db import (
+    DatabaseConnection,
     DEFAULT_DB_PATH,
     DuckDBAuditError,
     DuckDBDatabase,
@@ -83,7 +83,7 @@ def cmd_freshness (args :argparse .Namespace )->None :
         raise RuntimeError (f"Data freshness check failed: {report ['status']} ({detail })")
 
 
-def print_recommendation_sheet (conn :sqlite3 .Connection ,limit :int =8 )->None :
+def print_recommendation_sheet (conn :DatabaseConnection ,limit :int =8 )->None :
     rows =_m_queries.get_pending_runs (conn ,limit =limit )
     print (f"\n6/10/14/20 推荐单（{_m_constants.SPECIAL_REFERENCE_NOTE }）:")
     if not rows :
@@ -111,7 +111,7 @@ def print_recommendation_sheet (conn :sqlite3 .Connection ,limit :int =8 )->None
         print (f"    20号池: {p20 } | 特别号: {special_text }")
 
 
-def print_dashboard (conn :sqlite3 .Connection )->None :
+def print_dashboard (conn :DatabaseConnection )->None :
     latest =_m_queries.get_latest_draw (conn )
     if latest :
         nums =" ".join (_m_domain._fmt_num (n )for n in json .loads (latest ["numbers_json"]))

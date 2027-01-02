@@ -12,7 +12,6 @@ import math
 import os
 import re
 import shutil
-import sqlite3
 import sys
 import tempfile
 import time
@@ -23,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from marksix_db import (
+    DatabaseConnection,
     DEFAULT_DB_PATH,
     DuckDBAuditError,
     DuckDBDatabase,
@@ -632,7 +632,7 @@ def _max_issue_key (records :List [_m_domain.DrawRecord ])->int :
 
 
 def fetch_latest_records_with_fallback (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 official_url :str ,
 third_party_urls :Sequence [str ],
 third_party_max_pages :int =_m_constants.THIRD_PARTY_MAX_PAGES_DEFAULT ,

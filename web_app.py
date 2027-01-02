@@ -99,7 +99,7 @@ from marksix.services import (
 
 ISSUE_PICKER_LIMIT = 400
 LOGGER = logging.getLogger(__name__)
-# Keep page-level MC modest; full-precision diagnostics stay in `marksix_local.py mc`.
+# Keep page-level MC modest; full-precision diagnostics stay in `python3 marksix_local.py mc`.
 PAGE_MC_RUNS = 1000
 PAGE_DIAGNOSTICS_CACHE: dict[str, tuple[int, dict[str, object], tuple]] = {}
 _PAGE_DIAGNOSTICS_LOCK = threading.Lock()

@@ -12,7 +12,6 @@ import math
 import os
 import re
 import shutil
-import sqlite3
 import sys
 import tempfile
 import time
@@ -23,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from marksix_db import (
+    DatabaseConnection,
     DEFAULT_DB_PATH,
     DuckDBAuditError,
     DuckDBDatabase,
@@ -176,7 +176,7 @@ def missing_issues_between (previous_issue :str ,current_issue :str )->List [str
     return missing 
 
 
-def missing_issues_since_latest (conn :sqlite3 .Connection ,incoming :List [DrawRecord ])->List [str ]:
+def missing_issues_since_latest (conn :DatabaseConnection ,incoming :List [DrawRecord ])->List [str ]:
     latest_row =conn .execute ("SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1").fetchone ()
     if not latest_row :
         return []

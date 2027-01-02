@@ -23,7 +23,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Protocol, Sequence
 from uuid import uuid4
 
 import duckdb
@@ -129,6 +129,27 @@ _CREATE_TABLES = (
     )
     """,
 )
+
+
+class DatabaseConnection(Protocol):
+    """Minimal SQL surface implemented by :class:`DuckDBDatabase`.
+
+    Service/query helpers are annotated with this protocol instead of
+    ``sqlite3.Connection``; the rows they read are mapping-like
+    :class:`CompatRow` objects.
+    """
+
+    def execute(self, sql: str, params: Any = ()) -> Any: ...
+
+    def executemany(self, sql: str, seq_of_params: Sequence[Any]) -> Any: ...
+
+    def executescript(self, script: str) -> Any: ...
+
+    def commit(self) -> None: ...
+
+    def rollback(self) -> None: ...
+
+    def close(self) -> None: ...
 
 
 class DuckDBAuditError(RuntimeError):

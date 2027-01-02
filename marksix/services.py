@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from marksix_db import (
+    DatabaseConnection,
     DEFAULT_DB_PATH,
     DuckDBAuditError,
     DuckDBDatabase,
@@ -43,7 +44,7 @@ from marksix import sources as _m_sources
 from marksix import strategies as _m_strategies
 
 
-def upsert_draw (conn :sqlite3 .Connection ,record :_m_domain.DrawRecord ,source :str )->str :
+def upsert_draw (conn :DatabaseConnection ,record :_m_domain.DrawRecord ,source :str )->str :
     _m_domain.validate_draw_record (record )
     now =_m_domain.utc_now ()
     existing =conn .execute ("SELECT issue_no FROM draws WHERE issue_no = ?",(record .issue_no ,)).fetchone ()
@@ -67,7 +68,7 @@ def upsert_draw (conn :sqlite3 .Connection ,record :_m_domain.DrawRecord ,source
     return "inserted"
 
 
-def sync_from_records (conn :sqlite3 .Connection ,records :List [_m_domain.DrawRecord ],source :str )->Tuple [int ,int ,int ]:
+def sync_from_records (conn :DatabaseConnection ,records :List [_m_domain.DrawRecord ],source :str )->Tuple [int ,int ,int ]:
     if records :
         date_counts :Dict [str ,int ]={}
         for r in records :
@@ -102,7 +103,7 @@ def sync_from_records (conn :sqlite3 .Connection ,records :List [_m_domain.DrawR
     return len (records ),inserted ,updated 
 
 
-def audit_issue_continuity (conn :sqlite3 .Connection )->Dict [str ,object ]:
+def audit_issue_continuity (conn :DatabaseConnection )->Dict [str ,object ]:
     """Full-dataset issue integrity audit (format/order/continuity/quality).
 
     Read-only. Complements ``audit_legacy_tables`` (SQL row invariants) with
@@ -210,7 +211,7 @@ def audit_issue_continuity (conn :sqlite3 .Connection )->Dict [str ,object ]:
     }
 
 
-def prune_stale_pending_runs (conn :sqlite3 .Connection ,target_issue :str )->int :
+def prune_stale_pending_runs (conn :DatabaseConnection ,target_issue :str )->int :
     """Drop PENDING runs superseded by ``target_issue`` (e.g. year-end rollover).
 
     Only parseable issue numbers strictly older than the active target are
@@ -235,7 +236,7 @@ def prune_stale_pending_runs (conn :sqlite3 .Connection ,target_issue :str )->in
     return len (stale_ids )
 
 
-def generate_predictions (conn :sqlite3 .Connection ,issue_no :Optional [str ]=None )->str :
+def generate_predictions (conn :DatabaseConnection ,issue_no :Optional [str ]=None )->str :
     row =conn .execute (
     "SELECT issue_no, draw_date FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1"
     ).fetchone ()
@@ -339,7 +340,7 @@ def generate_predictions (conn :sqlite3 .Connection ,issue_no :Optional [str ]=N
 
 
 def run_historical_backtest (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 min_history :int =20 ,
 rebuild :bool =False ,
 progress_every :int =20 ,
@@ -351,7 +352,7 @@ progress_every :int =20 ,
 
 
 def _run_historical_backtest_impl (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 min_history :int =20 ,
 rebuild :bool =False ,
 progress_every :int =20 ,
@@ -636,7 +637,7 @@ progress_every :int =20 ,
     return issues_processed ,runs_processed 
 
 
-def review_issue (conn :sqlite3 .Connection ,issue_no :str )->int :
+def review_issue (conn :DatabaseConnection ,issue_no :str )->int :
     draw =conn .execute ("SELECT numbers_json, special_number FROM draws WHERE issue_no = ?",(issue_no ,)).fetchone ()
     if not draw :
         return 0 
@@ -696,14 +697,14 @@ def review_issue (conn :sqlite3 .Connection ,issue_no :str )->int :
     return count 
 
 
-def review_latest (conn :sqlite3 .Connection )->int :
+def review_latest (conn :DatabaseConnection )->int :
     row =conn .execute ("SELECT issue_no FROM draws ORDER BY draw_date DESC, issue_no DESC LIMIT 1").fetchone ()
     if not row :
         return 0 
     return review_issue (conn ,row ["issue_no"])
 
 
-def backfill_missing_special_picks (conn :sqlite3 .Connection )->int :
+def backfill_missing_special_picks (conn :DatabaseConnection )->int :
     runs =conn .execute (
     """
         SELECT id, issue_no, strategy
@@ -793,7 +794,7 @@ def backfill_missing_special_picks (conn :sqlite3 .Connection )->int :
 
 
 def refresh_after_sync (
-conn :sqlite3 .Connection ,
+conn :DatabaseConnection ,
 remine :bool =False ,
 with_backtest :bool =False ,
 )->Tuple [Dict [str ,float ],int ,int ,int ,str ,int ]:
@@ -811,7 +812,7 @@ with_backtest :bool =False ,
     return mined_cfg ,reviewed ,bt_issues ,bt_runs ,issue ,patched 
 
 
-def _verify_review_fields (conn :sqlite3 .Connection )->List [str ]:
+def _verify_review_fields (conn :DatabaseConnection )->List [str ]:
     """P2: recompute every REVIEWED hit field from picks/pools (no future data)."""
     draws ={
     str (row ["issue_no"]):(set (json .loads (row ["numbers_json"])),int (row ["special_number"]))
@@ -856,7 +857,7 @@ def _verify_review_fields (conn :sqlite3 .Connection )->List [str ]:
     return diffs 
 
 
-def _prediction_snapshot (conn :sqlite3 .Connection ,issue_no :str )->Dict [str ,Dict [str ,object ]]:
+def _prediction_snapshot (conn :DatabaseConnection ,issue_no :str )->Dict [str ,Dict [str ,object ]]:
     rows =conn .execute (
     "SELECT id, strategy FROM prediction_runs WHERE issue_no = ? ORDER BY strategy",
     (issue_no ,),
@@ -897,7 +898,7 @@ def _prediction_snapshot (conn :sqlite3 .Connection ,issue_no :str )->Dict [str 
     return snapshot 
 
 
-def sync_latest_once (conn :sqlite3 .Connection ,args :argparse .Namespace )->bool :
+def sync_latest_once (conn :DatabaseConnection ,args :argparse .Namespace )->bool :
     configured_urls =_m_sources.parse_url_list (args .third_party_url or [])
     third_party_urls =configured_urls if configured_urls else _m_constants.THIRD_PARTY_URLS_DEFAULT 
     if not _m_queries.has_any_draw (conn ):
