@@ -6,6 +6,7 @@ the web app needs at runtime.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import tempfile
@@ -205,6 +206,114 @@ class DeploymentArtifactTests(unittest.TestCase):
         self.assertGreater(len(html), 1000)
         self.assertIn("__DESIGN_TOKENS_CSS__", web_app.ASSESSMENT_TEMPLATE.read_text(encoding="utf-8"))
         self.assertIn("--", web_app._DESIGN_TOKENS_CSS)
+
+
+class _ImportCollector(ast.NodeVisitor):
+    """Collect module names referenced by import statements and importlib calls."""
+
+    def __init__(self) -> None:
+        self.modules: set[str] = set()
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            self.modules.add(alias.name)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module:
+            self.modules.add(node.module)
+            if node.module == "marksix":
+                for alias in node.names:
+                    self.modules.add(f"marksix.{alias.name}")
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        name = None
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute):
+            name = func.attr
+        if name in {"__import__", "import_module"} and node.args:
+            arg = node.args[0]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                self.modules.add(arg.value)
+        self.generic_visit(node)
+
+
+def _imported_modules(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    collector = _ImportCollector()
+    collector.visit(tree)
+    return collector.modules
+
+
+def _internal_deps(module_name: str) -> set[str]:
+    path = ROOT / "marksix" / f"{module_name}.py"
+    deps = set()
+    for mod in _imported_modules(path):
+        if mod.startswith("marksix."):
+            deps.add(mod.split(".", 2)[1])
+    return deps
+
+
+class LayeringTests(unittest.TestCase):
+    """Phase 2: the package must stay acyclic and the web app must not touch the monolith."""
+
+    PACKAGE_MODULES = (
+        "constants",
+        "domain",
+        "queries",
+        "sources",
+        "strategies",
+        "diagnostics",
+        "services",
+        "cli",
+    )
+    ALLOWED = {
+        "constants": set(),
+        "domain": {"constants"},
+        "queries": {"constants", "domain"},
+        "sources": {"constants", "domain"},
+        "strategies": {"constants", "domain", "queries"},
+        "diagnostics": {"constants", "strategies"},
+        "services": {"constants", "domain", "queries", "sources", "strategies", "diagnostics"},
+        "cli": set(PACKAGE_MODULES) - {"cli"},
+    }
+
+    def test_package_modules_exist_and_only_depend_downwards(self) -> None:
+        for name in self.PACKAGE_MODULES:
+            self.assertTrue((ROOT / "marksix" / f"{name}.py").is_file(), name)
+            deps = _internal_deps(name)
+            self.assertFalse(deps - self.ALLOWED[name], f"{name} imports unexpected {deps - self.ALLOWED[name]}")
+            self.assertNotIn("marksix_local", deps)
+            self.assertNotIn("web_app", deps)
+
+    def test_web_app_uses_layered_api_not_legacy_monolith(self) -> None:
+        modules = _imported_modules(ROOT / "web_app.py")
+        self.assertNotIn("marksix_local", modules)
+        self.assertFalse(any(m.startswith("marksix_local") for m in modules))
+        self.assertIn("marksix.services", modules)
+        self.assertIn("marksix.queries", modules)
+        self.assertNotIn("marksix.cli", modules)
+
+    def test_facade_still_forwards_attribute_patches_to_owner_module(self) -> None:
+        from unittest import mock
+
+        from marksix import services
+        import marksix_local as legacy
+
+        original = services.sync_latest_once
+        sentinel = lambda *a, **k: None  # noqa: E731
+        with mock.patch.object(legacy, "sync_latest_once", sentinel):
+            self.assertIs(services.sync_latest_once, sentinel)
+            self.assertIs(legacy.sync_latest_once, sentinel)
+        self.assertIs(services.sync_latest_once, original)
+        self.assertIs(legacy.sync_latest_once, original)
+
+    def test_web_app_exposes_background_sync_worker_factory(self) -> None:
+        config = web_app.AppConfig(db_path=":memory:")
+        self.assertTrue(config.background_sync)
+        self.assertTrue(hasattr(web_app, "create_app"))
+        self.assertTrue(hasattr(web_app, "SyncWorker"))
 
 
 if __name__ == "__main__":

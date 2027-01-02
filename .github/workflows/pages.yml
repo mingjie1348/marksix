@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - marksix/**
       - marksix_db.py
       - marksix_local.py
       - web_app.py

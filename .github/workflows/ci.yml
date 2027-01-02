@@ -29,7 +29,7 @@ jobs:
         run: python3 -m pip install -r requirements.txt
 
       - name: Compile Python sources
-        run: python3 -m compileall -q marksix_db.py marksix_local.py web_app.py tests .github/scripts/export_pages.py .github/scripts/import_duckdb.py
+        run: python3 -m compileall -q marksix marksix_db.py marksix_local.py web_app.py tests .github/scripts/export_pages.py .github/scripts/import_duckdb.py
 
       - name: Run tests
         run: python3 -m unittest discover -s tests -v

@@ -12,51 +12,33 @@ import sys
 import threading
 import time
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import marksix_db
 from marksix_db import DuckDBAuditError, DuckDBDatabase
-from marksix_local import (
-    BAYES_DEFAULT_PRIOR_ALPHA,
-    BAYES_DEFAULT_PRIOR_SD,
-    BAYES_DEFAULT_RISK_AVERSION,
+from marksix.constants import (
     DB_PATH_DEFAULT,
-    DEFAULT_JACKPOT_HKD,
-    DEFAULT_TICKET_STAKE_HKD,
+    GITHUB_DATASET_API_DEFAULT,
     FRESHNESS_MAX_CHECK_AGE_SECONDS,
-    LEGACY_HIT_VARIANCE,
     LOTTERY_HK_URL_DEFAULT,
     MARKSIX6_URL_DEFAULT,
-    MC_DEFAULT_SEED,
     MINED_SELECTION_Z,
-    NULL_HIT_VARIANCE,
     MINED_CONFIG_KEY,
     OFFICIAL_URL_DEFAULT,
-    PERIOD_STRATA,
-    POOL_BASELINE_HITS,
-    PRIZE3_BASELINE,
-    RANDOM_MAIN_HITS,
-    RANDOM_MAIN_RATE,
-    RANDOM_SPECIAL_RATE,
-    SIGNIFICANCE_Z_THRESHOLD,
     SPECIAL_REFERENCE_NOTE,
     STRATEGY_IDS,
     STRATEGY_LABELS,
     THIRD_PARTY_MAX_PAGES_DEFAULT,
-    adaptive_cold_start_report,
-    assess_freshness,
-    bayes_decision_diagnostics,
-    bayes_strategy_shrinkage,
-    bayes_uniformity_diagnostics,
-    build_parser,
-    coherence_structure_diagnostics,
-    cold_rebound_diagnostics,
-    connect_db,
+)
+from marksix.domain import (
     display_issue,
-    ensemble_integration_diagnostics,
-    hot_diagnostics,
+)
+from marksix.queries import (
+    assess_freshness,
+    connect_db,
     get_draw_issues_desc,
     get_latest_draw,
     get_pending_runs,
@@ -68,19 +50,48 @@ from marksix_local import (
     get_freshness_state,
     get_model_state,
     get_sync_state,
+    record_freshness_state,
+)
+from marksix.strategies import (
+    adaptive_cold_start_report,
+    mining_diagnostics,
+    strategy_display_label,
+)
+from marksix.diagnostics import (
+    BAYES_DEFAULT_PRIOR_ALPHA,
+    BAYES_DEFAULT_PRIOR_SD,
+    BAYES_DEFAULT_RISK_AVERSION,
+    DEFAULT_JACKPOT_HKD,
+    DEFAULT_TICKET_STAKE_HKD,
+    LEGACY_HIT_VARIANCE,
+    MC_DEFAULT_SEED,
+    NULL_HIT_VARIANCE,
+    PERIOD_STRATA,
+    POOL_BASELINE_HITS,
+    PRIZE3_BASELINE,
+    RANDOM_MAIN_HITS,
+    RANDOM_MAIN_RATE,
+    RANDOM_SPECIAL_RATE,
+    SIGNIFICANCE_Z_THRESHOLD,
+    bayes_decision_diagnostics,
+    bayes_strategy_shrinkage,
+    bayes_uniformity_diagnostics,
+    coherence_structure_diagnostics,
+    cold_rebound_diagnostics,
+    ensemble_integration_diagnostics,
+    hot_diagnostics,
     mc_bankroll_diagnostics,
     mc_null_diagnostics,
     mc_pool_diagnostics,
-    record_freshness_state,
-    mining_diagnostics,
     momentum_diagnostics,
     meta_ensemble_diagnostics,
     special_rate_diagnostics,
-    strategy_display_label,
     strategy_significance,
     summary_stats,
-    sync_latest_once,
     vote_aggregation_diagnostics,
+)
+from marksix.services import (
+    sync_latest_once,
 )
 
 
@@ -265,23 +276,182 @@ class FreshnessMonitor:
 
 
 def build_sync_args(db_path: str) -> argparse.Namespace:
-    """Build CLI-compatible args for visit-triggered sync using built-in defaults.
+    """Build sync options from built-in defaults, independent of CLI parsing.
 
-    Reuses build_parser() so defaults stay in sync with the CLI.
+    The web layer owns its sync configuration so a change to CLI arguments or
+    defaults cannot silently alter dashboard sync behaviour.
     """
-    args = build_parser().parse_args([])
-    args.db = db_path
-    args.third_party_url = []
-    args.official_url = OFFICIAL_URL_DEFAULT
-    args.marksix6_url = MARKSIX6_URL_DEFAULT
-    args.lottery_hk_url = LOTTERY_HK_URL_DEFAULT
-    if not hasattr(args, "github_dataset_url"):
-        args.github_dataset_url = ""
-    args.third_party_max_pages = THIRD_PARTY_MAX_PAGES_DEFAULT
-    args.require_continuity = True
-    args.remine = False
-    args.with_backtest = False
-    return args
+    return argparse.Namespace(
+        command=None,
+        db=db_path,
+        source="auto",
+        official_url=OFFICIAL_URL_DEFAULT,
+        marksix6_url=MARKSIX6_URL_DEFAULT,
+        lottery_hk_url=LOTTERY_HK_URL_DEFAULT,
+        github_dataset_url=GITHUB_DATASET_API_DEFAULT,
+        third_party_url=[],
+        third_party_max_pages=THIRD_PARTY_MAX_PAGES_DEFAULT,
+        require_continuity=True,
+        remine=False,
+        with_backtest=False,
+        update=False,
+        updata=False,
+    )
+
+
+class SyncWorker:
+    """Single background worker for visit/freshness-triggered syncs.
+
+    Request threads only call :meth:`trigger` (non-blocking); the worker runs
+    the throttled network + review + prediction pipeline off the request path.
+    """
+
+    def __init__(
+        self,
+        db_path: str,
+        auto_sync: AutoSyncManager,
+        cooldown: float,
+        *,
+        enabled: bool = True,
+    ) -> None:
+        self.db_path = db_path
+        self.auto_sync = auto_sync
+        self.cooldown = max(0.0, float(cooldown))
+        self.enabled = enabled
+        self._event = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._pending = False
+        self._runs = 0
+        self._last_error = ""
+
+    def trigger(self) -> bool:
+        if not self.enabled:
+            return False
+        with self._lock:
+            self._pending = True
+        self._event.set()
+        return True
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            if not self._event.wait(0.5):
+                continue
+            self._event.clear()
+            with self._lock:
+                self._pending = False
+            try:
+                self.auto_sync.maybe_sync(
+                    self.db_path, build_sync_args(self.db_path), self.cooldown
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                with self._lock:
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+            else:
+                with self._lock:
+                    self._runs += 1
+                    self._last_error = ""
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="sync-worker", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "pending": self._pending,
+                "runs": self._runs,
+                "running": self._thread is not None and self._thread.is_alive(),
+                "last_error": self._last_error,
+            }
+
+
+@dataclass
+class AppConfig:
+    """Explicit application configuration (no module-level mutable globals)."""
+
+    db_path: str = DB_PATH_DEFAULT
+    host: str = "127.0.0.1"
+    port: int = 8081
+    auto_sync_enabled: bool = True
+    sync_cooldown: float = DEFAULT_SYNC_COOLDOWN
+    freshness_monitor_enabled: bool = True
+    freshness_interval: float = DEFAULT_FRESHNESS_INTERVAL
+    background_sync: bool = True
+
+
+class AppState:
+    """Owns the per-server sync worker, freshness monitor and auto-sync state."""
+
+    def __init__(self, config: AppConfig, auto_sync: AutoSyncManager | None = None) -> None:
+        self.config = config
+        self.auto_sync = auto_sync or AutoSyncManager()
+        cooldown = max(0.0, float(config.sync_cooldown))
+        self.monitor = FreshnessMonitor(
+            config.db_path,
+            config.freshness_interval,
+            self.auto_sync,
+            cooldown,
+            sync_enabled=config.auto_sync_enabled,
+        )
+        self.sync_worker = SyncWorker(
+            config.db_path,
+            self.auto_sync,
+            cooldown,
+            enabled=config.auto_sync_enabled,
+        )
+
+    def start(self) -> None:
+        if self.config.freshness_monitor_enabled:
+            self.monitor.start()
+        if self.config.background_sync and self.config.auto_sync_enabled:
+            self.sync_worker.start()
+
+    def stop(self) -> None:
+        self.sync_worker.stop()
+        self.monitor.stop()
+
+
+def create_app(
+    config: AppConfig | None = None,
+    *,
+    auto_sync: AutoSyncManager | None = None,
+) -> tuple[ThreadingHTTPServer, AppState]:
+    """Build an isolated server + handler class bound to ``config``.
+
+    The legacy ``Handler`` class attributes remain as defaults for tests and
+    embedders that instantiate ``Handler`` directly; production callers use
+    this factory instead of mutating globals.
+    """
+    config = config or AppConfig()
+    state = AppState(config, auto_sync=auto_sync)
+    handler_cls = type(
+        "ConfiguredHandler",
+        (Handler,),
+        {
+            "db_path": config.db_path,
+            "auto_sync_enabled": config.auto_sync_enabled,
+            "sync_cooldown": max(0.0, float(config.sync_cooldown)),
+            "freshness_monitor": state.monitor,
+            "app_state": state,
+        },
+    )
+    server = ThreadingHTTPServer((config.host, config.port), handler_cls)
+    return server, state
 
 
 def _fmt_num(n: int) -> str:
@@ -1901,9 +2071,16 @@ class Handler(BaseHTTPRequestHandler):
     auto_sync_enabled = True
     sync_cooldown = DEFAULT_SYNC_COOLDOWN
     freshness_monitor: FreshnessMonitor | None = None
+    app_state: AppState | None = None
 
     def _maybe_auto_sync(self) -> None:
         if not self.auto_sync_enabled or not database_exists(self.db_path):
+            return
+        state = getattr(self, "app_state", None)
+        if state is not None and state.config.background_sync:
+            # Non-blocking: the page renders the current snapshot and the
+            # worker refreshes in the background.
+            state.sync_worker.trigger()
             return
         AUTO_SYNC.maybe_sync(self.db_path, build_sync_args(self.db_path), self.sync_cooldown)
 
@@ -1956,6 +2133,9 @@ class Handler(BaseHTTPRequestHandler):
             monitor = self.freshness_monitor
             if monitor is not None:
                 payload["monitor"] = monitor.snapshot()
+            state = getattr(self, "app_state", None)
+            if state is not None:
+                payload["sync_worker"] = state.sync_worker.snapshot()
             self._send_json(200, payload)
             return
         if parsed.path == "/healthz":
@@ -2022,26 +2202,31 @@ def main() -> None:
         action="store_true",
         help="Disable background freshness detection (page status badge still works)",
     )
+    parser.add_argument(
+        "--sync-inline",
+        action="store_true",
+        help="Run visit-triggered sync inside the request thread (legacy behaviour)",
+    )
     args = parser.parse_args()
 
-    Handler.db_path = args.db
-    Handler.auto_sync_enabled = not args.no_auto_sync
-    Handler.sync_cooldown = max(0.0, args.sync_cooldown)
-    monitor = FreshnessMonitor(
-        args.db,
-        args.freshness_interval,
-        AUTO_SYNC,
-        Handler.sync_cooldown,
-        sync_enabled=Handler.auto_sync_enabled,
+    config = AppConfig(
+        db_path=args.db,
+        host=args.host,
+        port=args.port,
+        auto_sync_enabled=not args.no_auto_sync,
+        sync_cooldown=max(0.0, args.sync_cooldown),
+        freshness_monitor_enabled=not args.no_freshness_monitor,
+        freshness_interval=args.freshness_interval,
+        background_sync=not args.sync_inline,
     )
-    Handler.freshness_monitor = monitor
-    if not args.no_freshness_monitor:
-        monitor.start()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    sync_note = "on" if Handler.auto_sync_enabled else "off"
-    freshness_note = "off" if args.no_freshness_monitor else f"{monitor.interval:g}s"
+    server, state = create_app(config)
+    state.start()
+    sync_note = "off" if not config.auto_sync_enabled else (
+        "background" if config.background_sync else "inline"
+    )
+    freshness_note = "off" if not config.freshness_monitor_enabled else f"{state.monitor.interval:g}s"
     print(
-        f"Web running: http://{args.host}:{args.port} "
+        f"Web running: http://{config.host}:{config.port} "
         f"(auto-sync: {sync_note}, freshness: {freshness_note})"
     )
     try:
@@ -2049,7 +2234,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        monitor.stop()
+        state.stop()
         server.server_close()
 
 
