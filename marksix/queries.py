@@ -407,6 +407,67 @@ def get_reviewed_runs_for_issue (conn :sqlite3 .Connection ,issue_no :str )->Lis
     ).fetchall ()
 
 
+def get_picks_for_runs (
+conn :sqlite3 .Connection ,
+run_ids :Sequence [int ],
+)->Dict [int ,Tuple [List [int ],Optional [int ]]]:
+    """Batched variant of :func:`get_picks_for_run` keyed by run id."""
+    ids =[int (rid )for rid in run_ids ]
+    mains :Dict [int ,List [int ]]={rid :[]for rid in ids }
+    specials :Dict [int ,Optional [int ]]={rid :None for rid in ids }
+    chunk_size =400 
+    for start in range (0 ,len (ids ),chunk_size ):
+        chunk =ids [start :start +chunk_size ]
+        placeholders =",".join ("?"for _ in chunk )
+        rows =conn .execute (
+        f"SELECT run_id, pick_type, number FROM prediction_picks "
+        f"WHERE run_id IN ({placeholders }) ORDER BY run_id ASC, rank ASC",
+        chunk ,
+        ).fetchall ()
+        for row in rows :
+            run_id =int (row ["run_id"])
+            pick_type =row ["pick_type"]
+            number =int (row ["number"])
+            if pick_type in (None ,"MAIN"):
+                mains [run_id ].append (number )
+            elif pick_type =="SPECIAL"and specials .get (run_id )is None :
+                specials [run_id ]=number 
+    return {rid :(mains [rid ],specials [rid ])for rid in ids }
+
+
+def get_pools_for_runs (
+conn :sqlite3 .Connection ,
+run_ids :Sequence [int ],
+pool_sizes :Sequence [int ]=(6 ,10 ,14 ,20 ),
+)->Dict [int ,Dict [int ,List [int ]]]:
+    """Batched pool lookup: ``{run_id: {pool_size: numbers}}``."""
+    ids =[int (rid )for rid in run_ids ]
+    out :Dict [int ,Dict [int ,List [int ]]]={rid :{}for rid in ids }
+    if not ids :
+        return out 
+    sizes =sorted ({int (size )for size in pool_sizes })
+    size_placeholders =",".join ("?"for _ in sizes )
+    chunk_size =400 
+    for start in range (0 ,len (ids ),chunk_size ):
+        chunk =ids [start :start +chunk_size ]
+        placeholders =",".join ("?"for _ in chunk )
+        rows =conn .execute (
+        f"SELECT run_id, pool_size, numbers_json FROM prediction_pools "
+        f"WHERE run_id IN ({placeholders }) AND pool_size IN ({size_placeholders })",
+        chunk +sizes ,
+        ).fetchall ()
+        for row in rows :
+            run_id =int (row ["run_id"])
+            try :
+                nums =json .loads (row ["numbers_json"])
+            except Exception :
+                continue 
+            out [run_id ][int (row ["pool_size"])]=[
+            int (n )for n in nums if isinstance (n ,(int ,float ))or str (n ).isdigit ()
+            ]
+    return out 
+
+
 def get_picks_for_run (conn :sqlite3 .Connection ,run_id :int )->Tuple [List [int ],Optional [int ]]:
     picks =conn .execute (
     "SELECT pick_type, number FROM prediction_picks WHERE run_id = ? ORDER BY rank ASC",

@@ -15,8 +15,8 @@ Protocol (strictly out-of-sample):
     pick T.
 
 All five ensemble members use window=80, so feature maps are computed once per
-issue via marksix_local._compute_feature_maps and reused. Member configs are
-derived from marksix_local.STRATEGY_SPECS (mined member uses the cached winning
+issue via marksix.analysis.compute_feature_maps and reused. Member configs are
+derived from marksix.strategies.STRATEGY_SPECS (mined member uses the cached winning
 config when available). Read-only: this script never writes to the database.
 
 Usage:
@@ -31,17 +31,21 @@ import math
 from typing import Dict, List, Optional, Tuple
 
 import analyze_common as ac
-import marksix_local as m
+import marksix.analysis as ma
+from marksix import constants as _mc
+from marksix import diagnostics as _diagnostics
+from marksix import queries as _queries
+from marksix import strategies as _strategies
 
 FLOOR = 0.05
 MEMBER_ALIASES = ("hot", "cold", "mom", "bal", "mined")
-MEMBER_STRATEGIES = tuple(m._VOTE_MEMBER_ORDER) + ("pattern_mined_v1",)
+MEMBER_STRATEGIES = tuple(ma.VOTE_MEMBER_ORDER) + ("pattern_mined_v1",)
 NAMES = list(MEMBER_ALIASES)
 
 
 def member_configs(mined_cfg: Optional[Dict[str, float]] = None) -> Dict[str, Dict[str, float]]:
     """Member configs derived from STRATEGY_SPECS (single source of truth)."""
-    configs = m._vote_member_configs(mined_cfg)
+    configs = ma.vote_member_configs(mined_cfg)
     return {alias: dict(cfg) for alias, cfg in zip(MEMBER_ALIASES, configs)}
 
 
@@ -53,16 +57,16 @@ SCHEMES.append(("inv_linear", None))
 
 
 def load(db_path: str) -> List[List[int]]:
-    conn = m.connect_db(db_path)
-    rows = m._draws_ordered_asc(conn)
+    conn = _queries.connect_db(db_path)
+    rows = ma.draws_ordered_asc(conn)
     conn.close()
     return [json.loads(r["numbers_json"]) for r in rows]
 
 
 def load_context(db_path: str) -> Tuple[List[List[int]], Dict[str, Dict[str, float]]]:
-    conn = m.connect_db(db_path)
-    rows = m._draws_ordered_asc(conn)
-    mined_cfg = m.cached_mined_config(conn)
+    conn = _queries.connect_db(db_path)
+    rows = ma.draws_ordered_asc(conn)
+    mined_cfg = _strategies.cached_mined_config(conn)
     conn.close()
     return [json.loads(r["numbers_json"]) for r in rows], member_configs(mined_cfg)
 
@@ -73,12 +77,12 @@ def feats_for(
     hist = [main[j] for j in range(i - 1, max(-1, i - 1 - max(window, 20)), -1)]
     if len(hist) < 20:
         return None
-    return m._compute_feature_maps(hist, window)
+    return ma.compute_feature_maps(hist, window)
 
 
 def score_map(cfg: Dict[str, float], f: Dict[str, Dict[int, float]]) -> Dict[int, float]:
     """Weighted score map using the exact live scoring formula."""
-    return m._weighted_score_map(f, cfg)
+    return ma.weighted_score_map(f, cfg)
 
 
 def member_score_maps(
@@ -105,9 +109,9 @@ def member_score_maps(
         window = windows[name]
         features = feature_cache.get(window)
         if features is None:
-            features = m._compute_feature_maps(hist, window)
+            features = ma.compute_feature_maps(hist, window)
             feature_cache[window] = features
-        maps[name] = m._weighted_score_map(features, cfg)
+        maps[name] = ma.weighted_score_map(features, cfg)
     return maps
 
 
@@ -122,7 +126,7 @@ def weights_for(rank_maps: Dict[str, Dict[int, float]], scheme: str,
         raise ValueError(f"Unknown diversity weighting scheme: {scheme!r}")
     avg_corr = {}
     for a in names:
-        cs = [m._rank_correlation(rank_maps[a], rank_maps[b]) for b in names if b != a]
+        cs = [ma.rank_correlation(rank_maps[a], rank_maps[b]) for b in names if b != a]
         avg_corr[a] = sum(cs) / len(cs) if cs else 0.0
     if scheme == "inv_linear":
         raw = {name: max(0.0, 1.0 - avg_corr[name]) for name in names}
@@ -142,18 +146,13 @@ def weights_for(rank_maps: Dict[str, Dict[int, float]], scheme: str,
 
 def weighted_vote(score_maps: Dict[str, Dict[int, float]],
                   weights: Dict[str, float]) -> Dict[int, float]:
-    votes = {n: 0.0 for n in m.ALL_NUMBERS}
+    votes = {n: 0.0 for n in _mc.ALL_NUMBERS}
     for name in score_maps:
         ranked = sorted(score_maps[name].items(), key=lambda x: (-x[1], x[0]))
         w = weights[name]
         for rank, (n, _) in enumerate(ranked):
             votes[n] += w * float(49 - rank)
-    return m._normalize(votes)
-
-
-def hits_of(voted: Dict[int, float], target: set) -> int:
-    picked = m._pick_top_six(voted, "verify")
-    return len({n for n, _, _, _ in picked} & target)
+    return ma.normalize_scores(votes)
 
 
 def evaluate(
@@ -163,70 +162,39 @@ def evaluate(
 ) -> Dict[Tuple[str, Optional[float]], List[Tuple[int, int]]]:
     active = MEMBERS if members is None else members
     active_names = list(active)
-    pairs = {s: [] for s in SCHEMES}
     equal_weights = {n: 1.0 / len(active_names) for n in active_names}
-    for i in range(*seg):
+
+    def issue_hits(i: int):
         score_maps = member_score_maps(main, i, active)
         if score_maps is None:
-            continue
+            return None
         target = set(main[i])
-        rank_maps = {name: m._percentile_rank_map(score_maps[name]) for name in active_names}
-        eq_hit = hits_of(weighted_vote(score_maps, equal_weights), target)
-        for s in SCHEMES:
-            alt_hit = (
-                eq_hit
-                if s[0] == "equal"
-                else hits_of(weighted_vote(score_maps, weights_for(rank_maps, *s)), target)
+        rank_maps = {name: ma.percentile_rank_map(score_maps[name]) for name in active_names}
+        equal_hit = ac.hits_of(weighted_vote(score_maps, equal_weights), target)
+        hits: Dict[Tuple[str, Optional[float]], int] = {}
+        for scheme in SCHEMES:
+            hits[scheme] = (
+                equal_hit
+                if scheme[0] == "equal"
+                else ac.hits_of(weighted_vote(score_maps, weights_for(rank_maps, *scheme)), target)
             )
-            pairs[s].append((eq_hit, alt_hit))
-    return pairs
+        return hits
+
+    baseline = next(scheme for scheme in SCHEMES if scheme[0] == "equal")
+    return ac.collect_variant_pairs(main, seg, issue_hits, SCHEMES, baseline)
 
 
 def paired_stats(pairs: List[Tuple[int, int]]) -> Dict[str, object]:
-    eq_values = [eq for eq, _ in pairs]
-    alt_values = [alt for _, alt in pairs]
-    info = ac.paired_stats(eq_values, alt_values)
-    n = len(pairs)
-    if n == 0:
-        return {"n": 0, "eq": 0.0, "alt": 0.0, "gain": 0.0, "z": 0.0,
-                "exact": False, "status": "insufficient"}
-    return {
-        "n": n,
-        "eq": sum(eq_values) / n / 6.0,
-        "alt": sum(alt_values) / n / 6.0,
-        "gain": float(info["mean_diff"]) / 6.0,
-        "z": float(info["z"]),
-        "exact": bool(info["exact"]),
-        "status": info["status"],
-    }
+    return ac.paired_pick_stats(pairs, baseline_key="eq")
 
 
-def parse_span(text: str) -> Tuple[int, int]:
-    parts = str(text).split(":")
-    if len(parts) != 2:
-        raise ValueError(f"invalid span {text!r}; expected 'start:end'")
-    try:
-        start, end = int(parts[0]), int(parts[1])
-    except ValueError as exc:
-        raise ValueError(f"invalid span {text!r}; start and end must be integers") from exc
-    if start < 0 or end < 0:
-        raise ValueError(f"invalid span {text!r}; indices must be non-negative")
-    if end <= start:
-        raise ValueError(f"invalid span {text!r}; end must be greater than start")
-    return start, end
-
-
-def clamp_span(span: Tuple[int, int], n: int, min_start: int = 20) -> Tuple[int, int]:
-    """Clamp a span into [min_start, n], never returning out-of-range indices."""
-    n = max(0, int(n))
-    start = min(max(min_start, int(span[0])), n) if n >= min_start else n
-    end = min(max(start, int(span[1])), n)
-    return start, end
+parse_span = ac.parse_span
+clamp_span = ac.clamp_span
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Walk-forward evaluation of ensemble diversity weighting")
-    ap.add_argument("--db", default=m.DB_PATH_DEFAULT, help="Path to the Parquet data directory")
+    ap.add_argument("--db", default=_mc.DB_PATH_DEFAULT, help="Path to the Parquet data directory")
     ap.add_argument("--train", default=None, help="TRAIN span start:end (default auto 60%%)")
     ap.add_argument("--oos", default=None, help="OOS span start:end (default auto 40%%)")
     ap.add_argument("--json", help="Optional path to write full results as JSON")
@@ -255,7 +223,7 @@ def main() -> None:
             f"OOS span {list(oos)} overlaps TRAIN span {list(train)}; "
             "OOS must start at or after TRAIN end"
         )
-    gate = max(m.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(SCHEMES) - 1))
+    gate = max(_diagnostics.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(SCHEMES) - 1))
     print(f"draws={n} TRAIN={train} OOS={oos} floor={FLOOR} gate z>={gate:.2f}")
     print("gain = (diversity命中 - 等权重命中)/6; z = 配对检验\n")
 

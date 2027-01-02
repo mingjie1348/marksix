@@ -30,14 +30,15 @@ from marksix_db import connect_db
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import analyze_common as ac
-import marksix_local as m
+from marksix import constants as _mc
+from marksix import diagnostics as _diagnostics
 
-EXPECTED = m.RANDOM_MAIN_HITS
-GATE = m.SIGNIFICANCE_Z_THRESHOLD
+EXPECTED = _diagnostics.RANDOM_MAIN_HITS
+GATE = _diagnostics.SIGNIFICANCE_Z_THRESHOLD
 V2 = "ensemble_v2"
-V3 = m.ADAPTIVE_ENSEMBLE_STRATEGY_ID
-ADAPTIVE = m.ADAPTIVE_STRATEGY_ID
-BASE_EXPERTS = m.ADAPTIVE_EXPERT_IDS  # balanced/hot/cold/momentum
+V3 = _mc.ADAPTIVE_ENSEMBLE_STRATEGY_ID
+ADAPTIVE = _mc.ADAPTIVE_STRATEGY_ID
+BASE_EXPERTS = _mc.ADAPTIVE_EXPERT_IDS  # balanced/hot/cold/momentum
 
 
 def load(db_path: str) -> List[Tuple[str, Dict[str, float]]]:
@@ -86,7 +87,7 @@ def _slice(values: Sequence[float], start: int, end: Optional[int] = None) -> Li
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Walk-forward validation of the adaptive meta-ensemble")
-    ap.add_argument("--db", default=m.DB_PATH_DEFAULT)
+    ap.add_argument("--db", default=_mc.DB_PATH_DEFAULT)
     ap.add_argument("--train", type=int, default=None,
                     help="TRAIN end index: TRAIN = [warmup, train); default 60%% of usable issues")
     ap.add_argument("--warmup", type=int, default=0, help="initial issues skipped")

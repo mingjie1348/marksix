@@ -15,7 +15,9 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -212,22 +214,40 @@ diagnostics :Optional [Dict [str ,object ]]=None ,
     """
     if len (scores )<6 :
         raise ValueError (f"_pick_top_six requires at least 6 scored numbers, got {len (scores )}")
-    ranked =sorted (scores .items (),key =lambda x :(-x [1 ],x [0 ]))
+    ordered =sorted (scores ,key =lambda n :(-scores [n ],n ))
+    ranked =[(n ,scores [n ])for n in ordered ]
     unconstrained_total =sum (s for _ ,s in ranked [:6 ])
 
     picked :List [Tuple [int ,float ]]=[]
+    odd_count =0 
+    zones =[0 ,0 ,0 ,0 ,0 ]
 
     def backtrack (start :int )->bool :
-        if len (picked )==6 :
+        nonlocal odd_count 
+        remaining =6 -len (picked )
+        if remaining ==0 :
             return True 
-        for idx in range (start ,len (ranked )):
+        limit =len (ranked )-remaining +1 
+        for idx in range (start ,limit ):
             n ,s =ranked [idx ]
-            proposal =[pn for pn ,_ in picked ]+[n ]
-            if not _odd_even_ok (proposal )or not _zone_limit_ok (proposal ):
+            zone =(n -1 )//10 
+            if zone >4 :
+                zone =4 
+            next_odd =odd_count +(n &1 )
+            next_len =7 -remaining 
+            # Same parity/zone rules as _odd_even_ok/_zone_limit_ok, applied
+            # incrementally so partial candidates prune before recursion.
+            if next_len >=4 and (next_odd ==0 or next_odd ==next_len ):
+                continue 
+            if zones [zone ]>=3 :
                 continue 
             picked .append ((n ,s ))
+            zones [zone ]+=1 
+            odd_count =next_odd 
             if backtrack (idx +1 ):
                 return True 
+            odd_count -=(n &1 )
+            zones [zone ]-=1 
             picked .pop ()
         return False 
 
@@ -554,40 +574,124 @@ diagnostics :Optional [Dict [str ,object ]]=None ,
     return main_picks ,special_number ,special_score ,scores 
 
 
+_MINING_STATE = threading.local()
+
+
+def _mining_session_state():
+    return getattr(_MINING_STATE, "state", None)
+
+
+@contextmanager
+def mining_cache_session():
+    """Reuse per-issue features and candidate outcomes across nested history prefixes.
+
+    Only active while a caller (the historical backtest) evaluates many nested
+    ``draws[:i]`` prefixes of one immutable draw sequence. Outside a session the
+    same code runs with an ephemeral per-call cache, so results are unchanged.
+    """
+    state = getattr(_MINING_STATE, "state", None)
+    if state is None:
+        state = {"depth": 0, "features": {}, "outcomes": {}}
+        _MINING_STATE.state = state
+    state["depth"] += 1
+    try:
+        yield state
+    finally:
+        state["depth"] -= 1
+        if state["depth"] <= 0:
+            _MINING_STATE.state = None
+
+
+def _candidate_signature(cfg: Dict[str, float]) -> Tuple[Tuple[str, float], ...]:
+    return tuple(sorted((str(key), float(value)) for key, value in cfg.items()))
+
+
+def _best_alternative_number(
+    score_map: Dict[int, float],
+    excluded: set,
+) -> int:
+    """Highest-ranked number not in ``excluded`` (fallback: overall top)."""
+    best_n = None
+    best_key = None
+    fallback_n = None
+    fallback_key = None
+    for n, s in score_map.items():
+        key = (-s, n)
+        if fallback_key is None or key < fallback_key:
+            fallback_key = key
+            fallback_n = n
+        if n in excluded:
+            continue
+        if best_key is None or key < best_key:
+            best_key = key
+            best_n = n
+    return fallback_n if best_n is None else best_n
+
+
+def _mining_outcome(
+    score_map: Dict[int, float],
+    winning_main: set,
+    winning_special: int,
+) -> Tuple[int, int]:
+    """Hit counts for one (issue, candidate) score map."""
+    picks = _pick_top_six(score_map, "规律挖掘")
+    picked_main = [n for n, _, _, _ in picks]
+    main_set = set(picked_main)
+    special = _best_alternative_number(score_map, main_set)
+    hit_count = len([n for n in picked_main if n in winning_main])
+    special_hit = 1 if int(special) == winning_special else 0
+    return hit_count, special_hit
+
+
 def _feature_records_for_mining (
 parsed_main :List [List [int ]],
 start :int ,
 end :int ,
 windows :Sequence [int ],
+issue_keys :Optional [Sequence [str ]]=None ,
+state :Optional [Dict [str ,object ]]=None ,
+only_indices :Optional [set ]=None ,
 )->list [tuple ]:
     """Compute normalized feature maps per (issue, window) and flatten to rows.
 
     Feature maps depend only on the history window, not on the weight config,
-    so they are computed once per (issue, window) and reused by all 36 configs
-    that share that window. This is the main source of the speedup.
+    so they are computed once per (issue, window) and reused by all configs
+    sharing that window. Inside a :func:`mining_cache_session` the maps are
+    also reused across nested history prefixes of the same draw sequence.
     """
-    min_history =20 
+    min_history =20
     records :list [tuple ]=[]
+    shared_cache =state ["features"]if state is not None and issue_keys is not None else None
     feature_cache :Dict [Tuple [int ,int ],Dict [str ,Dict [int ,float ]]]={}
     for i in range (start ,end ):
+        if only_indices is not None and i not in only_indices :
+            continue
         for w in windows :
             hist_start =max (0 ,i -w )
             history_desc =[parsed_main [j ]for j in range (i -1 ,hist_start -1 ,-1 )]
             if len (history_desc )<min_history :
-                continue 
-            key =(i ,len (history_desc ))
-            features =feature_cache .get (key )
+                continue
+            features =None
+            shared_key =(str (issue_keys [i ]),int (w ))if shared_cache is not None else None
+            if shared_cache is not None :
+                features =shared_cache .get (shared_key )
+            else :
+                key =(i ,len (history_desc ))
+                features =feature_cache .get (key )
             if features is None :
                 features =_compute_feature_maps (history_desc ,w )
-                feature_cache [key ]=features 
+                if shared_cache is not None :
+                    shared_cache [shared_key ]=features
+                else :
+                    feature_cache [key ]=features
             freq =features ["freq"]
             omission =features ["omission"]
             momentum =features ["momentum"]
             pair =features ["pair"]
             zone =features ["zone"]
-            for n in _m_constants.ALL_NUMBERS :
+            for n in _m_constants .ALL_NUMBERS :
                 records .append ((i ,w ,n ,freq [n ],omission [n ],momentum [n ],pair [n ],zone [n ]))
-    return records 
+    return records
 
 
 def _finalize_fold_scores (accum :dict ,folds :int ):
@@ -608,100 +712,126 @@ min_history :int =20 ,
 eval_span :int =500 ,
 folds :int =1 ,
 ):
-    """Vectorized candidate scoring via DuckDB.
+    """Vectorized candidate scoring via DuckDB with per-issue outcome caching.
 
     DuckDB computes the weighted score for every (issue, config, number) triple
     in one SQL pass; the sequential pick-top-six constraints are still applied
-    in Python, but each config's score map is now a cheap table lookup instead
-    of recomputing five feature maps from scratch.
-
-    ``folds=1`` returns one average score per candidate (legacy behaviour);
-    ``folds>1`` returns a candidate x fold matrix for walk-forward validation.
+    in Python. Inside a :func:`mining_cache_session`, per-(issue, candidate)
+    hit counts are cached so nested history prefixes only score new issues; the
+    fold aggregation replays the original accumulation order.
     """
-    import duckdb 
-    import pandas as pd 
+    import duckdb
+    import pandas as pd
 
     parsed_main =[json .loads (r ["numbers_json"])for r in rows ]
     parsed_special =[int (r ["special_number"])for r in rows ]
+    winning_sets =[set (numbers )for numbers in parsed_main ]
     start =max (min_history ,len (rows )-eval_span )
     windows =sorted ({int (c ["window"])for c in candidates })
-
-    records =_feature_records_for_mining (parsed_main ,start ,len (rows ),windows )
-    df_features =pd .DataFrame (
-    records ,columns =["i","w","n","freq","omit","mom","pair","zone"]
-    )
-    df_configs =pd .DataFrame (
-    [
-    {
-    "cid":k ,
-    "window":int (c ["window"]),
-    "w_freq":float (c ["w_freq"]),
-    "w_omit":float (c ["w_omit"]),
-    "w_mom":float (c ["w_mom"]),
-    "w_pair":float (c ["w_pair"]),
-    "w_zone":float (c ["w_zone"]),
-    "bonus":float (c ["special_bonus"]),
-    }
-    for k ,c in enumerate (candidates )
-    ]
-    )
-
-    con =duckdb .connect ()
     n_folds =max (1 ,folds )
     span =max (1 ,len (rows )-start )
     accum ={k :[[0.0 ,0 ]for _ in range (n_folds )]for k in range (len (candidates ))}
 
-    def _accumulate (i :int ,cid :int ,score_map :Dict [int ,float ])->None :
-        picks =_pick_top_six (score_map ,"规律挖掘")
-        picked_main =[n for n ,_ ,_ ,_ in picks ]
-        main_set =set (picked_main )
-        special_candidates =[
-        (n ,s )
-        for n ,s in sorted (score_map .items (),key =lambda x :(-x [1 ],x [0 ]))
-        if n not in main_set 
-        ]
-        if not special_candidates :
-            special_candidates =sorted (score_map .items (),key =lambda x :(-x [1 ],x [0 ]))
-        special =special_candidates [0 ][0 ]
-        hit_count =len ([n for n in picked_main if n in set (parsed_main [i ])])
-        special_hit =1 if int (special )==parsed_special [i ]else 0 
-        fold =min (n_folds -1 ,(i -start )*n_folds //span )
-        cell =accum [cid ][fold ]
-        cell [0 ]+=hit_count /6.0 +float (candidates [cid ].get ("special_bonus",0.0 ))*special_hit 
-        cell [1 ]+=1 
+    state =_mining_session_state ()
+    issue_keys =None
+    if state is not None :
+        try :
+            keys =[str (r ["issue_no"])for r in rows ]
+        except (KeyError ,IndexError ,TypeError ):
+            keys =None
+        if keys is not None and len (set (keys ))==len (keys ):
+            issue_keys =keys
+    if state is None or issue_keys is None :
+        state ={"features":{},"outcomes":{}}
+        issue_keys =[f"#{i}"for i in range (len (rows ))]
 
-    try :
-        con .register ("features",df_features )
-        con .register ("configs",df_configs )
-        cursor =con .execute (
-        """
-            SELECT f.i, c.cid, f.n,
-                   f.freq * c.w_freq + f.omit * c.w_omit + f.mom * c.w_mom
-                   + f.pair * c.w_pair + f.zone * c.w_zone AS score
-            FROM features f
-            JOIN configs c ON f.w = c.window
-            ORDER BY f.i, c.cid, f.n
-            """
+    outcomes =state ["outcomes"]
+    signatures =[_candidate_signature (c )for c in candidates ]
+    missing =[
+    i
+    for i in range (start ,len (rows ))
+    if any ((issue_keys [i ],signature )not in outcomes for signature in signatures )
+    ]
+
+    def _capture (row_i :int ,cid :int ,score_map :Dict [int ,float ])->None :
+        cache_key =(issue_keys [row_i ],signatures [cid ])
+        if cache_key in outcomes :
+            return 
+        outcomes [cache_key ]=_mining_outcome (score_map ,winning_sets [row_i ],parsed_special [row_i ])
+
+    if missing :
+        records =_feature_records_for_mining (
+        parsed_main ,
+        start ,
+        len (rows ),
+        windows ,
+        issue_keys =issue_keys ,
+        state =state ,
+        only_indices =set (missing ),
         )
-        current_key :Optional [Tuple [int ,int ]]=None 
-        score_map :Dict [int ,float ]={}
-        while True :
-            chunk_rows =cursor .fetchmany (20_000 )
-            if not chunk_rows :
-                break 
-            for row_i ,row_cid ,row_n ,row_score in chunk_rows :
-                key =(int (row_i ),int (row_cid ))
-                if key !=current_key :
-                    if current_key is not None :
-                        _accumulate (current_key [0 ],current_key [1 ],score_map )
-                    current_key =key 
-                    score_map ={}
-                score_map [int (row_n )]=float (row_score )
-        if current_key is not None :
-            _accumulate (current_key [0 ],current_key [1 ],score_map )
-    finally :
-        con .close ()
+        df_features =pd .DataFrame (
+        records ,columns =["i","w","n","freq","omit","mom","pair","zone"]
+        )
+        df_configs =pd .DataFrame (
+        [
+        {
+        "cid":k ,
+        "window":int (c ["window"]),
+        "w_freq":float (c ["w_freq"]),
+        "w_omit":float (c ["w_omit"]),
+        "w_mom":float (c ["w_mom"]),
+        "w_pair":float (c ["w_pair"]),
+        "w_zone":float (c ["w_zone"]),
+        "bonus":float (c ["special_bonus"]),
+        }
+        for k ,c in enumerate (candidates )
+        ]
+        )
+        con =duckdb .connect ()
+        try :
+            con .register ("features",df_features )
+            con .register ("configs",df_configs )
+            cursor =con .execute (
+            """
+                SELECT f.i, c.cid, f.n,
+                       f.freq * c.w_freq + f.omit * c.w_omit + f.mom * c.w_mom
+                       + f.pair * c.w_pair + f.zone * c.w_zone AS score
+                FROM features f
+                JOIN configs c ON f.w = c.window
+                ORDER BY f.i, c.cid, f.n
+                """
+            )
+            current_key :Optional [Tuple [int ,int ]]=None 
+            score_map :Dict [int ,float ]={}
+            while True :
+                chunk_rows =cursor .fetchmany (20_000 )
+                if not chunk_rows :
+                    break 
+                for row_i ,row_cid ,row_n ,row_score in chunk_rows :
+                    key =(int (row_i ),int (row_cid ))
+                    if key !=current_key :
+                        if current_key is not None :
+                            _capture (current_key [0 ],current_key [1 ],score_map )
+                        current_key =key 
+                        score_map ={}
+                    score_map [int (row_n )]=float (row_score )
+            if current_key is not None :
+                _capture (current_key [0 ],current_key [1 ],score_map )
+        finally :
+            con .close ()
 
+    for k in range (len (candidates )):
+        bonus =float (candidates [k ].get ("special_bonus",0.0 ))
+        signature =signatures [k ]
+        for i in range (start ,len (rows )):
+            entry =outcomes .get ((issue_keys [i ],signature ))
+            if entry is None :
+                continue 
+            hit_count ,special_hit =entry 
+            fold =min (n_folds -1 ,(i -start )*n_folds //span )
+            cell =accum [k ][fold ]
+            cell [0 ]+=hit_count /6.0 +bonus *special_hit 
+            cell [1 ]+=1 
     return _finalize_fold_scores (accum ,folds )
 
 
@@ -1338,14 +1468,17 @@ def _pool_hit_count (pool_numbers :Sequence [int ],winning :set [int ])->int :
 
 def _save_prediction_pools (conn :sqlite3 .Connection ,run_id :int ,pools :Dict [int ,List [int ]])->None :
     conn .execute ("DELETE FROM prediction_pools WHERE run_id = ?",(run_id ,))
-    now =_m_domain.utc_now ()
-    for pool_size ,numbers in pools .items ():
-        conn .execute (
+    rows =[
+    (run_id ,int (pool_size ),json .dumps (numbers ),_m_domain .utc_now ())
+    for pool_size ,numbers in pools .items ()
+    ]
+    if rows :
+        conn .executemany (
         """
             INSERT INTO prediction_pools(run_id, pool_size, numbers_json, created_at)
             VALUES (?, ?, ?, ?)
             """,
-        (run_id ,int (pool_size ),json .dumps (numbers ),now ),
+        rows ,
         )
 
 

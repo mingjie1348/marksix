@@ -35,9 +35,11 @@ from marksix_db import connect_db
 from typing import Dict, List, Sequence, Tuple
 
 import analyze_common as ac
-import marksix_local as m
+import marksix.analysis as ma
+from marksix import constants as _mc
+from marksix import diagnostics as _diagnostics
 
-EXPECTED = m.RANDOM_MAIN_HITS
+EXPECTED = _diagnostics.RANDOM_MAIN_HITS
 MIN_HISTORY = 80
 
 # (window, w_freq, w_mom) — current first. w_omit=0 for all: momentum strategy
@@ -54,7 +56,7 @@ CONFIGS: Tuple[Tuple[int, float, float], ...] = (
     (120, 0.0, 1.0),
     (160, 0.5, 0.5),
 )
-GATE = max(m.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(CONFIGS) - 1))
+GATE = max(_diagnostics.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(CONFIGS) - 1))
 CURRENT_KEY = "w80_f0.1_m0.9"
 
 
@@ -84,7 +86,7 @@ def momentum_hypothesis(main: List[List[int]], warmup: int, train_end: int) -> D
     train_ranks, oos_ranks = [], []
     for t in range(max(warmup, MIN_HISTORY), len(main)):
         history = [main[j] for j in range(t - 1, max(-1, t - 1 - MIN_HISTORY), -1)]
-        mom = m._momentum_map(history)
+        mom = ma.momentum_map(history)
         ranked = sorted(mom.items(), key=lambda x: (-x[1], x[0]))
         win_set = set(main[t])
         win_ranks = [rank for rank, (num, _) in enumerate(ranked) if num in win_set]
@@ -108,7 +110,7 @@ def evaluate(window: int, w_freq: float, w_mom: float, main: List[List[int]], wa
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--db", default=m.DB_PATH_DEFAULT)
+    ap.add_argument("--db", default=_mc.DB_PATH_DEFAULT)
     ap.add_argument("--train", type=int, default=None,
                     help="TRAIN end index: TRAIN = [warmup, train); default 60%% of usable issues")
     ap.add_argument("--warmup", type=int, default=200, help="initial issues skipped (min 80)")

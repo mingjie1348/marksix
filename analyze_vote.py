@@ -14,9 +14,9 @@ Candidate rules (all with equal member weight, no member reweighting):
   * reciprocal : 1/(1 + rank) for all numbers
   * mean_score : mean of each member's normalized score (no rank transform)
 
-All rules come from marksix_local._vote_score_by_rule (single implementation
+All rules come from marksix.analysis.vote_score_by_rule (single implementation
 shared with the live ensemble). Member configs are derived from
-marksix_local.STRATEGY_SPECS; the mined member uses the cached winning config.
+marksix.strategies.STRATEGY_SPECS; the mined member uses the cached winning config.
 
 Protocol (strictly out-of-sample, no look-ahead):
   * For issue i, every member score map uses only draws strictly before i.
@@ -38,7 +38,9 @@ from typing import Dict, List, Optional, Tuple
 
 import analyze_common as ac
 import analyze_ensemble as ae
-import marksix_local as m
+import marksix.analysis as ma
+from marksix import constants as _mc
+from marksix import diagnostics as _diagnostics
 
 CURRENT = "borda_full"
 ALTERNATIVES = ("top10", "top15", "top20", "reciprocal", "mean_score")
@@ -57,12 +59,7 @@ def aggregate(
     missing = [name for name in names if name not in score_maps]
     if missing:
         raise ValueError(f"Unknown ensemble member(s): {', '.join(missing)}")
-    return m._vote_score_by_rule([score_maps[name] for name in names], rule)
-
-
-def hits_of(voted: Dict[int, float], target: set) -> int:
-    picked = m._pick_top_six(voted, "verify")
-    return len({n for n, _, _, _ in picked} & target)
+    return ma.vote_score_by_rule([score_maps[name] for name in names], rule)
 
 
 def evaluate(
@@ -73,65 +70,28 @@ def evaluate(
     """Return per-rule list of (current_hit, alt_hit) pairs for each issue."""
     active = ae.MEMBERS if members is None else members
     names = list(active)
-    pairs: Dict[str, List[Tuple[int, int]]] = {r: [] for r in RULES}
-    for i in range(*seg):
+
+    def issue_hits(i: int):
         score_maps = ae.member_score_maps(main, i, active)
         if score_maps is None:
-            continue
+            return None
         target = set(main[i])
-        voted = {r: aggregate(score_maps, r, names) for r in RULES}
-        cur_hit = hits_of(voted[CURRENT], target)
-        for r in RULES:
-            alt_hit = cur_hit if r == CURRENT else hits_of(voted[r], target)
-            pairs[r].append((cur_hit, alt_hit))
-    return pairs
+        return {rule: ac.hits_of(aggregate(score_maps, rule, names), target) for rule in RULES}
+
+    return ac.collect_variant_pairs(main, seg, issue_hits, RULES, CURRENT)
 
 
 def paired_stats(pairs: List[Tuple[int, int]]) -> Dict[str, object]:
-    cur = [a for a, _ in pairs]
-    alt = [b for _, b in pairs]
-    info = ac.paired_stats(cur, alt)
-    n = len(pairs)
-    if n == 0:
-        return {"n": 0, "current": 0.0, "alt": 0.0, "gain": 0.0, "z": 0.0,
-                "exact": False, "status": "insufficient"}
-    return {
-        "n": n,
-        "current": sum(cur) / n / 6.0,
-        "alt": sum(alt) / n / 6.0,
-        "gain": float(info["mean_diff"]) / 6.0,
-        "z": float(info["z"]),
-        "exact": bool(info["exact"]),
-        "status": info["status"],
-    }
+    return ac.paired_pick_stats(pairs, baseline_key="current")
 
 
-def parse_span(text: str) -> Tuple[int, int]:
-    parts = str(text).split(":")
-    if len(parts) != 2:
-        raise ValueError(f"invalid span {text!r}; expected 'start:end'")
-    try:
-        start, end = int(parts[0]), int(parts[1])
-    except ValueError as exc:
-        raise ValueError(f"invalid span {text!r}; start and end must be integers") from exc
-    if start < 0 or end < 0:
-        raise ValueError(f"invalid span {text!r}; indices must be non-negative")
-    if end <= start:
-        raise ValueError(f"invalid span {text!r}; end must be greater than start")
-    return start, end
-
-
-def clamp_span(span: Tuple[int, int], n: int, min_start: int = 20) -> Tuple[int, int]:
-    """Clamp a span into [min_start, n], never returning out-of-range indices."""
-    n = max(0, int(n))
-    start = min(max(min_start, int(span[0])), n) if n >= min_start else n
-    end = min(max(start, int(span[1])), n)
-    return start, end
+parse_span = ac.parse_span
+clamp_span = ac.clamp_span
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Walk-forward evaluation of ensemble vote aggregation rules")
-    ap.add_argument("--db", default=m.DB_PATH_DEFAULT, help="Path to the Parquet data directory")
+    ap.add_argument("--db", default=_mc.DB_PATH_DEFAULT, help="Path to the Parquet data directory")
     ap.add_argument("--train", default=None, help="TRAIN span start:end (default auto 60%%)")
     ap.add_argument("--oos", default=None, help="OOS span start:end (default auto 40%%)")
     ap.add_argument("--json", help="Optional path to write full results as JSON")
@@ -160,7 +120,7 @@ def main() -> None:
             f"OOS span {list(oos)} overlaps TRAIN span {list(train)}; "
             "OOS must start at or after TRAIN end"
         )
-    gate = max(m.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(ALTERNATIVES)))
+    gate = max(_diagnostics.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(ALTERNATIVES)))
     print(f"draws={n} TRAIN={train} OOS={oos} gate z>={gate:.2f}")
     print(f"current rule = {CURRENT} (49-rank); gain = (alt-current)/6\n")
 

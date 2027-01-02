@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from marksix_db import (
@@ -344,6 +344,18 @@ min_history :int =20 ,
 rebuild :bool =False ,
 progress_every :int =20 ,
 )->Tuple [int ,int ]:
+    # Mining caches feature maps and per-(issue, candidate) outcomes across the
+    # nested history prefixes of one backtest; cleared when the session exits.
+    with _m_strategies .mining_cache_session ():
+        return _run_historical_backtest_impl (conn ,min_history ,rebuild ,progress_every )
+
+
+def _run_historical_backtest_impl (
+conn :sqlite3 .Connection ,
+min_history :int =20 ,
+rebuild :bool =False ,
+progress_every :int =20 ,
+)->Tuple [int ,int ]:
     draws =_m_queries._draws_ordered_asc (conn )
     if len (draws )<=min_history :
         return 0 ,0 
@@ -386,24 +398,27 @@ progress_every :int =20 ,
         target =draws [i ]
         issue_no =str (target ["issue_no"])
         existing_rows =conn .execute (
-        """
-            SELECT strategy
-            FROM prediction_runs
-            WHERE issue_no = ? AND status = 'REVIEWED'
-            """,
+        "SELECT id, strategy, status FROM prediction_runs WHERE issue_no = ?",
         (issue_no ,),
         ).fetchall ()
-        existing_strategies ={str (row ["strategy"])for row in existing_rows }
-        if len (existing_strategies )>=len (_m_constants.STRATEGY_IDS ):
+        existing_by_strategy ={
+        str (row ["strategy"]):(int (row ["id"]),str (row ["status"]))
+        for row in existing_rows 
+        }
+        reviewed_strategies ={
+        strategy for strategy ,(_run_id ,status )in existing_by_strategy .items ()if status =="REVIEWED"
+        }
+        if len (reviewed_strategies )>=len (_m_constants .STRATEGY_IDS ):
             continue 
         strategies_to_process =[
-        strategy for strategy in _m_constants.STRATEGY_IDS if strategy not in existing_strategies 
+        strategy for strategy in _m_constants .STRATEGY_IDS if strategy not in reviewed_strategies 
         ]
 
         # Slice only the maximum window any strategy can read, newest-first.
         history_desc =main_lists [i -1 :max (-1 ,i -1 -max_history_window ):-1 ]
         winning_main =set (main_lists [i ])
         winning_special =winning_specials [i ]
+        pending_results :List [Dict [str ,object ]]=[]
         issue_feature_cache :Dict [int ,Dict [str ,Dict [int ,float ]]]={}
 
         # One mined config per issue bucket, shared by every strategy (F2/F3).
@@ -468,14 +483,108 @@ progress_every :int =20 ,
             hit_rate_20 =round (hit_count_20 /6.0 ,4 )
             special_hit =1 if special_number ==winning_special else 0 
 
-            now =_m_domain.utc_now ()
-            row =conn .execute (
-            "SELECT id FROM prediction_runs WHERE issue_no = ? AND strategy = ?",
-            (issue_no ,strategy ),
-            ).fetchone ()
-            if row :
-                run_id =int (row ["id"])
+            pending_results .append (
+            {
+            "strategy":strategy ,
+            "main_picks":main_picks ,
+            "special_number":special_number ,
+            "special_score":special_score ,
+            "pools":pools ,
+            "hit_count":hit_count ,
+            "hit_rate":hit_rate ,
+            "hit_count_10":hit_count_10 ,
+            "hit_rate_10":hit_rate_10 ,
+            "hit_count_14":hit_count_14 ,
+            "hit_rate_14":hit_rate_14 ,
+            "hit_count_20":hit_count_20 ,
+            "hit_rate_20":hit_rate_20 ,
+            "special_hit":special_hit ,
+            }
+            )
+
+        if pending_results :
+            now =_m_domain .utc_now ()
+            run_ids :Dict [str ,int ]={
+            strategy :existing_by_strategy [strategy ][0 ]
+            for strategy in strategies_to_process 
+            if strategy in existing_by_strategy 
+            }
+            update_rows :List [tuple ]=[]
+            insert_rows :List [tuple ]=[]
+            for item in pending_results :
+                strategy =str (item ["strategy"])
+                metrics =(
+                item ["hit_count"],
+                item ["hit_rate"],
+                item ["hit_count_10"],
+                item ["hit_rate_10"],
+                item ["hit_count_14"],
+                item ["hit_rate_14"],
+                item ["hit_count_20"],
+                item ["hit_rate_20"],
+                item ["special_hit"],
+                now ,
+                now ,
+                )
+                if strategy in existing_by_strategy :
+                    update_rows .append (metrics +(run_ids [strategy ],))
+                else :
+                    insert_rows .append ((issue_no ,strategy ,"REVIEWED")+metrics )
+
+            existing_run_ids =[run_ids [str (item ["strategy"])]for item in pending_results if str (item ["strategy"])in existing_by_strategy ]
+            if existing_run_ids :
+                placeholders =",".join ("?"for _ in existing_run_ids )
                 conn .execute (
+                f"DELETE FROM prediction_picks WHERE run_id IN ({placeholders })",
+                existing_run_ids ,
+                )
+                conn .execute (
+                f"DELETE FROM prediction_pools WHERE run_id IN ({placeholders })",
+                existing_run_ids ,
+                )
+            if insert_rows :
+                conn .executemany (
+                """
+                    INSERT INTO prediction_runs(
+                      issue_no, strategy, status, hit_count, hit_rate,
+                      hit_count_10, hit_rate_10, hit_count_14, hit_rate_14, hit_count_20, hit_rate_20,
+                      special_hit, created_at, reviewed_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                insert_rows ,
+                )
+                inserted_rows =conn .execute (
+                "SELECT id, strategy FROM prediction_runs WHERE issue_no = ?",
+                (issue_no ,),
+                ).fetchall ()
+                for row in inserted_rows :
+                    run_ids .setdefault (str (row ["strategy"]),int (row ["id"]))
+
+            pick_rows :List [tuple ]=[]
+            pool_rows :List [tuple ]=[]
+            for item in pending_results :
+                run_id =run_ids [str (item ["strategy"])]
+                pick_rows .extend (
+                (run_id ,"MAIN",n ,rank ,score ,reason )
+                for n ,rank ,score ,reason in item ["main_picks"]
+                )
+                pick_rows .append (
+                (
+                run_id ,
+                "SPECIAL",
+                item ["special_number"],
+                1 ,
+                item ["special_score"],
+                _m_constants .SPECIAL_PICK_REASON ,
+                )
+                )
+                for pool_size ,numbers in item ["pools"].items ():
+                    pool_rows .append (
+                    (run_id ,int (pool_size ),json .dumps (numbers ),now )
+                    )
+            if update_rows :
+                conn .executemany (
                 """
                     UPDATE prediction_runs
                     SET status='REVIEWED', hit_count=?, hit_rate=?,
@@ -485,60 +594,25 @@ progress_every :int =20 ,
                         special_hit=?, created_at=?, reviewed_at=?
                     WHERE id=?
                     """,
-                (
-                hit_count ,
-                hit_rate ,
-                hit_count_10 ,
-                hit_rate_10 ,
-                hit_count_14 ,
-                hit_rate_14 ,
-                hit_count_20 ,
-                hit_rate_20 ,
-                special_hit ,
-                now ,
-                now ,
-                run_id ,
-                ),
+                update_rows ,
                 )
-                conn .execute ("DELETE FROM prediction_picks WHERE run_id = ?",(run_id ,))
-            else :
-                cur =conn .execute (
+            if pick_rows :
+                conn .executemany (
                 """
-                    INSERT INTO prediction_runs(
-                      issue_no, strategy, status, hit_count, hit_rate,
-                      hit_count_10, hit_rate_10, hit_count_14, hit_rate_14, hit_count_20, hit_rate_20,
-                      special_hit, created_at, reviewed_at
-                    )
-                    VALUES (?, ?, 'REVIEWED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                (
-                issue_no ,
-                strategy ,
-                hit_count ,
-                hit_rate ,
-                hit_count_10 ,
-                hit_rate_10 ,
-                hit_count_14 ,
-                hit_rate_14 ,
-                hit_count_20 ,
-                hit_rate_20 ,
-                special_hit ,
-                now ,
-                now ,
-                ),
+                pick_rows ,
                 )
-                run_id =int (cur .lastrowid )
-
-            conn .executemany (
-            """
-                INSERT INTO prediction_picks(run_id, pick_type, number, rank, score, reason)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-            [(run_id ,"MAIN",n ,rank ,score ,reason )for n ,rank ,score ,reason in main_picks ]
-            +[(run_id ,"SPECIAL",special_number ,1 ,special_score ,_m_constants.SPECIAL_PICK_REASON )],
-            )
-            _m_strategies._save_prediction_pools (conn ,run_id ,pools )
-            runs_processed +=1 
+            if pool_rows :
+                conn .executemany (
+                """
+                    INSERT INTO prediction_pools(run_id, pool_size, numbers_json, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                pool_rows ,
+                )
+            runs_processed +=len (pending_results )
 
         issues_processed +=1 
         if issues_processed %_m_constants.BACKTEST_COMMIT_EVERY ==0 :
@@ -573,22 +647,22 @@ def review_issue (conn :sqlite3 .Connection ,issue_no :str )->int :
     (issue_no ,),
     ).fetchall ()
     count =0 
+    run_ids =[int (run ["id"])for run in runs ]
+    picks_by_run =_m_queries .get_picks_for_runs (conn ,run_ids )
+    pools_by_run =_m_queries .get_pools_for_runs (conn ,run_ids ,(10 ,14 ,20 ))
     for run in runs :
         run_id =run ["id"]
-        picks =conn .execute (
-        "SELECT pick_type, number FROM prediction_picks WHERE run_id = ?",
-        (run_id ,),
-        ).fetchall ()
-        main_picked =[p ["number"]for p in picks if p ["pick_type"]in (None ,"MAIN")]
-        special_picked =[p ["number"]for p in picks if p ["pick_type"]=="SPECIAL"]
-        pool10 =_m_queries.get_pool_numbers_for_run (conn ,int (run_id ),10 )or main_picked 
-        pool14 =_m_queries.get_pool_numbers_for_run (conn ,int (run_id ),14 )or main_picked 
-        pool20 =_m_queries.get_pool_numbers_for_run (conn ,int (run_id ),20 )or main_picked 
+        main_picked ,special_number =picks_by_run .get (int (run_id ),([],None ))
+        special_picked =[]if special_number is None else [special_number ]
+        run_pools =pools_by_run .get (int (run_id ),{})
+        pool10 =run_pools .get (10 )or main_picked 
+        pool14 =run_pools .get (14 )or main_picked 
+        pool20 =run_pools .get (20 )or main_picked 
         hit_count =len ([n for n in main_picked if n in winning ])
         hit_rate =round (hit_count /6.0 ,4 )
-        hit_count_10 =_m_strategies._pool_hit_count (pool10 ,winning )
-        hit_count_14 =_m_strategies._pool_hit_count (pool14 ,winning )
-        hit_count_20 =_m_strategies._pool_hit_count (pool20 ,winning )
+        hit_count_10 =_m_strategies ._pool_hit_count (pool10 ,winning )
+        hit_count_14 =_m_strategies ._pool_hit_count (pool14 ,winning )
+        hit_count_20 =_m_strategies ._pool_hit_count (pool20 ,winning )
         hit_rate_10 =round (hit_count_10 /6.0 ,4 )
         hit_rate_14 =round (hit_count_14 /6.0 ,4 )
         hit_rate_20 =round (hit_count_20 /6.0 ,4 )
@@ -613,7 +687,7 @@ def review_issue (conn :sqlite3 .Connection ,issue_no :str )->int :
         hit_count_20 ,
         hit_rate_20 ,
         special_hit ,
-        _m_domain.utc_now (),
+        _m_domain .utc_now (),
         run_id ,
         ),
         )
@@ -752,19 +826,24 @@ def _verify_review_fields (conn :sqlite3 .Connection )->List [str ]:
         """
     ).fetchall ()
     diffs :List [str ]=[]
+    run_ids =[int (run ["id"])for run in runs ]
+    picks_by_run =_m_queries .get_picks_for_runs (conn ,run_ids )
+    pools_by_run =_m_queries .get_pools_for_runs (conn ,run_ids ,(10 ,14 ,20 ))
     for run in runs :
         draw =draws .get (str (run ["issue_no"]))
         if draw is None :
             diffs .append (f"run {run ['id']}: missing draw {run ['issue_no']}")
             continue 
         winning ,winning_special =draw 
-        mains ,special =_m_queries.get_picks_for_run (conn ,int (run ["id"]))
+        run_id =int (run ["id"])
+        mains ,special =picks_by_run .get (run_id ,([],None ))
+        run_pools =pools_by_run .get (run_id ,{})
         expected ={
         "hit_count":sum (1 for n in mains if n in winning ),
         "hit_rate":round (sum (1 for n in mains if n in winning )/6.0 ,4 ),
-        "hit_count_10":_m_strategies._pool_hit_count (_m_queries.get_pool_numbers_for_run (conn ,int (run ["id"]),10 )or mains ,winning ),
-        "hit_count_14":_m_strategies._pool_hit_count (_m_queries.get_pool_numbers_for_run (conn ,int (run ["id"]),14 )or mains ,winning ),
-        "hit_count_20":_m_strategies._pool_hit_count (_m_queries.get_pool_numbers_for_run (conn ,int (run ["id"]),20 )or mains ,winning ),
+        "hit_count_10":_m_strategies ._pool_hit_count (run_pools .get (10 )or mains ,winning ),
+        "hit_count_14":_m_strategies ._pool_hit_count (run_pools .get (14 )or mains ,winning ),
+        "hit_count_20":_m_strategies ._pool_hit_count (run_pools .get (20 )or mains ,winning ),
         "special_hit":1 if (special is not None and int (special )==winning_special )else 0 ,
         }
         expected ["hit_rate_10"]=round (expected ["hit_count_10"]/6.0 ,4 )
@@ -783,12 +862,22 @@ def _prediction_snapshot (conn :sqlite3 .Connection ,issue_no :str )->Dict [str 
     (issue_no ,),
     ).fetchall ()
     snapshot :Dict [str ,Dict [str ,object ]]={}
+    if not rows :
+        return snapshot 
+    run_ids =[int (row ["id"])for row in rows ]
+    placeholders =",".join ("?"for _ in run_ids )
+    pick_rows =conn .execute (
+    f"SELECT run_id, pick_type, number, rank, score FROM prediction_picks "
+    f"WHERE run_id IN ({placeholders }) ORDER BY run_id ASC, rank ASC",
+    run_ids ,
+    ).fetchall ()
+    picks_by_run :Dict [int ,List [Any ]]= {}
+    for pick in pick_rows :
+        picks_by_run .setdefault (int (pick ["run_id"]),[]).append (pick )
+    pools_by_run =_m_queries .get_pools_for_runs (conn ,run_ids ,_m_diagnostics .POOL_SIZES )
     for row in rows :
         run_id =int (row ["id"])
-        picks =conn .execute (
-        "SELECT pick_type, number, rank, score FROM prediction_picks WHERE run_id = ? ORDER BY rank ASC",
-        (run_id ,),
-        ).fetchall ()
+        picks =picks_by_run .get (run_id ,[])
         main_picks =[
         (int (p ["number"]),int (p ["rank"]),round (float (p ["score"]),9 ))
         for p in picks if p ["pick_type"]in (None ,"MAIN")
@@ -801,8 +890,8 @@ def _prediction_snapshot (conn :sqlite3 .Connection ,issue_no :str )->Dict [str 
         "main":main_picks ,
         "special":special_picks ,
         "pools":{
-        size :_m_queries.get_pool_numbers_for_run (conn ,run_id ,size )
-        for size in _m_diagnostics.POOL_SIZES 
+        size :pools_by_run .get (run_id ,{}).get (size ,[])
+        for size in _m_diagnostics .POOL_SIZES 
         },
         }
     return snapshot 

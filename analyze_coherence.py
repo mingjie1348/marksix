@@ -43,14 +43,17 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import analyze_adaptive as aa
 import analyze_common as ac
-import marksix_local as m
+import marksix.analysis as ma
+from marksix import constants as _mc
+from marksix import diagnostics as _diagnostics
+from marksix import strategies as _strategies
 
-EXPERTS = list(m.ADAPTIVE_EXPERT_IDS)
-EXPECTED_HITS = m.RANDOM_MAIN_HITS
+EXPERTS = list(_mc.ADAPTIVE_EXPERT_IDS)
+EXPECTED_HITS = _diagnostics.RANDOM_MAIN_HITS
 MIN_HISTORY = 80
 
-_CURRENT_VC = float(m.ADAPTIVE_VARIANCE_COEF)
-_CURRENT_CC = float(m.ADAPTIVE_CONSENSUS_COEF)
+_CURRENT_VC = float(_strategies.ADAPTIVE_VARIANCE_COEF)
+_CURRENT_CC = float(_strategies.ADAPTIVE_CONSENSUS_COEF)
 
 
 def _fusion_label(prefix: str, var_coef: float, cons_coef: float) -> str:
@@ -80,7 +83,7 @@ def load(db_path: str):
 
 def _conformist_coherence_weights(rank_maps: Dict[str, Dict[int, float]]) -> Dict[str, float]:
     """Delegate to the live rule so validation can never drift from production."""
-    return m._adaptive_coherence_weights(rank_maps)
+    return ma.coherence_weights(rank_maps)
 
 
 def build_coherence(
@@ -106,9 +109,9 @@ def build_coherence(
         # diverse: reward negative peer correlation (mirror the conformist logit)
         coherence: Dict[str, float] = {}
         for s in EXPERTS:
-            corrs = [m._rank_correlation(rank_maps[s], rank_maps[o]) for o in EXPERTS if o != s]
+            corrs = [ma.rank_correlation(rank_maps[s], rank_maps[o]) for o in EXPERTS if o != s]
             coherence[s] = (sum(corrs) / len(corrs) + 1.0) / 2.0
-        result.append(m._softmax_weights({k: 4.0 * (0.5 - v) for k, v in coherence.items()}))
+        result.append(ma.softmax_weights({k: 4.0 * (0.5 - v) for k, v in coherence.items()}))
     return result
 
 
@@ -129,10 +132,10 @@ def evaluate(
     with ``analyze_adaptive``'s ``(window, decay, prior, t)`` key (C9).
     """
     window, decay, prior, beta = (
-        m.ADAPTIVE_PERFORMANCE_WINDOW,
-        m.ADAPTIVE_PERFORMANCE_DECAY,
-        m.ADAPTIVE_PRIOR_STRENGTH,
-        m.ADAPTIVE_COHERENCE_BETA,
+        _mc.ADAPTIVE_PERFORMANCE_WINDOW,
+        _mc.ADAPTIVE_PERFORMANCE_DECAY,
+        _mc.ADAPTIVE_PRIOR_STRENGTH,
+        _mc.ADAPTIVE_COHERENCE_BETA,
     )
     hits: List[int] = []
     uniform = {strategy: 1.0 / len(EXPERTS) for strategy in EXPERTS}
@@ -140,7 +143,7 @@ def evaluate(
     for t in range(warmup, len(order)):
         # C2: production uses beta=1.0 (coherence only) before 30 REVIEWED issues.
         if not enabled_by_t[t]:
-            weights = m._combine_adaptive_weights(uniform, coherence_by_issue[t], 1.0)
+            weights = ma.combine_adaptive_weights(uniform, coherence_by_issue[t], 1.0)
         else:
             perf_key = (int(window), float(decay), float(prior), t)
             perf = perf_cache.get(perf_key) if perf_cache is not None else None
@@ -150,11 +153,11 @@ def evaluate(
                 )
                 if perf_cache is not None:
                     perf_cache[perf_key] = perf
-            weights = m._combine_adaptive_weights(perf, coherence_by_issue[t], float(beta))
-        scores = m.adaptive_fusion_scores(
+            weights = ma.combine_adaptive_weights(perf, coherence_by_issue[t], float(beta))
+        scores = _strategies.adaptive_fusion_scores(
             rank_maps_by_issue[t], weights, var_coef=var_coef, cons_coef=cons_coef
         )
-        picked = m._pick_top_six(scores, "verify")
+        picked = ma.pick_top_six(scores, "verify")
         top6 = {number for number, _, _, _ in picked}
         hits.append(len(top6 & winning[order[t]]))
     return hits
@@ -203,7 +206,7 @@ def _passes(pair: Dict[str, object], gate: float) -> bool:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--db", default=m.DB_PATH_DEFAULT)
+    ap.add_argument("--db", default=_mc.DB_PATH_DEFAULT)
     ap.add_argument("--train", type=int, default=None,
                     help="TRAIN end index: TRAIN = [warmup, train); default 60%% of usable issues")
     ap.add_argument("--warmup", type=int, default=200, help="initial issues skipped (min 80)")
@@ -216,7 +219,7 @@ def main() -> None:
     train_arg = ac.default_train_end(n, warmup) if args.train is None else args.train
     warmup, train_end, sufficient = ac.resolve_split(n, warmup, train_arg)
     print(f"issues={n} warmup={warmup} train=[{warmup},{train_end}) oos=[{train_end},{n})")
-    print(f"random baseline: avg_hit={EXPECTED_HITS:.4f} (z=0), gate z>={m.SIGNIFICANCE_Z_THRESHOLD}")
+    print(f"random baseline: avg_hit={EXPECTED_HITS:.4f} (z=0), gate z>={_diagnostics.SIGNIFICANCE_Z_THRESHOLD}")
     if not sufficient:
         verdict = ac.split_problem(n, warmup, train_end)
         print(f"\nVERDICT: {verdict}")
@@ -250,12 +253,12 @@ def main() -> None:
         for issue in order
     ]
 
-    gate_dir = max(m.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(COHERENCE_DIRECTIONS) - 1))
-    gate_fus = max(m.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(FUSION_SCHEMES) - 1))
+    gate_dir = max(_diagnostics.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(COHERENCE_DIRECTIONS) - 1))
+    gate_fus = max(_diagnostics.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(FUSION_SCHEMES) - 1))
     train_len = max(0, train_end - warmup)
 
     # calibration against the real strategy
-    real = [real_hits.get(issue, {}).get(m.ADAPTIVE_STRATEGY_ID) for issue in order]
+    real = [real_hits.get(issue, {}).get(_mc.ADAPTIVE_STRATEGY_ID) for issue in order]
     real_train_values = [int(v) for v in real[warmup:train_end] if v is not None]
     real_oos_values = [int(v) for v in real[train_end:] if v is not None]
     real_train, real_train_z = stats(real_train_values)
@@ -269,7 +272,7 @@ def main() -> None:
         return f"{name}={mean:.4f} z={z:+.2f} n={count}"
 
     # The live build already returned the conformist weights (identical to
-    # m._adaptive_coherence_weights); compute only the remaining directions.
+    # ma.coherence_weights); compute only the remaining directions.
     coh_by_direction: Dict[str, List[Dict[str, float]]] = {"conformist": live_coherence}
     for direction in COHERENCE_DIRECTIONS:
         if direction not in coh_by_direction:

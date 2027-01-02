@@ -18,13 +18,15 @@ import math
 from statistics import NormalDist
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from marksix import analysis as ma
+
 ALPHA = 0.05
 RANK_VAR = 200.0
 POOL_SIZE = 49
 DEFAULT_PICK_SIZE = 6
 EXACT_Z = 1e9
 # C1: exact variance of Hypergeometric(49, 6, 6) hits per issue, identical to
-# marksix_local.NULL_HIT_VARIANCE (finite-population correction 43/48).
+# analysis/strategies.NULL_HIT_VARIANCE (finite-population correction 43/48).
 # The legacy Bernoulli approximation 6*p*(1-p) overstated variance by 11.63%
 # and systematically deflated z by 5.65% across validation scripts.
 NULL_HIT_VARIANCE = (
@@ -430,6 +432,88 @@ def chi2_contingency(
     return chi2, chi2_sf(chi2, df), df, "ok"
 
 
+def hits_of(voted: Dict[int, float], target: set) -> int:
+    """Hits of the constrained top-6 picked from a score map."""
+
+    picked = ma.pick_top_six(voted, "verify")
+    return len({n for n, _, _, _ in picked} & target)
+
+
+def collect_variant_pairs(
+    main: Sequence[Sequence[int]],
+    seg: Tuple[int, int],
+    issue_hits,
+    keys: Sequence[object],
+    baseline: object,
+) -> Dict[object, List[Tuple[int, int]]]:
+    """Evaluate per-issue variants over ``range(*seg)`` into paired hits.
+
+    ``issue_hits(i)`` returns a ``{key: hits}`` mapping or ``None`` to skip the
+    issue. Every variant is paired against ``baseline`` on the same issue; the
+    baseline's own pairs are ``(baseline_hit, baseline_hit)``.
+    """
+    pairs: Dict[object, List[Tuple[int, int]]] = {key: [] for key in keys}
+    for i in range(*seg):
+        hits = issue_hits(i)
+        if hits is None:
+            continue
+        base = int(hits[baseline])
+        for key in keys:
+            hit = base if key == baseline else int(hits[key])
+            pairs[key].append((base, hit))
+    return pairs
+
+
+def paired_pick_stats(pairs: Sequence[Tuple[int, int]], *, baseline_key: str = "baseline") -> Dict[str, object]:
+    """Paired statistics for per-issue hit counts (baseline vs alternative)."""
+    base_values = [int(base) for base, _ in pairs]
+    alt_values = [int(alt) for _, alt in pairs]
+    info = paired_stats(base_values, alt_values)
+    n = len(pairs)
+    if n == 0:
+        return {
+            "n": 0,
+            baseline_key: 0.0,
+            "alt": 0.0,
+            "gain": 0.0,
+            "z": 0.0,
+            "exact": False,
+            "status": "insufficient",
+        }
+    return {
+        "n": n,
+        baseline_key: sum(base_values) / n / 6.0,
+        "alt": sum(alt_values) / n / 6.0,
+        "gain": float(info["mean_diff"]) / 6.0,
+        "z": float(info["z"]),
+        "exact": bool(info["exact"]),
+        "status": info["status"],
+    }
+
+
+def parse_span(text: str) -> Tuple[int, int]:
+    parts = str(text).split(":")
+    if len(parts) != 2:
+        raise ValueError(f"invalid span {text!r}; expected 'start:end'")
+    try:
+        start, end = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"invalid span {text!r}; start and end must be integers") from exc
+    if start < 0 or end < 0:
+        raise ValueError(f"invalid span {text!r}; indices must be non-negative")
+    if end <= start:
+        raise ValueError(f"invalid span {text!r}; end must be greater than start")
+    return start, end
+
+
+def clamp_span(span: Tuple[int, int], n: int, min_start: int = 20) -> Tuple[int, int]:
+    """Clamp a span into [min_start, n], never returning out-of-range indices."""
+    n = max(0, int(n))
+    start = min(max(min_start, int(span[0])), n) if n >= min_start else n
+    end = min(max(start, int(span[1])), n)
+    return start, end
+
+
 def evaluate_weight_grid(
     entries: Sequence[Tuple[str, Dict[str, float], str]],
     main: Sequence[Sequence[int]],
@@ -442,8 +526,6 @@ def evaluate_weight_grid(
     computed once per window size instead of once per config (the original
     per-config loop recomputed them 10x for the hot/cold/momentum grids).
     """
-    import marksix_local as m
-
     keys = [key for key, _, _ in entries]
     hits: Dict[str, List[int]] = {key: [] for key in keys}
     if not entries:
@@ -455,7 +537,7 @@ def evaluate_weight_grid(
         cache: Dict[int, Dict[str, Dict[int, float]]] = {}
         target = set(main[t])
         for key, config, reason in entries:
-            picked, _, _, _ = m._apply_weight_config(
+            picked, _, _, _ = ma.apply_weight_config(
                 history, config, reason, feature_cache=cache
             )
             hits[key].append(len({item[0] for item in picked} & target))

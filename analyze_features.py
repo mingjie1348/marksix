@@ -38,13 +38,14 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 import analyze_common as ac
-import marksix_local as m
+from marksix import constants as _mc
+from marksix import queries as _queries
 
-NUMBERS = list(m.ALL_NUMBERS)
+NUMBERS = list(_mc.ALL_NUMBERS)
 
 
 def load(db_path: str):
-    conn = m.connect_db(db_path)
+    conn = _queries.connect_db(db_path)
     rows = conn.execute(
         "SELECT issue_no, draw_date, numbers_json, special_number FROM draws "
         "ORDER BY draw_date ASC, issue_no ASC"
@@ -74,7 +75,7 @@ def contingency_chi2(rows: Dict[str, List[float]]) -> Tuple[float, float, int, s
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Feasibility: do external features predict Mark Six draws?")
-    ap.add_argument("--db", default=m.DB_PATH_DEFAULT)
+    ap.add_argument("--db", default=_mc.DB_PATH_DEFAULT)
     ap.add_argument("--json", default="")
     args = ap.parse_args()
 

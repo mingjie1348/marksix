@@ -64,27 +64,29 @@ def export_pages(db_path: str, out_dir: Path, *, issue_limit: int = w.ISSUE_PICK
         (out_dir / name).write_text(_rewrite(content), encoding="utf-8")
         count += 1
 
-    write("index.html", w.render_home(db_path))
-    write("review.html", w.render_review(db_path))
-    write("assessment.html", w.render_assessment())
-
     with closing(w.connect_db(db_path)) as conn:
         issues = w.get_draw_issues_desc(conn, limit=issue_limit)
         total = int(conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0])
-    total_pages = max(1, (total + 49) // 50)
-    for sort in HISTORY_SORTS:
-        for page in range(1, total_pages + 1):
-            name = (
-                "history.html"
-                if page == 1 and sort == "rate"
-                else f"history-{sort}-{page}.html"
-            )
-            write(name, w.render_history(db_path, page=page, sort_mode=sort))
+        write("index.html", w.render_home(db_path, _conn=conn))
+        write("review.html", w.render_review(db_path, _conn=conn))
+        write("assessment.html", w.render_assessment())
+        total_pages = max(1, (total + 49) // 50)
+        for sort in HISTORY_SORTS:
+            for page in range(1, total_pages + 1):
+                name = (
+                    "history.html"
+                    if page == 1 and sort == "rate"
+                    else f"history-{sort}-{page}.html"
+                )
+                write(
+                    name,
+                    w.render_history(db_path, page=page, sort_mode=sort, _conn=conn),
+                )
 
-    for issue in issues:
-        slug = _slug(issue)
-        write(f"issue-{slug}.html", w.render_home(db_path, issue_no=issue))
-        write(f"review-{slug}.html", w.render_issue_review(db_path, issue))
+        for issue in issues:
+            slug = _slug(issue)
+            write(f"issue-{slug}.html", w.render_home(db_path, issue_no=issue, _conn=conn))
+            write(f"review-{slug}.html", w.render_issue_review(db_path, issue, _conn=conn))
     return count
 
 

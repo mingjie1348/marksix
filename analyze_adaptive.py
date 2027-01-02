@@ -35,11 +35,15 @@ from marksix_db import connect_db
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import analyze_common as ac
-import marksix_local as m
+import marksix.analysis as ma
+from marksix import constants as _mc
+from marksix import diagnostics as _diagnostics
+from marksix import domain as _domain
+from marksix import strategies as _strategies
 
-EXPERTS = list(m.ADAPTIVE_EXPERT_IDS)
-BASELINE = m.RANDOM_MAIN_RATE
-EXPECTED_HITS = m.RANDOM_MAIN_HITS
+EXPERTS = list(_mc.ADAPTIVE_EXPERT_IDS)
+BASELINE = _diagnostics.RANDOM_MAIN_RATE
+EXPECTED_HITS = _diagnostics.RANDOM_MAIN_HITS
 MIN_HISTORY = 80
 # C3: paired calibration requires a meaningful sample and a pre-declared
 # equivalence margin (hits per issue); each segment gets a Bonferroni-adjusted
@@ -72,7 +76,7 @@ def load(db_path: str):
         draws,
         key=lambda d: (
             str(d["draw_date"]),
-            m.issue_sort_key(str(d["issue_no"])) or -1,
+            _domain.issue_sort_key(str(d["issue_no"])) or -1,
             str(d["issue_no"]),
         ),
     )
@@ -111,7 +115,7 @@ def build_issue_rank_maps(
     max_history = max(
         20,
         max(
-            int((m.get_strategy_spec(strategy).config or {}).get("window", 80))
+            int((_strategies.get_strategy_spec(strategy).config or {}).get("window", 80))
             for strategy in EXPERTS
         ),
     )
@@ -122,13 +126,13 @@ def build_issue_rank_maps(
         history_desc = [main[j] for j in range(idx - 1, max(-1, idx - 1 - max_history), -1)]
         feature_cache: Dict[int, Dict[str, Dict[int, float]]] = {}
         rank_maps = {
-            strategy: m._percentile_rank_map(
-                m.generate_strategy(history_desc, strategy, feature_cache=feature_cache)[3]
+            strategy: ma.percentile_rank_map(
+                _strategies.generate_strategy(history_desc, strategy, feature_cache=feature_cache)[3]
             )
             for strategy in EXPERTS
         }
         rank_maps_by_issue.append(rank_maps)
-        coherence_by_issue.append(m._adaptive_coherence_weights(rank_maps))
+        coherence_by_issue.append(ma.coherence_weights(rank_maps))
     return rank_maps_by_issue, coherence_by_issue
 
 
@@ -154,16 +158,16 @@ def performance_weights_from_prior_hits(
             values.append(float(base_hits[idx][strategy]))
             if len(values) >= window:
                 break
-        logits[strategy] = m._performance_logit(
+        logits[strategy] = ma.performance_logit(
             values, BASELINE, decay=decay, prior=prior
         )
-    return m._softmax_weights(logits)
+    return ma.softmax_weights(logits)
 
 
 def performance_status(base_hits: Sequence[Dict[str, float]], t: int) -> Dict[str, object]:
     """C2: cold-start status of performance weights at issue index t.
 
-    Mirrors ``m.adaptive_performance_status``: counts distinct REVIEWED issues
+    Mirrors ``_strategies.adaptive_performance_status``: counts distinct REVIEWED issues
     per expert strictly before t (production SQL filters by composite
     ``(draw_date, issue_no)``, which is exactly ``idx < t`` here because
     ``order`` is sorted by ``(draw_date ASC, issue_no ASC)``).
@@ -175,12 +179,12 @@ def performance_status(base_hits: Sequence[Dict[str, float]], t: int) -> Dict[st
                 counts[strategy] += 1
     history = {
         "main": {
-            strategy: [1.0] * min(count, int(m.ADAPTIVE_PERFORMANCE_WINDOW))
+            strategy: [1.0] * min(count, int(_mc.ADAPTIVE_PERFORMANCE_WINDOW))
             for strategy, count in counts.items()
         },
         "special": {strategy: [] for strategy in EXPERTS},
     }
-    return m.adaptive_performance_status(history)
+    return _strategies.adaptive_performance_status(history)
 
 
 def performance_enabled_by_issue(base_hits: Sequence[Dict[str, float]]) -> List[bool]:
@@ -190,12 +194,12 @@ def performance_enabled_by_issue(base_hits: Sequence[Dict[str, float]]) -> List[
     for hits in base_hits:
         history = {
             "main": {
-                strategy: [1.0] * min(count, int(m.ADAPTIVE_PERFORMANCE_WINDOW))
+                strategy: [1.0] * min(count, int(_mc.ADAPTIVE_PERFORMANCE_WINDOW))
                 for strategy, count in counts.items()
             },
             "special": {strategy: [] for strategy in EXPERTS},
         }
-        enabled.append(bool(m.adaptive_performance_status(history)["enabled"]))
+        enabled.append(bool(_strategies.adaptive_performance_status(history)["enabled"]))
         for strategy in hits:
             if strategy in counts:
                 counts[strategy] += 1
@@ -219,7 +223,7 @@ def evaluate(
     for t in range(warmup, len(order)):
         # C2: production sets beta=1.0 (coherence only) while REVIEWED < 30.
         if not enabled_by_t[t]:
-            weights = m._combine_adaptive_weights(uniform, coherence_by_issue[t], 1.0)
+            weights = ma.combine_adaptive_weights(uniform, coherence_by_issue[t], 1.0)
         else:
             perf_key = (int(window), float(decay), float(prior), t)
             perf = perf_cache.get(perf_key) if perf_cache is not None else None
@@ -229,9 +233,9 @@ def evaluate(
                 )
                 if perf_cache is not None:
                     perf_cache[perf_key] = perf
-            weights = m._combine_adaptive_weights(perf, coherence_by_issue[t], float(beta))
-        scores = m.adaptive_fusion_scores(rank_maps_by_issue[t], weights)
-        picked = m._pick_top_six(scores, "verify")
+            weights = ma.combine_adaptive_weights(perf, coherence_by_issue[t], float(beta))
+        scores = _strategies.adaptive_fusion_scores(rank_maps_by_issue[t], weights)
+        picked = ma.pick_top_six(scores, "verify")
         top6 = {number for number, _, _, _ in picked}
         hits.append(len(top6 & winning[order[t]]))
     return hits
@@ -342,7 +346,7 @@ def sort_results(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--db", default=m.DB_PATH_DEFAULT)
+    ap.add_argument("--db", default=_mc.DB_PATH_DEFAULT)
     ap.add_argument("--train", type=int, default=None,
                     help="TRAIN end index: TRAIN = [warmup, train); default 60%% of usable issues")
     ap.add_argument("--warmup", type=int, default=200, help="initial issues skipped (min 80)")
@@ -388,7 +392,7 @@ def main() -> None:
     ]
 
     real = [
-        real_hits.get(issue, {}).get(m.ADAPTIVE_STRATEGY_ID)
+        real_hits.get(issue, {}).get(_mc.ADAPTIVE_STRATEGY_ID)
         for issue in order
     ]
     train_len = max(0, train_end - warmup)
@@ -415,10 +419,10 @@ def main() -> None:
               "(calibration unavailable)")
 
     current = (
-        m.ADAPTIVE_PERFORMANCE_WINDOW,
-        m.ADAPTIVE_PERFORMANCE_DECAY,
-        m.ADAPTIVE_PRIOR_STRENGTH,
-        m.ADAPTIVE_COHERENCE_BETA,
+        _mc.ADAPTIVE_PERFORMANCE_WINDOW,
+        _mc.ADAPTIVE_PERFORMANCE_DECAY,
+        _mc.ADAPTIVE_PRIOR_STRENGTH,
+        _mc.ADAPTIVE_COHERENCE_BETA,
     )
     perf_cache: Dict[Tuple[int, float, float, int], Dict[str, float]] = {}
     cur = evaluate(
@@ -503,7 +507,7 @@ def main() -> None:
 
     keys = list(GRID)
     combos = list(itertools.product(*(GRID[k] for k in keys)))
-    gate = max(m.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(combos)))
+    gate = max(_diagnostics.SIGNIFICANCE_Z_THRESHOLD, ac.family_z(len(combos)))
     results = []
     cur_train_slice = cur[:train_len]
     cur_oos_slice = cur[train_len:]

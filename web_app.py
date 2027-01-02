@@ -43,6 +43,8 @@ from marksix.queries import (
     get_latest_draw,
     get_pending_runs,
     get_picks_for_run,
+    get_picks_for_runs,
+    get_pools_for_runs,
     get_pool_numbers_for_run,
     get_recent_reviews,
     get_reviewed_runs_for_issue,
@@ -1032,6 +1034,9 @@ def render_home(
         pending_all = get_pending_runs(conn, limit=40)
         next_issue = str(pending_all[0]["issue_no"]) if pending_all else ""
         next_runs = [r for r in pending_all if str(r["issue_no"]) == next_issue]
+        home_run_ids = [int(r["id"]) for r in selected_runs] + [int(r["id"]) for r in next_runs]
+        home_picks = get_picks_for_runs(conn, home_run_ids)
+        home_pools = get_pools_for_runs(conn, home_run_ids, (10, 14, 20))
         mining_diag = mining_diagnostics(conn)
         adaptive_status = adaptive_cold_start_report(conn)
         special_note_html = f"<div class='muted' style='margin:0 0 12px'>{html.escape(SPECIAL_REFERENCE_NOTE)}</div>"
@@ -1143,11 +1148,13 @@ def render_home(
 
         cards = []
         for r in selected_runs:
-            mains, special = get_picks_for_run(conn, int(r["id"]))
+            run_id = int(r["id"])
+            mains, special = home_picks.get(run_id, ([], None))
+            run_pools = home_pools.get(run_id, {})
             pool6 = [int(n) for n in mains]
-            pool10 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 10) or pool6)]
-            pool14 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 14) or pool6)]
-            pool20 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 20) or pool6)]
+            pool10 = [int(n) for n in (run_pools.get(10) or pool6)]
+            pool14 = [int(n) for n in (run_pools.get(14) or pool6)]
+            pool20 = [int(n) for n in (run_pools.get(20) or pool6)]
             strategy_name = strategy_display_label(str(r["strategy"]), mining_diag, adaptive_status)
             # 排序键：依次为 6/10/14/20 号池命中率；-1 表示暂无命中率数据。
             rates: list[float | None] = [-1.0, -1.0, -1.0, -1.0]
@@ -1276,11 +1283,13 @@ def render_home(
 
         next_cards = []
         for r in next_runs:
-            mains, special = get_picks_for_run(conn, int(r["id"]))
+            run_id = int(r["id"])
+            mains, special = home_picks.get(run_id, ([], None))
+            run_pools = home_pools.get(run_id, {})
             pool6 = [int(n) for n in mains]
-            pool10 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 10) or pool6)]
-            pool14 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 14) or pool6)]
-            pool20 = [int(n) for n in (get_pool_numbers_for_run(conn, int(r["id"]), 20) or pool6)]
+            pool10 = [int(n) for n in (run_pools.get(10) or pool6)]
+            pool14 = [int(n) for n in (run_pools.get(14) or pool6)]
+            pool20 = [int(n) for n in (run_pools.get(20) or pool6)]
             strategy_name = strategy_display_label(str(r["strategy"]), mining_diag, adaptive_status)
             pool_rows = (
                 _pool_line("6号池", pool6, special=special, special_text="待开奖")
@@ -2037,9 +2046,10 @@ def render_issue_review(
 
         mining_diag = mining_diagnostics(conn)
         adaptive_status = adaptive_cold_start_report(conn)
+        issue_picks = get_picks_for_runs(conn, [int(run["id"]) for run in reviewed_runs])
         cards: list[str] = []
         for run in reviewed_runs:
-            mains, special = get_picks_for_run(conn, int(run["id"]))
+            mains, special = issue_picks.get(int(run["id"]), ([], None))
             strategy_name = strategy_display_label(str(run["strategy"]), mining_diag, adaptive_status)
             hit_rate = float(run["hit_rate"] or 0)
             special_hit = int(run["special_hit"] or 0) == 1

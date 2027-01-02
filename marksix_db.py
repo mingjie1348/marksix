@@ -62,6 +62,14 @@ def _sql_literal(path: Path) -> str:
     """Quote a filesystem path for safe embedding in DuckDB SQL."""
     return "'" + str(path).replace("'", "''") + "'"
 
+
+_INSERT_VALUES_RE = re.compile(
+    r"^(?P<prefix>INSERT\s+(?:OR\s+\w+\s+)?INTO\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\([^)]*\))?)"
+    r"\s+VALUES\s*(?P<tuple>\([^()]*\))\s*;?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_BULK_INSERT_MAX_PARAMS = 2000
+
 _CREATE_TABLES = (
     """
     CREATE TABLE IF NOT EXISTS draws (
@@ -941,13 +949,43 @@ class DuckDBDatabase:
         if rows:
             if keyword not in _READ_ONLY_PREFIXES:
                 self._ensure_write_lock()
-            self._con.executemany(sql, rows)
+            self._execute_many_fast(sql, rows)
             self._dirty = True
         target = self._track_target(sql)
         return _empty_cursor(
             lastrowid=(lambda: self._write_lastrowid(target)) if rows else None,
             rowcount=len(rows),
         )
+
+    def _execute_many_fast(self, sql: str, rows: Sequence[Any]) -> None:
+        """Run a ``?``-placeholder INSERT as chunked multi-row VALUES statements.
+
+        DuckDB's ``executemany`` re-plans each row (~0.5 ms/row); a single
+        multi-row VALUES statement is roughly an order of magnitude cheaper and
+        produces the same rows in the same order. Anything unexpected falls
+        back to the driver's ``executemany``.
+        """
+        match = _INSERT_VALUES_RE.match(sql.strip())
+        if match and rows:
+            template = match.group("tuple")
+            cleaned = (
+                template.replace("?", "").replace("(", "").replace(")", "").replace(",", "").strip()
+            )
+            n_params = template.count("?")
+            if not cleaned and n_params and all(
+                isinstance(row, (list, tuple)) and len(row) == n_params for row in rows
+            ):
+                prefix = match.group("prefix")
+                chunk_size = max(1, min(len(rows), _BULK_INSERT_MAX_PARAMS // n_params))
+                for start in range(0, len(rows), chunk_size):
+                    chunk = rows[start : start + chunk_size]
+                    statement = prefix + " VALUES " + ",".join([template] * len(chunk))
+                    chunk_params: List[Any] = []
+                    for row in chunk:
+                        chunk_params.extend(row)
+                    self._con.execute(statement, chunk_params)
+                return
+        self._con.executemany(sql, rows)
 
     def executescript(self, script: str) -> DuckCursor:
         for statement in script.split(";"):
