@@ -18,11 +18,20 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 from uuid import uuid4
 
 import duckdb
+
+try:  # POSIX-only advisory lock; falls back to the in-process lock elsewhere.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platform
+    fcntl = None  # type: ignore[assignment]
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = str(SCRIPT_DIR / "parquet_data")
@@ -178,6 +187,8 @@ class DuckCursor:
 
     @property
     def lastrowid(self) -> Optional[int]:
+        if callable(self._lastrowid):
+            self._lastrowid = self._lastrowid()
         return self._lastrowid
 
     @property
@@ -448,11 +459,38 @@ def audit_legacy_tables(conn, *, strict: bool = False, limit: int = 20) -> List[
     return issues[:limit]
 
 
+LOCK_FILE = ".write.lock"
+VERSION_DIR = "versions"
+VERSION_RETENTION = 5
+LOCK_TIMEOUT_DEFAULT = 120.0
+
+_ACTIVE_LOCKS_GUARD = threading.Lock()
+_PATH_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+_HELD_PATHS = threading.local()
+
+
+def _lock_timeout() -> float:
+    try:
+        return max(0.1, float(os.environ.get("MARKSIX_LOCK_TIMEOUT", LOCK_TIMEOUT_DEFAULT)))
+    except ValueError:
+        return LOCK_TIMEOUT_DEFAULT
+
+
 class DuckDBDatabase:
     """Transactional Parquet storage queried directly by DuckDB.
 
-    Each table is a Parquet file on disk; DuckDB reads them via ``read_parquet``
-    when the connection opens and writes changed tables back on ``commit()``.
+    Each table is a Parquet file on disk; DuckDB reads a consistent snapshot of
+    them via ``read_parquet`` when the connection opens. Writers serialize on a
+    cross-process file lock (``.write.lock``) acquired lazily on the first write
+    of a transaction and released on commit/rollback/close. If another process
+    committed in the meantime, the connection reloads the newest snapshot
+    before applying its first write, so concurrent writers cannot lose each
+    other's updates.
+
+    ``commit()`` publishes an immutable version directory
+    (``versions/<revision>/``) and atomically flips ``manifest.json`` to it, so
+    readers never observe a mix of old and new tables. The root ``*.parquet``
+    files are kept as a best-effort compatibility copy for external tools.
     """
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
@@ -460,21 +498,32 @@ class DuckDBDatabase:
         if self.db_path.is_file():
             raise ValueError(f"{self.db_path} is a file, expected a Parquet directory")
         self.db_path.mkdir(parents=True, exist_ok=True)
-        self._con = duckdb.connect(":memory:")
-        self._con.execute("SET TimeZone = 'UTC'")
+        self._con = None  # type: ignore[assignment]
+        self._lock_fd: Optional[int] = None
+        self._thread_lock: Optional[threading.Lock] = None
+        self._in_transaction = False
+        self._dirty = False
+        self._dirty_tables: set[str] = set()
+        self._snapshot_paths: Dict[str, Path] = {}
+        self._base_revision = 0
         self._fresh_store = not (self.db_path / MANIFEST_FILE).is_file()
-        self._init_schema()
+        self.auto_commit = True
+        self._batch_depth = 0
+        manifest = self._read_manifest()
+        self._load_database(manifest)
         if self._fresh_store:
             # Materialize an empty Parquet store immediately so the directory
             # is a valid database even before the first committed write.
             for table in TABLES:
                 self._export_parquet(table)
-            self._write_manifest()
+                self._snapshot_paths[table] = self._parquet_path(table)
+            self._base_revision = 0
+            self._write_manifest(revision=0)
             self._fresh_store = False
+        else:
+            self._base_revision = int(manifest.get("revision", self._base_revision))
         self._con.execute("BEGIN TRANSACTION")
         self._in_transaction = True
-        self._dirty = False
-        self._dirty_tables: set[str] = set()
 
     # ------------------------------------------------------------------ setup
     def _parquet_path(self, table: str) -> Path:
@@ -490,30 +539,81 @@ class DuckDBDatabase:
         except (OSError, ValueError):
             return {}
 
-    def _write_manifest(self) -> None:
+    def _fsync_dir(self, path: Optional[Path] = None) -> None:
+        try:
+            fd = os.open(str(path or self.db_path), os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    def _manifest_table_path(self, manifest: Dict[str, Any], table: str) -> Path:
+        entry = (manifest.get("tables") or {}).get(table) or {}
+        candidates: List[Path] = []
+        rel = entry.get("path") if isinstance(entry, dict) else None
+        if rel:
+            candidates.append(self.db_path / str(rel))
+        candidates.append(self._parquet_path(table))
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return candidates[-1]
+
+    def _write_manifest(
+        self,
+        revision: Optional[int] = None,
+        snapshots: Optional[Dict[str, Path]] = None,
+    ) -> None:
+        paths = snapshots if snapshots is not None else self._snapshot_paths
         tables: Dict[str, Any] = {}
         for table in TABLES:
-            path = self._parquet_path(table)
-            tables[table] = {
-                "file": path.name,
+            path = paths.get(table) or self._parquet_path(table)
+            if not path.is_file():
+                path = self._parquet_path(table)
+            rel = None
+            try:
+                rel = path.resolve().relative_to(self.db_path).as_posix()
+            except ValueError:
+                rel = None
+            entry: Dict[str, Any] = {
+                "file": self._parquet_path(table).name,
                 "rows": int(self._con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]),
                 "bytes": path.stat().st_size if path.is_file() else 0,
             }
+            if rel:
+                entry["path"] = rel
+            tables[table] = entry
         payload = {
             "storage": "parquet-duckdb",
             "schema_version": self._user_version,
-            "revision": self.db_revision,
+            "revision": int(self.db_revision if revision is None else revision),
             "tables": tables,
         }
         target = self.db_path / MANIFEST_FILE
         tmp = self.db_path / f".{MANIFEST_FILE}.{uuid4().hex}.tmp"
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, target)
+        try:
+            handle = open(tmp, "rb")
+            try:
+                os.fsync(handle.fileno())
+            finally:
+                handle.close()
+            os.replace(tmp, target)
+            self._fsync_dir()
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
-    def _export_parquet(self, table: str) -> None:
-        """Persist one table to Parquet via DuckDB COPY TO, atomically."""
-        target = self._parquet_path(table)
-        tmp = self.db_path / f".{table}.{uuid4().hex}.tmp.parquet"
+    def _export_table(self, table: str, target: Path) -> None:
+        """Persist one table to an explicit Parquet path, atomically."""
+        tmp = target.parent / f".{table}.{uuid4().hex}.tmp.parquet"
         try:
             self._con.execute(
                 f"COPY (SELECT * FROM {table}) TO {_sql_literal(tmp)} "
@@ -524,17 +624,38 @@ class DuckDBDatabase:
             if tmp.exists():
                 tmp.unlink()
 
-    def _init_schema(self) -> None:
+    def _export_parquet(self, table: str) -> None:
+        """Persist one table to the compatibility root path."""
+        self._export_table(table, self._parquet_path(table))
+
+    def _load_database(self, manifest: Optional[Dict[str, Any]] = None) -> None:
+        """(Re)build the in-memory DuckDB snapshot from the given manifest."""
+        manifest = manifest or {}
+        if getattr(self, "_con", None) is not None:
+            try:
+                self._con.execute("ROLLBACK")
+            except Exception:
+                pass
+            try:
+                self._con.close()
+            except Exception:
+                pass
+        self._con = duckdb.connect(":memory:")
+        self._con.execute("SET TimeZone = 'UTC'")
+        self._init_schema(manifest)
+
+    def _init_schema(self, manifest: Optional[Dict[str, Any]] = None) -> None:
+        manifest = manifest or {}
         for ddl in _CREATE_TABLES:
             self._con.execute(ddl)
-        # DuckDB reads the Parquet files directly into the in-memory tables.
+        # DuckDB reads the snapshot Parquet files directly into the in-memory tables.
         for table in TABLES:
-            path = self._parquet_path(table)
+            path = self._manifest_table_path(manifest, table)
+            self._snapshot_paths[table] = path
             if path.is_file():
                 self._con.execute(
                     f"INSERT INTO {table} BY NAME SELECT * FROM read_parquet({_sql_literal(path)})"
                 )
-        manifest = self._read_manifest()
         self._user_version = int(manifest.get("schema_version", SCHEMA_VERSION))
         row = self._con.execute(
             "SELECT value FROM model_state WHERE key = ?", (SCHEMA_VERSION_KEY,)
@@ -573,6 +694,89 @@ class DuckDBDatabase:
                 if target >= 1:
                     self._con.execute(f"SELECT setval('{seq}', ?)", (target,))
 
+    # --------------------------------------------------------------- locking
+    def _acquire_write_lock(self) -> None:
+        """Serialize this connection's write transaction against all writers."""
+        key = str(self.db_path)
+        held = getattr(_HELD_PATHS, "paths", None)
+        if held is None:
+            held = set()
+            _HELD_PATHS.paths = held
+        if key in held:
+            raise RuntimeError(
+                f"Write lock for {key} is already held by this thread; "
+                "commit/rollback the first connection before writing on another"
+            )
+        with _ACTIVE_LOCKS_GUARD:
+            thread_lock = _PATH_THREAD_LOCKS.setdefault(key, threading.Lock())
+        timeout = _lock_timeout()
+        acquired = thread_lock.acquire(timeout=timeout)
+        if not acquired:
+            raise TimeoutError(f"Timed out waiting for write lock: {key}")
+        lock_fd: Optional[int] = None
+        try:
+            if fcntl is not None:
+                lock_fd = os.open(
+                    str(self.db_path / LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o644
+                )
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except (BlockingIOError, OSError) as exc:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out waiting for cross-process write lock: {key}"
+                            ) from exc
+                        time.sleep(0.02)
+        except Exception:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+            thread_lock.release()
+            raise
+        self._lock_fd = lock_fd
+        self._thread_lock = thread_lock
+        held.add(key)
+
+    def _release_write_lock(self) -> None:
+        if self._lock_fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+        if self._thread_lock is not None:
+            self._thread_lock.release()
+            self._thread_lock = None
+        held = getattr(_HELD_PATHS, "paths", None)
+        if held is not None:
+            held.discard(str(self.db_path))
+
+    def _ensure_write_lock(self) -> None:
+        """Acquire the write lock and refresh the snapshot if the disk moved on."""
+        if self._thread_lock is not None:
+            return
+        if self._dirty:
+            # Dirty state must have been produced under the lock; recover safely.
+            raise RuntimeError("Internal error: dirty connection without write lock")
+        self._acquire_write_lock()
+        disk = self._read_manifest()
+        disk_revision = int(disk.get("revision", 0)) if disk else 0
+        if disk_revision != self._base_revision:
+            self._load_database(disk)
+            self._base_revision = disk_revision
+            self._con.execute("BEGIN TRANSACTION")
+            self._in_transaction = True
+
     # --------------------------------------------------------------- metadata
     @property
     def version(self) -> str:
@@ -592,7 +796,9 @@ class DuckDBDatabase:
         for table in TABLES:
             counts[table] = int(self._con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
         total_bytes = sum(
-            p.stat().st_size for p in (self._parquet_path(t) for t in TABLES) if p.is_file()
+            p.stat().st_size
+            for p in (self._snapshot_paths.get(t) or self._parquet_path(t) for t in TABLES)
+            if p.is_file()
         )
         return {
             "file": str(self.db_path),
@@ -620,7 +826,7 @@ class DuckDBDatabase:
 
     def _bump_revision(self) -> int:
         """Advance ``_db_revision`` inside the active transaction."""
-        revision = self.db_revision + 1
+        revision = max(self.db_revision, self._base_revision) + 1
         if self._con.execute(
             "SELECT 1 FROM model_state WHERE key = ?", (DB_REVISION_KEY,)
         ).fetchone():
@@ -637,10 +843,10 @@ class DuckDBDatabase:
         return revision
 
     def read_parquet(self, table: str, sql: Optional[str] = None) -> DuckCursor:
-        """Query a persisted Parquet file directly with DuckDB ``read_parquet``."""
+        """Query a persisted Parquet snapshot directly with DuckDB ``read_parquet``."""
         if table not in TABLES:
             raise ValueError(f"Unknown table: {table}")
-        path = self._parquet_path(table)
+        path = self._snapshot_paths.get(table) or self._parquet_path(table)
         if not path.is_file():
             return _empty_cursor()
         source = f"read_parquet({_sql_literal(path)})"
@@ -649,10 +855,22 @@ class DuckDBDatabase:
         return DuckCursor(result, has_result=True)
 
     def compact(self) -> None:
-        """Rewrite all Parquet files with ZSTD compression and refresh manifest."""
-        for table in TABLES:
-            self._export_parquet(table)
-        self._write_manifest()
+        """Rewrite the compatibility root Parquet files and refresh the manifest."""
+        self._acquire_write_lock()
+        try:
+            disk = self._read_manifest()
+            disk_revision = int(disk.get("revision", 0)) if disk else 0
+            if disk_revision != self._base_revision and not self._dirty:
+                self._load_database(disk)
+                self._base_revision = disk_revision
+                self._con.execute("BEGIN TRANSACTION")
+                self._in_transaction = True
+            for table in TABLES:
+                self._export_parquet(table)
+                self._snapshot_paths[table] = self._parquet_path(table)
+            self._write_manifest(revision=self.db_revision)
+        finally:
+            self._release_write_lock()
 
     # -------------------------------------------------------------- execution
     @staticmethod
@@ -693,11 +911,17 @@ class DuckDBDatabase:
             self._con.execute(sql)
             return _empty_cursor()
         p = self._params(params)
-        result = self._con.execute(sql, p) if p is not None else self._con.execute(sql)
         if keyword in _READ_ONLY_PREFIXES:
+            result = self._con.execute(sql, p) if p is not None else self._con.execute(sql)
             return DuckCursor(result, has_result=True)
         if keyword == "CREATE" and "IF NOT EXISTS" in stripped.upper():
+            if p is not None:
+                self._con.execute(sql, p)
+            else:
+                self._con.execute(sql)
             return _empty_cursor()
+        self._ensure_write_lock()
+        result = self._con.execute(sql, p) if p is not None else self._con.execute(sql)
         self._dirty = True
         rowcount = -1
         try:
@@ -708,17 +932,21 @@ class DuckDBDatabase:
             pass
         target = self._track_target(stripped)
         return _empty_cursor(
-            lastrowid=self._write_lastrowid(target), rowcount=rowcount
+            lastrowid=lambda: self._write_lastrowid(target), rowcount=rowcount
         )
 
     def executemany(self, sql: str, seq_of_params: Sequence[Any]) -> DuckCursor:
         rows = list(seq_of_params)
+        keyword = _first_keyword(sql)
         if rows:
+            if keyword not in _READ_ONLY_PREFIXES:
+                self._ensure_write_lock()
             self._con.executemany(sql, rows)
             self._dirty = True
         target = self._track_target(sql)
         return _empty_cursor(
-            lastrowid=self._write_lastrowid(target), rowcount=len(rows)
+            lastrowid=(lambda: self._write_lastrowid(target)) if rows else None,
+            rowcount=len(rows),
         )
 
     def executescript(self, script: str) -> DuckCursor:
@@ -733,6 +961,7 @@ class DuckDBDatabase:
             name, value = body.split("=", 1)
             if name.strip().lower() == "user_version":
                 version = int(value.strip())
+                self._ensure_write_lock()
                 self._con.execute(
                     "UPDATE model_state SET value = ?, updated_at = current_timestamp "
                     "WHERE key = ?",
@@ -774,36 +1003,153 @@ class DuckDBDatabase:
         return _empty_cursor()
 
     # ------------------------------------------------------------ transactions
+    def _cleanup_versions(self, keep: int, current: Optional[Path] = None) -> None:
+        root = self.db_path / VERSION_DIR
+        if not root.is_dir():
+            return
+        versions: List[tuple[int, Path]] = []
+        for entry in root.iterdir():
+            if not entry.is_dir():
+                continue
+            name = entry.name
+            if name.startswith(".tmp-"):
+                shutil.rmtree(entry, ignore_errors=True)
+                continue
+            if not name.isdigit():
+                continue
+            if current is not None and entry.resolve() == current.resolve():
+                continue
+            versions.append((int(name), entry))
+        versions.sort(key=lambda pair: pair[0], reverse=True)
+        for _, path in versions[keep - 1 :] if keep >= 1 else versions:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def maybe_commit(self) -> None:
+        """Commit unless a ``batch()`` context is deferring the transaction."""
+        if self.auto_commit and self._batch_depth == 0:
+            self.commit()
+
+    @contextmanager
+    def batch(self):
+        """Group multiple helper calls into one atomic commit (re-entrant)."""
+        self._batch_depth += 1
+        try:
+            yield self
+        except Exception:
+            self._batch_depth -= 1
+            if self._batch_depth == 0:
+                self.rollback()
+            raise
+        else:
+            self._batch_depth -= 1
+            if self._batch_depth == 0:
+                self.commit()
+
     def rollback(self) -> None:
-        if self._in_transaction:
-            try:
-                self._con.execute("ROLLBACK")
-            except Exception:  # pragma: no cover - defensive
-                pass
-            self._con.execute("BEGIN TRANSACTION")
-            self._in_transaction = True
-        self._dirty = False
-        self._dirty_tables.clear()
+        try:
+            if self._in_transaction and self._con is not None:
+                try:
+                    self._con.execute("ROLLBACK")
+                except Exception:  # pragma: no cover - defensive
+                    pass
+                if self._con is not None:
+                    self._con.execute("BEGIN TRANSACTION")
+                    self._in_transaction = True
+        finally:
+            self._dirty = False
+            self._dirty_tables.clear()
+            self._release_write_lock()
 
     def commit(self) -> None:
         if not self._dirty:
+            self._release_write_lock()
             return
-        issues = audit_legacy_tables(self._con, strict=False, limit=20)
-        if issues:
-            self.rollback()
-            raise DuckDBAuditError("Parquet audit failed: " + "; ".join(issues[:5]))
-        self._bump_revision()
-        if self._in_transaction:
-            self._con.execute("COMMIT")
-            self._con.execute("BEGIN TRANSACTION")
-            self._in_transaction = True
-        tables = TABLES if self._fresh_store else sorted(self._dirty_tables | {"model_state"})
-        for table in tables:
-            self._export_parquet(table)
-        self._write_manifest()
-        self._fresh_store = False
-        self._dirty = False
-        self._dirty_tables.clear()
+        try:
+            issues = audit_legacy_tables(self._con, strict=False, limit=20)
+            if issues:
+                self.rollback()
+                raise DuckDBAuditError("Parquet audit failed: " + "; ".join(issues[:5]))
+            new_rev = self._bump_revision()
+            versions_root = self.db_path / VERSION_DIR
+            versions_root.mkdir(parents=True, exist_ok=True)
+            version_dir = versions_root / f"{new_rev:010d}"
+            tmp_dir: Optional[Path] = versions_root / f".tmp-{uuid4().hex}"
+            tmp_dir.mkdir(parents=True)
+            published = False
+            new_paths: Dict[str, Path] = {}
+            try:
+                dirty_tables = set(TABLES) if self._fresh_store else set(self._dirty_tables)
+                dirty_tables.add("model_state")
+                for table in TABLES:
+                    target = tmp_dir / f"{table}.parquet"
+                    src = self._snapshot_paths.get(table)
+                    if table in dirty_tables or src is None or not src.is_file():
+                        self._export_table(table, target)
+                    else:
+                        try:
+                            os.link(src, target)
+                        except OSError:
+                            shutil.copyfile(src, target)
+                if version_dir.exists():
+                    shutil.rmtree(version_dir)
+                os.replace(tmp_dir, version_dir)
+                tmp_dir = None
+                new_paths = {table: version_dir / f"{table}.parquet" for table in TABLES}
+                # Publish manifest before ending the in-memory transaction: the
+                # Parquet files already contain the full transaction state, so
+                # a crash at any point leaves a consistent newest snapshot.
+                self._write_manifest(revision=new_rev, snapshots=new_paths)
+                published = True
+                self._con.execute("COMMIT")
+                self._con.execute("BEGIN TRANSACTION")
+                self._in_transaction = True
+            except Exception:
+                if tmp_dir is not None:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                if not published:
+                    try:
+                        self._con.execute("ROLLBACK")
+                        self._con.execute("BEGIN TRANSACTION")
+                        self._in_transaction = True
+                    except Exception:
+                        pass
+                    if version_dir.exists():
+                        shutil.rmtree(version_dir, ignore_errors=True)
+                else:
+                    # Manifest already points at the new version; resync memory.
+                    self._base_revision = new_rev
+                    self._snapshot_paths = new_paths
+                    try:
+                        self._load_database(self._read_manifest())
+                        self._con.execute("BEGIN TRANSACTION")
+                        self._in_transaction = True
+                    except Exception:
+                        pass
+                self._dirty = False
+                self._dirty_tables.clear()
+                raise
+            self._base_revision = new_rev
+            self._snapshot_paths = new_paths
+            for table in dirty_tables:
+                src = new_paths[table]
+                root_target = self._parquet_path(table)
+                tmp_root = self.db_path / f".{table}.{uuid4().hex}.tmp.parquet"
+                try:
+                    try:
+                        os.link(src, tmp_root)
+                    except OSError:
+                        shutil.copyfile(src, tmp_root)
+                    os.replace(tmp_root, root_target)
+                finally:
+                    if tmp_root.exists():
+                        tmp_root.unlink()
+            self._fsync_dir()
+            self._fresh_store = False
+            self._dirty = False
+            self._dirty_tables.clear()
+            self._cleanup_versions(keep=VERSION_RETENTION, current=version_dir)
+        finally:
+            self._release_write_lock()
 
     def close(self) -> None:
         if getattr(self, "_con", None) is None:
@@ -814,6 +1160,7 @@ class DuckDBDatabase:
         except Exception:  # pragma: no cover - defensive
             pass
         self._in_transaction = False
+        self._release_write_lock()
         self._con.close()
         self._con = None  # type: ignore[assignment]
 

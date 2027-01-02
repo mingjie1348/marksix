@@ -119,6 +119,69 @@ class GoldenPipelineRegressionTests(unittest.TestCase):
         self.assertEqual(len(bt_pools), self.EXPECTED_BACKTEST["pools_count"])
 
 
+class StorageConcurrencyTests(unittest.TestCase):
+    """P0: stale snapshots must not clobber committed writes."""
+
+    def test_two_connections_do_not_lose_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "parquet")
+            conn_a = marksix.connect_db(db_path)
+            conn_b = marksix.connect_db(db_path)
+            marksix.set_model_state(conn_a, "race_a", "1")
+            conn_a.commit()
+            # conn_b was opened before conn_a committed and still holds the old
+            # snapshot; its first write must reload the newest snapshot first.
+            marksix.set_model_state(conn_b, "race_b", "2")
+            conn_b.commit()
+            conn_a.close()
+            conn_b.close()
+            fresh = marksix.connect_db(db_path)
+            self.assertEqual(marksix.get_model_state(fresh, "race_a"), "1")
+            self.assertEqual(marksix.get_model_state(fresh, "race_b"), "2")
+            self.assertEqual(fresh.db_revision, 2)
+            fresh.close()
+
+    def test_batch_rolls_back_all_writes_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "parquet")
+            conn = marksix.connect_db(db_path)
+            marksix.set_model_state(conn, "before", "1")
+            conn.commit()
+            with self.assertRaises(RuntimeError):
+                with conn.batch():
+                    marksix.set_model_state(conn, "temp", "2")
+                    marksix.record_sync_state(conn, "test", "url", "26/001")
+                    raise RuntimeError("boom")
+            fresh = marksix.connect_db(db_path)
+            self.assertEqual(marksix.get_model_state(fresh, "before"), "1")
+            self.assertIsNone(marksix.get_model_state(fresh, "temp"))
+            self.assertEqual(fresh.db_revision, 1)
+            fresh.close()
+            conn.close()
+
+    def test_commit_publishes_immutable_version_and_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "parquet")
+            conn = marksix.connect_db(db_path)
+            marksix.set_model_state(conn, "probe", "1")
+            conn.commit()
+            conn.close()
+            root = Path(db_path)
+            manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["revision"], 1)
+            version_path = root / manifest["tables"]["model_state"]["path"]
+            self.assertTrue(version_path.is_file())
+            self.assertIn("versions", version_path.parts)
+            self.assertTrue((root / "model_state.parquet").is_file())
+            # A later commit must not mutate the already published snapshot file.
+            before = version_path.read_bytes()
+            conn = marksix.connect_db(db_path)
+            marksix.set_model_state(conn, "probe", "2")
+            conn.commit()
+            conn.close()
+            self.assertEqual(version_path.read_bytes(), before)
+
+
 class DeploymentArtifactTests(unittest.TestCase):
     def test_dockerfile_ships_runtime_static_assets(self) -> None:
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")

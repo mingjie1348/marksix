@@ -43,6 +43,7 @@ GITHUB_DATASET_API_DEFAULT = (
 # Actual holiday schedule is announced by HKJC; sync corrects any mismatch.
 YEAR_END_ROLLOVER_DAY = 27
 THIRD_PARTY_MAX_PAGES_DEFAULT = 60
+BACKTEST_COMMIT_EVERY = 25
 THIRD_PARTY_URLS_DEFAULT: List[str] = [
     "https://lottolyzer.com/history/hong-kong/mark-six/page/1/per-page/50/summary-view",
 ]
@@ -366,7 +367,7 @@ def record_sync_state(
     set_model_state(conn, f"{prefix}_source", source)
     set_model_state(conn, f"{prefix}_url", source_url)
     set_model_state(conn, f"{prefix}_issue", latest_issue)
-    conn.commit()
+    conn.maybe_commit()
 
 
 def get_sync_state(conn: sqlite3.Connection) -> Dict[str, str]:
@@ -496,7 +497,7 @@ def record_freshness_state(conn: sqlite3.Connection, report: Dict[str, object]) 
     )
     for key, value in zip(FRESHNESS_STATE_KEYS, values):
         set_model_state(conn, key, value)
-    conn.commit()
+    conn.maybe_commit()
 
 
 def get_freshness_state(conn: sqlite3.Connection) -> Dict[str, str]:
@@ -1295,7 +1296,7 @@ def sync_from_records(conn: sqlite3.Connection, records: List[DrawRecord], sourc
             inserted += 1
         else:
             updated += 1
-    conn.commit()
+    conn.maybe_commit()
     return len(records), inserted, updated
 
 
@@ -2471,7 +2472,7 @@ def ensure_mined_pattern_config(conn: sqlite3.Connection, force: bool = False) -
             ensure_ascii=False,
         ),
     )
-    conn.commit()
+    conn.maybe_commit()
     return cfg
 
 
@@ -2979,7 +2980,6 @@ def prune_stale_pending_runs(conn: sqlite3.Connection, target_issue: str) -> int
     conn.execute(f"DELETE FROM prediction_picks WHERE run_id IN ({placeholders})", stale_ids)
     conn.execute(f"DELETE FROM prediction_pools WHERE run_id IN ({placeholders})", stale_ids)
     conn.execute(f"DELETE FROM prediction_runs WHERE id IN ({placeholders})", stale_ids)
-    conn.commit()
     return len(stale_ids)
 
 
@@ -3082,7 +3082,7 @@ def generate_predictions(conn: sqlite3.Connection, issue_no: Optional[str] = Non
         # Use pick scores as primary signal and fill with remaining numbers by score rank.
         pools = _build_candidate_pools(score_map, main_numbers)
         _save_prediction_pools(conn, int(run_id), pools)
-    conn.commit()
+    conn.maybe_commit()
     return target_issue
 
 
@@ -3295,8 +3295,8 @@ def run_historical_backtest(
             runs_processed += 1
 
         issues_processed += 1
-        if not rebuild and issues_processed % 50 == 0:
-            conn.commit()
+        if issues_processed % BACKTEST_COMMIT_EVERY == 0:
+            conn.maybe_commit()
         if (
             issues_processed == 1
             or issues_processed == total_targets
@@ -3312,7 +3312,7 @@ def run_historical_backtest(
                 flush=True,
             )
 
-    conn.commit()
+    conn.maybe_commit()
     return issues_processed, runs_processed
 
 
@@ -3372,7 +3372,7 @@ def review_issue(conn: sqlite3.Connection, issue_no: str) -> int:
             ),
         )
         count += 1
-    conn.commit()
+    conn.maybe_commit()
     return count
 
 
@@ -5156,7 +5156,7 @@ def backfill_missing_special_picks(conn: sqlite3.Connection) -> int:
             patched += 1
 
     if patched > 0:
-        conn.commit()
+        conn.maybe_commit()
     return patched
 
 
@@ -5358,13 +5358,17 @@ def refresh_after_sync(
     remine: bool = False,
     with_backtest: bool = False,
 ) -> Tuple[Dict[str, float], int, int, int, str, int]:
-    mined_cfg = ensure_mined_pattern_config(conn, force=remine)
-    reviewed = review_latest(conn)
-    bt_issues, bt_runs = 0, 0
-    if with_backtest:
-        bt_issues, bt_runs = run_historical_backtest(conn, rebuild=False)
-    issue = generate_predictions(conn)
-    patched = backfill_missing_special_picks(conn)
+    # One unit of work: mining config, review, optional backtest and the next
+    # prediction are committed together; any failure rolls the whole refresh
+    # back instead of leaving a half-updated prediction state.
+    with conn.batch():
+        mined_cfg = ensure_mined_pattern_config(conn, force=remine)
+        reviewed = review_latest(conn)
+        bt_issues, bt_runs = 0, 0
+        if with_backtest:
+            bt_issues, bt_runs = run_historical_backtest(conn, rebuild=False)
+        issue = generate_predictions(conn)
+        patched = backfill_missing_special_picks(conn)
     return mined_cfg, reviewed, bt_issues, bt_runs, issue, patched
 
 
@@ -5544,7 +5548,7 @@ def cmd_maintain(args: argparse.Namespace) -> None:
             # Rewrite all Parquet files with ZSTD compression.
             conn.compact()
         else:
-            conn.commit()
+            conn.maybe_commit()
         status = get_database_status(conn)
     finally:
         conn.close()
@@ -5724,7 +5728,7 @@ def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool
     third_party_urls = configured_urls if configured_urls else THIRD_PARTY_URLS_DEFAULT
     if not has_any_draw(conn):
         set_model_state(conn, REFRESH_REQUIRED_KEY, "1")
-        conn.commit()
+        conn.maybe_commit()
         try:
             boot_records, _, _ = fetch_online_records_with_multi_fallback(
                 args.official_url,
@@ -5798,7 +5802,7 @@ def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool
             return False
 
     set_model_state(conn, REFRESH_REQUIRED_KEY, "1")
-    conn.commit()
+    conn.maybe_commit()
     total, inserted, updated = sync_from_records(conn, records, source=source_label)
     mined_cfg, reviewed, bt_issues, bt_runs, issue, patched = refresh_after_sync(
         conn,
@@ -5829,12 +5833,15 @@ def sync_latest_once(conn: sqlite3.Connection, args: argparse.Namespace) -> bool
 def cmd_watch(args: argparse.Namespace) -> None:
     if args.interval <= 0:
         raise ValueError("--interval must be greater than 0")
-    conn = connect_db(args.db)
-    try:
-        init_db(conn)
-        print(f"[watch] started interval={args.interval:g}s source=latest", flush=True)
-        polls = 0
-        while True:
+    print(f"[watch] started interval={args.interval:g}s source=latest", flush=True)
+    polls = 0
+    while True:
+        # Open a fresh connection for each poll: the storage layer reads an
+        # immutable snapshot, so a long-lived connection would never see draws
+        # committed by other writers (and would clobber them on its next write).
+        conn = connect_db(args.db)
+        try:
+            init_db(conn)
             try:
                 changed = sync_latest_once(conn, args)
                 if not changed:
@@ -5846,14 +5853,13 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 print(f"[watch] error: {exc}", flush=True)
                 if args.once:
                     raise
-            polls += 1
-            if args.once or (args.max_polls > 0 and polls >= args.max_polls):
-                break
-            time.sleep(args.interval)
-    except KeyboardInterrupt:
-        print("[watch] stopped", flush=True)
-    finally:
-        conn.close()
+        finally:
+            conn.close()
+        polls += 1
+        if args.once or (args.max_polls > 0 and polls >= args.max_polls):
+            break
+        time.sleep(args.interval)
+    print("[watch] stopped", flush=True)
 
 
 def cmd_predict(args: argparse.Namespace) -> None:
@@ -5985,7 +5991,7 @@ def cmd_backtest(args: argparse.Namespace) -> None:
             # Backtest mines each 50-issue bucket itself; --remine only clears
             # the persistent cache so the next live ensure recomputes it.
             set_model_state(conn, MINED_CONFIG_KEY, "")
-            conn.commit()
+            conn.maybe_commit()
         issues, runs = run_historical_backtest(
             conn,
             min_history=args.min_history,
