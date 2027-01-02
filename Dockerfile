@@ -15,6 +15,7 @@ COPY --chown=marksix:marksix requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=marksix:marksix marksix_db.py marksix_local.py web_app.py docker-entrypoint.sh ./
+COPY --chown=marksix:marksix assessment.html design_tokens.css ./
 
 USER marksix
 

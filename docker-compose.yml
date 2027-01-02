@@ -19,7 +19,11 @@ services:
 
   web:
     image: ${MARKSIX_IMAGE:?MARKSIX_IMAGE is required}
-    command: ["python", "web_app.py", "--host", "0.0.0.0", "--port", "8081", "--db", "/app/data/parquet_data"]
+    # Single-writer deployment: `watch` owns all background updates, while the
+    # web process stays read-only so two processes never race on the same
+    # Parquet store. Flip these flags only after the storage write lock is in
+    # place and the deployment is ready for a second writer.
+    command: ["python", "web_app.py", "--host", "0.0.0.0", "--port", "8081", "--db", "/app/data/parquet_data", "--no-auto-sync", "--no-freshness-monitor"]
     environment:
       MARKSIX_DB: /app/data/parquet_data
     ports:

@@ -95,13 +95,23 @@ jobs:
 
       - name: Smoke test container health
         run: |
-          docker run --detach --name marksix-ci --publish 18081:8081 marksix:ci
+          docker run --detach --name marksix-ci --publish 18081:8081 marksix:ci \
+            python web_app.py --host 0.0.0.0 --port 8081 --db /app/data/parquet_data \
+            --no-auto-sync --no-freshness-monitor
           trap 'docker logs marksix-ci; docker rm --force marksix-ci' EXIT
+          ready=0
           for attempt in $(seq 1 180); do
             if curl --fail --silent http://127.0.0.1:18081/healthz >/dev/null; then
-              exit 0
+              ready=1
+              break
             fi
             sleep 1
           done
-          echo "Container health check did not become ready" >&2
-          exit 1
+          if [ "$ready" -ne 1 ]; then
+            echo "Container health check did not become ready" >&2
+            exit 1
+          fi
+          for path in / /review /history /assessment /api/freshness /healthz; do
+            curl --fail --silent --show-error --max-time 30 "http://127.0.0.1:18081$path" >/dev/null
+            echo "smoke ok: $path"
+          done
